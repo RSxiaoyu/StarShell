@@ -1057,6 +1057,24 @@ pub fn prepare_runtime(dest: String) -> bool {
             ok = false;
         }
     }
+    // ldconfig cannot run under the app sandbox (blocked syscall); the dynamic loader uses
+    // LD_LIBRARY_PATH, so a no-op stub keeps dpkg triggers/configure happy.
+    let sbin = std::path::Path::new(&dest).join("usr/sbin");
+    if sbin.is_dir() {
+        for name in ["ldconfig", "ldconfig.real"] {
+            let path = sbin.join(name);
+            if path.exists() {
+                if let Err(err) = std::fs::write(&path, "#!/bin/sh\nexit 0\n") {
+                    log_message(LOG_INFO, &format!("ldconfig stub {path:?}: {err}"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+    }
     log_message(LOG_INFO, &format!("prepare_runtime {dest} ok={ok}"));
     ok
 }

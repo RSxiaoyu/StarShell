@@ -1,22 +1,21 @@
-# M1 状态：apt 安装端到端打通（2026-11-26 21:2x）
+# M1 状态：apt 安装可用，perl 链可解包/配置；剩余 ldconfig SIGSYS 与 threads.pm 可见性（2026-11-26 21:4x）
 
-## 里程碑
-- **apt-get install 成功**：`less` 与 `perl-modules-5.38` 完成下载、解包、配置（`INST=0`，日志出现 "Setting up less (590-2ubuntu2.1)" / "Setting up perl-modules-5.38"）。
-- **dpkg unpack/configure 可用**：单包/多包 `dpkg --unpack`、`dpkg --configure -a` 均通过；备份链接、时间戳、chmod/chown、目录创建全部走通。
-- apt 状态目录改由 native `termBridge.prepareRuntime(sysroot)` 每次启动递归创建（Rust create_dir_all），解决了 /var/lib/dpkg 缺失问题。
-- 真机 UI：全屏 + 安全区内缩（top 46vp / bottom 33vp），状态栏不再遮挡终端。
+## 本轮打通
+- **apt-get install 端到端成功**（less、perl-modules-5.38，INST=0，Setting up 完成）。
+- **dpkg 完整链路可用**：unpack、configure、备份链接、时间戳、chmod/chown、目录创建、维护脚本执行。
+- perl 依赖链（libgdbm6t64/libgdbm-compat4t64/libperl5.38t64/perl）手动 `dpkg --unpack` + `dpkg --configure` 均成功（UNPACK=0 / CONF=0）。
+- 关键 shim 修复：
+  - **merged-/usr 映射**：沙箱建不了 /bin /sbin /lib /lib64 软链，统一重定向到 /usr；libc-bin 的 ldconfig 包装脚本因此能跑到。
+  - **execvp/execvpe 支持脚本候选**（之前只认 ELF，导致 `ldconfig: not found`）。
+  - **SIGSYS 捕获**：被 seccomp 拦截的 syscall 记录并返回 ENOSYS，避免 core dump。
+  - prepare_runtime 额外写 ldconfig 空桩（但 apt 解包 libc-bin 会覆盖，见下）。
 
-## 关键 shim 语义（本轮定稿）
-- sidecar 软链：`symlink/symlinkat` 任意 errno 都回退为 sidecar（支持 dirfd/cwd/绝对路径），`lstat` 报 S_IFLNK，`rename/unlink` 同步迁移/删除 sidecar，`utimensat/utimes/chmod` 对 sidecar 无操作成功。
-- `link/linkat`：虚拟根翻译 + 真 link 失败时拷贝回退（dpkg 备份链接）。
-- 之前引入的"sidecar 全链路解析"曾导致路径解析回归（stat/ls 全部 ENOENT），已回退，保留上述最小集。
-
-## 剩余问题
-- 安装 `perl` 包（libgdbm-compat4t64/libperl5.38t64/perl）时 apt 调用 dpkg 失败（需看完整日志定位，可能是新目录/sidecar 组合场景）；threads 验证因此未完成。
-- P0-7：tty/SIGWINCH（isatty 已按真实 fd 判定，SIGWINCH 仍只到会话 leader）。
-- devecocli Smoke FAIL_UI_OVERLAP 为隐藏 IME sink 误报。
+## 剩余阻塞
+- libc-bin postinst 调 ldconfig 触发被 seccomp **kill** 的 syscall（STARSHELL 的 SIGSYS handler 无法恢复 kill 类拦截），apt 在 configure libc-bin 时返回 127；需在解包后、configure 前替换 ldconfig 为桩（dpkg hook）或把 ldconfig 触发从 postinst 绕过。
+- `perl -e 'use threads'` 仍报找不到 threads.pm，但 `dpkg -S` 显示文件应位于 `/usr/lib/aarch64-linux-gnu/perl/5.38.2/threads.pm`，且偶发 ls 能看到该文件——疑似 dpkg 写入路径与 guest 查找路径的视图不一致（sidecar/hardlink 组合），需下一步定位。
+- P0-7：tty/SIGWINCH 仍未收口。
 
 ## 下一步
-1. 定位 perl 包安装失败（apt dpkg 子进程日志）。
-2. 完成 `perl -e 'use threads'` 验证 clone3 补丁。
-3. P0-7 收口后清理 probe/临时设施并更新 ADR。
+1. libc-bin：dpkg Pre-Configure 钩子替换 ldconfig 桩。
+2. 修 threads.pm 可见性 → 跑 `perl -e 'use threads'` 验证 clone3/rseq 补丁。
+3. P0-7 + 清理 probe/临时设施。

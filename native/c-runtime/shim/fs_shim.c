@@ -398,16 +398,13 @@ int execvp(const char *file, char *const argv[]) {
     char *copy = strdup(path_env);
     if (!copy) { errno = ENOMEM; return -1; }
     char cand[PATH_MAX];
-    char resolved[PATH_MAX];
     for (char *p = strtok(copy, ":"); p; p = strtok(NULL, ":")) {
+        if (*p == '\0') continue;
         snprintf(cand, sizeof(cand), "%s/%s", p, file);
-        if (is_elf_file(cand, resolved, sizeof(resolved))) {
-            free(copy);
-            return execve(resolved, argv, environ);
-        }
+        execve(cand, argv, environ);
+        if (errno != ENOENT && errno != ENOTDIR && errno != EPERM) break;
     }
     free(copy);
-    errno = ENOENT;
     return -1;
 }
 
@@ -420,16 +417,13 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
     char *copy = strdup(path_env);
     if (!copy) { errno = ENOMEM; return -1; }
     char cand[PATH_MAX];
-    char resolved[PATH_MAX];
     for (char *p = strtok(copy, ":"); p; p = strtok(NULL, ":")) {
+        if (*p == '\0') continue;
         snprintf(cand, sizeof(cand), "%s/%s", p, file);
-        if (is_elf_file(cand, resolved, sizeof(resolved))) {
-            free(copy);
-            return execve(resolved, argv, envp);
-        }
+        execve(cand, argv, envp);
+        if (errno != ENOENT && errno != ENOTDIR && errno != EPERM) break;
     }
     free(copy);
-    errno = ENOENT;
     return -1;
 }
 
@@ -683,6 +677,19 @@ static const char *remap_sys_path(const char *path, char *buf, size_t cap) {
     }
     if (is_passthrough_prefix(path)) return path;
     if (strcmp(path, "/") == 0) return root;
+    /* Merged-/usr compatibility: the rootfs ships /bin,/sbin,/lib,/lib64 as symlinks which
+       cannot be created in the sandbox, so redirect them into /usr. */
+    static const struct { const char *from; const char *to; } merged[] = {
+        {"/bin/", "/usr/bin/"}, {"/sbin/", "/usr/sbin/"},
+        {"/lib/", "/usr/lib/"}, {"/lib64/", "/usr/lib64/"},
+    };
+    for (size_t i = 0; i < sizeof(merged) / sizeof(merged[0]); i++) {
+        size_t from_len = strlen(merged[i].from);
+        if (strncmp(path, merged[i].from, from_len) == 0) {
+            snprintf(buf, cap, "%s%s%s", root, merged[i].to, path + from_len);
+            return buf;
+        }
+    }
     snprintf(buf, cap, "%s%s", root, path);
     return buf;
 }
@@ -1593,32 +1600,32 @@ static void starshell_segv_handler(int sig, siginfo_t *si, void *uctx) {
 }
 
 static void starshell_sigsys_handler(int sig, siginfo_t *si, void *uctx) {
+    (void)sig;
     ucontext_t *uc = (ucontext_t *)uctx;
-    unsigned long long x8 = uc ? (unsigned long long)uc->uc_mcontext.regs[8] : 0ULL;
-    unsigned long long x0 = uc ? (unsigned long long)uc->uc_mcontext.regs[0] : 0ULL;
-    unsigned long long pc = uc ? (unsigned long long)uc->uc_mcontext.pc : 0ULL;
-    unsigned long long lr = uc ? (unsigned long long)uc->uc_mcontext.regs[30] : 0ULL;
     int sysno = si ? si->si_syscall : -1;
-    dprintf(STDERR_FILENO,
-            "[SIGSYS] syscall=%d x8=%llu x0=0x%llx pc=0x%llx lr=0x%llx\n",
-            sysno, x8, x0, pc, lr);
-    signal(sig, SIG_DFL);
-    raise(sig);
+    dprintf(STDERR_FILENO, "[SIGSYS] blocked syscall=%d -> ENOSYS\n", sysno);
+    if (uc) {
+        uc->uc_mcontext.regs[0] = (unsigned long long)(-ENOSYS);
+        if (si && si->si_call_addr) {
+            uc->uc_mcontext.pc = (unsigned long long)si->si_call_addr + 4;
+        } else {
+            uc->uc_mcontext.pc += 4;
+        }
+    }
 }
 
 __attribute__((constructor))
 static void starshell_crash_dbg_init(void) {
+    struct sigaction sys_sa;
+    memset(&sys_sa, 0, sizeof(sys_sa));
+    sys_sa.sa_sigaction = starshell_sigsys_handler;
+    sys_sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSYS, &sys_sa, NULL);
     if (!getenv("STARSHELL_CRASH_DBG")) return;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = starshell_segv_handler;
     sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
     sigaction(SIGSEGV, &sa, NULL);
-
-    struct sigaction sys_sa;
-    memset(&sys_sa, 0, sizeof(sys_sa));
-    sys_sa.sa_sigaction = starshell_sigsys_handler;
-    sys_sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
-    sigaction(SIGSYS, &sys_sa, NULL);
 }
 #endif
