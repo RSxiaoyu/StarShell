@@ -1,0 +1,649 @@
+import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import termBridge from 'libterm_bridge.so';
+
+interface TabInfo {
+  id: number;
+  active: boolean;
+  alive: boolean;
+}
+
+interface KeyDef {
+  id: string;
+  label: string;
+}
+
+const IME_SENTINEL: string = ' ';
+const KEY_HEIGHT: number = 34;
+const KEY_GAP: number = 1;
+const KEY_BAR_COLUMNS: number = 8;
+
+@Entry
+@Component
+struct Index {
+  @State ctrlActive: boolean = false;
+  @State altActive: boolean = false;
+  @State fnActive: boolean = false;
+  @State showNativeSelect: boolean = false;
+  @State viewportText: string = '';
+  @State imeBuffer: string = IME_SENTINEL;
+  @State showSettings: boolean = false;
+  @State fontScale: number = 1.0;
+  @State cursorStyle: number = 0;
+  @State tabs: TabInfo[] = [];
+  @State unitWidth: number = 40;
+  private xcomponentController: XComponentController = new XComponentController();
+  private panAccumY: number = 0;
+  private lastPinchMs: number = 0;
+  private uiTimer: number = -1;
+  private uiTickCount: number = 0;
+  private reportedRendererFailure: boolean = false;
+  private mainKeys: KeyDef[] = [
+    { id: 'esc', label: 'ESC' }, { id: 'tab', label: 'TAB' },
+    { id: 'ctrl', label: 'CTRL' }, { id: 'alt', label: 'ALT' },
+    { id: 'left', label: '←' }, { id: 'up', label: '↑' },
+    { id: 'down', label: '↓' }, { id: 'right', label: '→' }
+  ];
+  private fnKeys: KeyDef[] = [
+    { id: 'f1', label: 'F1' }, { id: 'f2', label: 'F2' },
+    { id: 'f3', label: 'F3' }, { id: 'f4', label: 'F4' },
+    { id: 'f5', label: 'F5' }, { id: 'f6', label: 'F6' },
+    { id: 'f7', label: 'F7' }, { id: 'f8', label: 'F8' }
+  ];
+  private mainUtilKeys: KeyDef[] = [
+    { id: 'slash', label: '/' }, { id: 'dash', label: '-' },
+    { id: 'pipe', label: '|' }, { id: 'tilde', label: '~' },
+    { id: 'fn', label: 'FN' }, { id: 'paste', label: '' },
+    { id: 'settings', label: '⚙' }
+  ];
+  private fnUtilKeys: KeyDef[] = [
+    { id: 'home', label: 'HOME' }, { id: 'end', label: 'END' },
+    { id: 'pgup', label: 'PGUP' }, { id: 'pgdn', label: 'PGDN' },
+    { id: 'fn', label: 'FN' }, { id: 'paste', label: '' },
+    { id: 'settings', label: '⚙' }
+  ];
+
+  aboutToAppear(): void {
+    this.refreshTabs();
+    this.checkBridgeStatus();
+    this.uiTimer = setInterval(() => {
+      this.onUiTick();
+    }, 16);
+  }
+
+  aboutToDisappear(): void {
+    if (this.uiTimer >= 0) {
+      clearInterval(this.uiTimer);
+      this.uiTimer = -1;
+    }
+  }
+
+  private onUiTick(): void {
+    this.uiTickCount += 1;
+    if (this.uiTickCount % 50 === 0) {
+      this.refreshTabs();
+      this.checkBridgeStatus();
+    }
+  }
+
+  private toast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2200 });
+    } catch (err) {
+      // Toast is best-effort diagnostics; never let it break terminal input.
+    }
+  }
+
+  private reportError(action: string, error: BusinessError): void {
+    const message = error.message !== undefined && error.message.length > 0 ? error.message : 'unknown error';
+    this.toast(action + '失败：' + message);
+  }
+
+  private refreshTabs(): void {
+    try {
+      this.tabs = termBridge.listTabs();
+    } catch (err) {
+      this.reportError('读取会话列表', err as BusinessError);
+    }
+  }
+
+  private checkBridgeStatus(): void {
+    if (this.reportedRendererFailure) {
+      return;
+    }
+    try {
+      const status = termBridge.bridgeStatus();
+      if (!status.rendererReady && status.lastError.length > 0) {
+        this.reportedRendererFailure = true;
+        this.toast('渲染器初始化失败：' + status.lastError);
+      }
+    } catch (err) {
+      this.reportedRendererFailure = true;
+      this.reportError('读取渲染状态', err as BusinessError);
+    }
+  }
+
+  private termWrite(data: string): void {
+    try {
+      termBridge.writeInput(data);
+    } catch (err) {
+      this.reportError('写入终端', err as BusinessError);
+    }
+  }
+
+  private sendSignal(sig: number): void {
+    try {
+      termBridge.sendSignal(sig);
+    } catch (err) {
+      this.reportError('发送信号', err as BusinessError);
+    }
+  }
+
+  private scrollTerminal(rows: number): void {
+    try {
+      termBridge.scrollViewport(rows, 1, 1);
+    } catch (err) {
+      this.reportError('滚动终端', err as BusinessError);
+    }
+  }
+
+  private applyFontScale(scale: number): void {
+    const clamped = Math.max(0.6, Math.min(2.0, scale));
+    this.fontScale = clamped;
+    try {
+      termBridge.setFontScale(clamped);
+    } catch (err) {
+      this.reportError('调整字号', err as BusinessError);
+    }
+  }
+
+  private focusTerminalIme(): void {
+    try {
+      this.getUIContext().getFocusController().requestFocus('ime_sink');
+    } catch (err) {
+      this.reportError('聚焦输入法', err as BusinessError);
+    }
+  }
+
+  private createSession(): void {
+    try {
+      termBridge.createTab();
+      this.refreshTabs();
+    } catch (err) {
+      this.reportError('新建会话', err as BusinessError);
+    }
+  }
+
+  private switchSession(tabId: number): void {
+    try {
+      termBridge.switchTab(tabId);
+      this.refreshTabs();
+      this.focusTerminalIme();
+    } catch (err) {
+      this.reportError('切换会话', err as BusinessError);
+    }
+  }
+
+  private closeSession(tabId: number): void {
+    try {
+      const nextActive = termBridge.closeTab(tabId);
+      if (nextActive === 0) {
+        this.toast('至少需要保留一个会话');
+      }
+      this.refreshTabs();
+    } catch (err) {
+      this.reportError('关闭会话', err as BusinessError);
+    }
+  }
+
+  private resetTerminal(): void {
+    try {
+      termBridge.resetTerminal();
+    } catch (err) {
+      this.reportError('重置终端', err as BusinessError);
+    }
+  }
+
+  private setCursorStyle(style: number): void {
+    this.cursorStyle = style;
+    try {
+      termBridge.setCursorStyle(style);
+    } catch (err) {
+      this.reportError('设置光标样式', err as BusinessError);
+    }
+  }
+
+  private async pasteClipboard(): Promise<void> {
+    try {
+      const data = await pasteboard.getSystemPasteboard().getData();
+      const text = data.getPrimaryText();
+      if (text !== undefined && text.length > 0) {
+        this.termWrite(text.replace(/\r?\n/g, '\r'));
+      }
+    } catch (err) {
+      this.reportError('读取剪贴板', err as BusinessError);
+    }
+  }
+
+  private sendKey(seq: string): void {
+    if (this.ctrlActive && seq.length === 1) {
+      const code = seq.toUpperCase().charCodeAt(0);
+      if (code >= 64 && code <= 95) {
+        this.ctrlActive = false;
+        if (code === 67) {
+          this.sendSignal(2);
+          return;
+        }
+        this.termWrite(String.fromCharCode(code - 64));
+        return;
+      }
+    }
+    if (this.altActive) {
+      this.altActive = false;
+      this.termWrite('\x1b' + seq);
+      return;
+    }
+    this.termWrite(seq);
+  }
+
+  private isKeyActive(keyId: string): boolean {
+    if (keyId === 'ctrl') {
+      return this.ctrlActive;
+    }
+    if (keyId === 'alt') {
+      return this.altActive;
+    }
+    if (keyId === 'fn') {
+      return this.fnActive;
+    }
+    return false;
+  }
+
+  private onKeyTap(keyId: string): void {
+    switch (keyId) {
+      case 'ctrl': this.ctrlActive = !this.ctrlActive; break;
+      case 'alt': this.altActive = !this.altActive; break;
+      case 'fn': this.fnActive = !this.fnActive; break;
+      case 'esc': this.sendKey('\x1b'); break;
+      case 'tab': this.sendKey('\t'); break;
+      case 'left': this.sendKey('\x1b[D'); break;
+      case 'up': this.sendKey('\x1b[A'); break;
+      case 'down': this.sendKey('\x1b[B'); break;
+      case 'right': this.sendKey('\x1b[C'); break;
+      case 'slash': this.sendKey('/'); break;
+      case 'dash': this.sendKey('-'); break;
+      case 'pipe': this.sendKey('|'); break;
+      case 'tilde': this.sendKey('~'); break;
+      case 'home': this.sendKey('\x1b[H'); break;
+      case 'end': this.sendKey('\x1b[F'); break;
+      case 'pgup': this.sendKey('\x1b[5~'); break;
+      case 'pgdn': this.sendKey('\x1b[6~'); break;
+      case 'f1': this.sendKey('\x1bOP'); break;
+      case 'f2': this.sendKey('\x1bOQ'); break;
+      case 'f3': this.sendKey('\x1bOR'); break;
+      case 'f4': this.sendKey('\x1bOS'); break;
+      case 'f5': this.sendKey('\x1b[15~'); break;
+      case 'f6': this.sendKey('\x1b[17~'); break;
+      case 'f7': this.sendKey('\x1b[18~'); break;
+      case 'f8': this.sendKey('\x1b[19~'); break;
+      case 'settings': this.showSettings = true; break;
+      default: break;
+    }
+  }
+
+  private cellWidth(): number {
+    return Math.max(24, this.unitWidth - KEY_GAP * 2);
+  }
+
+  @Builder
+  PasteKey() {
+    Column() {
+      PasteButton({ icon: PasteIconStyle.LINES, buttonType: ButtonType.Normal })
+        .width(this.unitWidth * 2 - KEY_GAP * 2)
+        .height(30)
+        .iconSize(16)
+        .iconColor('#D8DEE9')
+        .backgroundColor('#05070A')
+        .borderRadius(4)
+        .onClick((event: ClickEvent, result: PasteButtonOnClickResult, error?: BusinessError<void>) => {
+          if (result === PasteButtonOnClickResult.SUCCESS) {
+            this.pasteClipboard().catch((err: BusinessError) => {
+              this.reportError('粘贴', err);
+            });
+          } else {
+            const code = error !== undefined ? String(error.code) : 'unknown';
+            this.toast('粘贴授权失败：' + code);
+          }
+        })
+    }
+    .width(this.unitWidth * 2)
+    .height(KEY_HEIGHT)
+    .justifyContent(FlexAlign.Center)
+  }
+
+  @Builder
+  SettingsSheet() {
+    Scroll() {
+      Column({ space: 16 }) {
+        Text('StarShell 设置')
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#E5E9F0')
+          .width('100%')
+
+        Column({ space: 8 }) {
+          Row() {
+            Text('字体缩放').fontSize(14).fontColor('#D8DEE9')
+            Blank()
+            Text(Math.round(this.fontScale * 100).toString() + '%').fontSize(14).fontColor('#7DCFFF')
+          }
+          .width('100%')
+
+          Slider({ value: this.fontScale * 100, min: 60, max: 200, step: 5 })
+            .selectedColor('#7DCFFF')
+            .onChange((value: number) => {
+              this.applyFontScale(value / 100);
+            })
+        }
+
+        Column({ space: 8 }) {
+          Text('光标样式').fontSize(14).fontColor('#D8DEE9').width('100%')
+          Row({ space: 8 }) {
+            ForEach(['块状', '竖线', '下划线'], (name: string, idx: number) => {
+              Button(name)
+                .layoutWeight(1)
+                .height(36)
+                .fontSize(12)
+                .fontColor(this.cursorStyle === idx ? '#000000' : '#D8DEE9')
+                .backgroundColor(this.cursorStyle === idx ? '#7DCFFF' : '#1E2430')
+                .onClick(() => {
+                  this.setCursorStyle(idx);
+                })
+            }, (name: string) => name)
+          }
+          .width('100%')
+        }
+
+        Button('重置终端')
+          .width('100%')
+          .height(40)
+          .fontSize(13)
+          .fontColor('#F7768E')
+          .backgroundColor('#2B1A22')
+          .onClick(() => {
+            this.resetTerminal();
+          })
+      }
+      .padding(20)
+      .width('100%')
+    }
+    .width('100%')
+    .height(300)
+    .scrollBar(BarState.Off)
+  }
+
+  @Builder
+  SessionStrip() {
+    Row() {
+      Scroll() {
+        Row({ space: 4 }) {
+          ForEach(this.tabs, (tab: TabInfo) => {
+            Row() {
+              Row() {
+                Text('#' + tab.id.toString())
+                  .fontSize(12)
+                  .fontColor(tab.active ? '#7DCFFF' : (tab.alive ? '#8B949E' : '#F7768E'))
+                  .fontWeight(tab.active ? FontWeight.Bold : FontWeight.Normal)
+              }
+              .padding({ left: 8, right: 6, top: 3, bottom: 3 })
+              .onClick(() => {
+                this.switchSession(tab.id);
+              })
+
+              Text(tab.alive ? '×' : '!')
+                .fontSize(13)
+                .fontColor(tab.alive ? '#8B949E' : '#F7768E')
+                .padding({ left: 6, right: 8, top: 3, bottom: 3 })
+                .onClick(() => {
+                  this.closeSession(tab.id);
+                })
+            }
+            .borderRadius(6)
+            .backgroundColor(tab.active ? '#16202C' : '#0D1017')
+          }, (tab: TabInfo) => tab.id.toString())
+        }
+        .constraintSize({ minWidth: '100%' })
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .layoutWeight(1)
+
+      Text('+')
+        .width(32)
+        .height(28)
+        .fontSize(18)
+        .fontColor('#7DCFFF')
+        .textAlign(TextAlign.Center)
+        .borderRadius(6)
+        .backgroundColor('#0D1017')
+        .onClick(() => {
+          this.createSession();
+        })
+    }
+    .width('100%')
+    .height(30)
+    .padding({ left: 8, right: 8 })
+    .backgroundColor('#05070A')
+  }
+
+  build() {
+    Column() {
+      Stack({ alignContent: Alignment.TopStart }) {
+        TextInput({ text: $$this.imeBuffer })
+          .id('ime_sink')
+          .width(1)
+          .height(1)
+          .position({ x: 0, y: 0 })
+          .opacity(0.01)
+          .fontColor('#00000000')
+          .backgroundColor('#00000000')
+          .caretColor('#00000000')
+          .hitTestBehavior(HitTestMode.None)
+          .enterKeyType(EnterKeyType.Send)
+          .onChange((value: string) => {
+            if (value === IME_SENTINEL) {
+              return;
+            }
+            if (value.length === 0) {
+              this.termWrite('\x7f');
+            } else {
+              const inserted = value.startsWith(IME_SENTINEL) ? value.substring(1) : value;
+              for (const ch of inserted) {
+                if (ch.length === 1 && ch.charCodeAt(0) < 128) {
+                  this.sendKey(ch);
+                } else {
+                  this.termWrite(ch);
+                }
+              }
+            }
+            this.imeBuffer = IME_SENTINEL;
+          })
+          .onSubmit((enterKey: EnterKeyType, event: SubmitEvent) => {
+            event.keepEditableState();
+            this.termWrite('\r');
+          })
+
+        XComponent({
+          id: 'starshell_surface',
+          type: XComponentType.SURFACE,
+          libraryname: 'term_bridge',
+          controller: this.xcomponentController
+        })
+          .id('starshell_surface')
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#000000')
+          .gesture(
+            GestureGroup(GestureMode.Exclusive,
+              PinchGesture({ fingers: 2 })
+                .onActionUpdate((event: GestureEvent) => {
+                  const now = Date.now();
+                  if (now - this.lastPinchMs < 32) {
+                    return;
+                  }
+                  this.lastPinchMs = now;
+                  this.applyFontScale(this.fontScale * event.scale);
+                })
+                .onActionEnd((event: GestureEvent) => {
+                  this.applyFontScale(this.fontScale * event.scale);
+                }),
+              LongPressGesture({ repeat: false, duration: 380 })
+                .onAction(() => {
+                  try {
+                    this.viewportText = termBridge.getViewportText();
+                    this.showNativeSelect = true;
+                  } catch (err) {
+                    this.reportError('读取终端文本', err as BusinessError);
+                  }
+                }),
+              PanGesture({ direction: PanDirection.Vertical, distance: 6 })
+                .onActionStart(() => {
+                  this.panAccumY = 0;
+                })
+                .onActionUpdate((event: GestureEvent) => {
+                  let cellHeight = 45;
+                  try {
+                    cellHeight = Math.max(20, termBridge.getCellHeight());
+                  } catch (err) {
+                    cellHeight = 45;
+                  }
+                  const delta = event.offsetY - this.panAccumY;
+                  const rows = Math.trunc(delta / cellHeight);
+                  if (rows !== 0) {
+                    this.panAccumY += rows * cellHeight;
+                    this.scrollTerminal(-rows);
+                  }
+                }),
+              TapGesture({ count: 1 })
+                .onAction(() => {
+                  this.focusTerminalIme();
+                })
+            )
+          )
+
+        if (this.showNativeSelect) {
+          Column() {
+            Row() {
+              Text('长按文本可拖动选择（阶段 2 将替换为原生选区）')
+                .fontSize(12)
+                .fontColor('#8B949E')
+              Blank()
+              Button('关闭')
+                .height(28)
+                .fontSize(12)
+                .fontColor('#000000')
+                .backgroundColor('#7DCFFF')
+                .onClick(() => {
+                  this.showNativeSelect = false;
+                })
+            }
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .backgroundColor('#10131A')
+
+            Scroll() {
+              Text(this.viewportText)
+                .width('100%')
+                .fontSize(14)
+                .fontFamily('monospace')
+                .fontColor('#E5E9F0')
+                .copyOption(CopyOptions.LocalDevice)
+                .padding(12)
+            }
+            .layoutWeight(1)
+            .width('100%')
+            .align(Alignment.TopStart)
+            .onClick(() => {
+              this.showNativeSelect = false;
+            })
+          }
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#000000')
+        }
+      }
+      .layoutWeight(1)
+      .width('100%')
+
+      this.SessionStrip()
+
+      Column({ space: 2 }) {
+        Row() {
+          ForEach(this.fnActive ? this.fnKeys : this.mainKeys, (key: KeyDef) => {
+            if (key.id === 'paste') {
+              this.PasteKey()
+            } else {
+              Text(key.label)
+                .width(this.cellWidth())
+                .height(KEY_HEIGHT)
+                .margin({ left: KEY_GAP, right: KEY_GAP })
+                .fontSize(12)
+                .fontWeight(this.isKeyActive(key.id) ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(this.isKeyActive(key.id) ? '#7DCFFF' : '#D8DEE9')
+                .textAlign(TextAlign.Center)
+                .backgroundColor(this.isKeyActive(key.id) ? '#16202C' : '#000000')
+                .borderRadius(4)
+                .focusable(false)
+                .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
+                .onClick(() => {
+                  this.onKeyTap(key.id);
+                })
+            }
+          }, (key: KeyDef) => key.id)
+        }
+        .width('100%')
+        Row() {
+          ForEach(this.fnActive ? this.fnUtilKeys : this.mainUtilKeys, (key: KeyDef) => {
+            if (key.id === 'paste') {
+              this.PasteKey()
+            } else {
+              Text(key.label)
+                .width(this.cellWidth())
+                .height(KEY_HEIGHT)
+                .margin({ left: KEY_GAP, right: KEY_GAP })
+                .fontSize(12)
+                .fontWeight(this.isKeyActive(key.id) ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(this.isKeyActive(key.id) ? '#7DCFFF' : '#D8DEE9')
+                .textAlign(TextAlign.Center)
+                .backgroundColor(this.isKeyActive(key.id) ? '#16202C' : '#000000')
+                .borderRadius(4)
+                .focusable(false)
+                .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
+                .onClick(() => {
+                  this.onKeyTap(key.id);
+                })
+            }
+          }, (key: KeyDef) => key.id)
+        }
+        .width('100%')
+      }
+      .width('100%')
+      .padding({ left: 6, right: 6, top: 4, bottom: 8 })
+      .backgroundColor('#000000')
+      .onAreaChange((oldValue: Area, newValue: Area) => {
+        const width = newValue.width as number;
+        const unit = (width - 12) / KEY_BAR_COLUMNS;
+        if (unit > 0 && Math.abs(unit - this.unitWidth) > 0.5) {
+          this.unitWidth = unit;
+        }
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#000000')
+    .bindSheet($$this.showSettings, this.SettingsSheet(), {
+      height: 360,
+      backgroundColor: '#10131A',
+      showClose: true
+    })
+  }
+}

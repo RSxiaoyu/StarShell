@@ -1,0 +1,33 @@
+/node_modules
+/oh_modules
+/local.properties
+/.idea
+**/build
+/.hvigor
+.cxx
+/.clangd
+/.clang-format
+/.clang-tidy
+**/.test
+/.appanalyzer
+/.cache
+# Build / generated artifacts (rebuildable; kept out of the snapshot)
+/native/target/
+/native/crates/*/dist/
+/entry/libs/
+/entry.zip
+/native/c-runtime.zip
+
+# Vendored third-party build caches
+/native/vendor/ghostty/.zig-cache/
+/native/vendor/ghostty/zig-out/
+/native/vendor/ghostty/zig-pkg/
+
+# External reference checkouts (not build dependencies)
+/reference/
+
+# Local experiments / captures
+/1/
+/ss_*.png
+/verify_*.png
+/layout*.json

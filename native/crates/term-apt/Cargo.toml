@@ -1,0 +1,18 @@
+[package]
+name = "term-apt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+ar = "0.9"
+flate2 = "1.1"
+libc = "0.2"
+lzma-rs = "0.3"
+ruzstd = "0.7"
+tar = "0.4"
+thiserror.workspace = true
+ureq = "2.12"

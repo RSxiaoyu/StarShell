@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/term-vt",
+  "crates/term-text",
+  "crates/term-render-vk",
+  "crates/term-transport",
+  "crates/term-bridge",
+  "crates/term-apt",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+ash = "0.38.0"
+bytemuck = { version = "1.21", features = ["derive"] }
+cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
+napi-ohos = "1.2.0"
+napi-derive-ohos = "1.2.0"
+napi-build-ohos = "1.2.0"
+ohos-xcomponent-binding = "0.6.1"
+thiserror = "2.0"
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+strip = "symbols"

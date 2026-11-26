@@ -1,0 +1,11 @@
+[package]
+name = "term-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+softpty = []
+
+[dependencies]
+thiserror.workspace = true

@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "StarShell HarmonyOS 7.0 entry module",
+  "main": "",
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "libterm_bridge.so": "file:./src/main/cpp/types/libterm_bridge"
+  }
+}

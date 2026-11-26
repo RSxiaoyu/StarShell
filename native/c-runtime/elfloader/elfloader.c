@@ -1,0 +1,331 @@
+#define _GNU_SOURCE
+#include "elfloader.h"
+
+#include <dirent.h>
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef PR_SET_JIT
+#define PR_SET_JIT 0x6a6974L /* ASCII 'jit' */
+#endif
+
+#define PAGE_SZ 4096UL
+#define PAGE_DOWN(x) ((x) & ~(PAGE_SZ - 1))
+#define PAGE_UP(x)   (((x) + PAGE_SZ - 1) & ~(PAGE_SZ - 1))
+
+static void flush_icache_range(uintptr_t start, size_t len) {
+    uintptr_t end = start + len;
+    uintptr_t p;
+    for (p = start & ~63UL; p < end; p += 64) {
+        __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (p = start & ~63UL; p < end; p += 64) {
+        __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+}
+
+static int elf_prot_to_mmap(uint32_t p_flags) {
+    int prot = 0;
+    if (p_flags & PF_R) prot |= PROT_READ;
+    if (p_flags & PF_W) prot |= PROT_WRITE;
+    if (p_flags & PF_X) prot |= PROT_EXEC;
+    return prot;
+}
+
+static int load_elf_image(const char *path,
+                          starshell_elf_info_t *out,
+                          char *interp_path,
+                          size_t interp_cap,
+                          void **mapped_base,
+                          size_t *mapped_span) {
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+
+    Elf64_Ehdr ehdr;
+    if (pread(fd, &ehdr, sizeof(ehdr), 0) != (ssize_t)sizeof(ehdr)) {
+        close(fd);
+        return -ENOEXEC;
+    }
+    if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_machine != EM_AARCH64) {
+        close(fd);
+        return -ENOEXEC;
+    }
+
+    Elf64_Phdr *phdrs = calloc(ehdr.e_phnum, sizeof(Elf64_Phdr));
+    if (!phdrs) {
+        close(fd);
+        return -ENOMEM;
+    }
+    size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
+    if (pread(fd, phdrs, ph_bytes, (off_t)ehdr.e_phoff) != (ssize_t)ph_bytes) {
+        free(phdrs);
+        close(fd);
+        return -ENOEXEC;
+    }
+
+    uintptr_t min_vaddr = UINTPTR_MAX;
+    uintptr_t max_vaddr = 0;
+    if (interp_path && interp_cap > 0) {
+        interp_path[0] = '\0';
+    }
+
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        if (phdrs[i].p_type == PT_LOAD) {
+            if (phdrs[i].p_vaddr < min_vaddr) min_vaddr = phdrs[i].p_vaddr;
+            uintptr_t seg_end = phdrs[i].p_vaddr + phdrs[i].p_memsz;
+            if (seg_end > max_vaddr) max_vaddr = seg_end;
+        } else if (phdrs[i].p_type == PT_INTERP && interp_path && interp_cap > 0) {
+            size_t len = phdrs[i].p_filesz < interp_cap ? phdrs[i].p_filesz : interp_cap - 1;
+            if (pread(fd, interp_path, len, (off_t)phdrs[i].p_offset) == (ssize_t)len) {
+                interp_path[len] = '\0';
+            }
+        }
+    }
+
+    if (min_vaddr >= max_vaddr) {
+        free(phdrs);
+        close(fd);
+        return -ENOEXEC;
+    }
+
+    size_t total_span = PAGE_UP(max_vaddr) - PAGE_DOWN(min_vaddr);
+    void *hint = (ehdr.e_type == ET_DYN) ? NULL : (void *)PAGE_DOWN(min_vaddr);
+    int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | ((ehdr.e_type == ET_EXEC) ? MAP_FIXED : 0);
+
+    void *base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+    if (base == MAP_FAILED) {
+        int err = errno;
+        free(phdrs);
+        close(fd);
+        return -err;
+    }
+
+    uintptr_t load_bias = (ehdr.e_type == ET_DYN)
+                              ? ((uintptr_t)base - PAGE_DOWN(min_vaddr))
+                              : 0;
+
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD) continue;
+        uintptr_t seg_start = load_bias + phdrs[i].p_vaddr;
+        if (phdrs[i].p_filesz > 0) {
+            ssize_t got = pread(fd, (void *)seg_start, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset);
+            if (got != (ssize_t)phdrs[i].p_filesz) {
+                munmap(base, total_span);
+                free(phdrs);
+                close(fd);
+                return -EIO;
+            }
+        }
+        int prot = elf_prot_to_mmap(phdrs[i].p_flags);
+        uintptr_t page_start = PAGE_DOWN(seg_start);
+        uintptr_t page_end = PAGE_UP(seg_start + phdrs[i].p_memsz);
+        if (prot & PROT_EXEC) {
+            flush_icache_range(page_start, page_end - page_start);
+            prctl(PR_SET_JIT, 0, 0, 0, 0);
+            int mrc = mprotect((void *)page_start, page_end - page_start, prot);
+            int merr = errno;
+            if (mrc != 0 && (prot & PROT_WRITE)) {
+                mrc = mprotect((void *)page_start, page_end - page_start, prot & ~PROT_WRITE);
+                merr = errno;
+            }
+            prctl(PR_SET_JIT, 0, 1, 0, 0);
+            if (mrc != 0) {
+                munmap(base, total_span);
+                free(phdrs);
+                close(fd);
+                return -merr;
+            }
+        } else if (mprotect((void *)page_start, page_end - page_start, prot) != 0) {
+            int err = errno;
+            munmap(base, total_span);
+            free(phdrs);
+            close(fd);
+            return -err;
+        }
+    }
+
+    out->entry = load_bias + ehdr.e_entry;
+    out->phdr = load_bias + ehdr.e_phoff;
+    out->phent = ehdr.e_phentsize;
+    out->phnum = ehdr.e_phnum;
+    out->load_bias = load_bias;
+    if (mapped_base) *mapped_base = base;
+    if (mapped_span) *mapped_span = total_span;
+
+    free(phdrs);
+    close(fd);
+    return 0;
+}
+
+int starshell_elf_load_and_exec(const char *elf_path,
+                                int argc,
+                                char *const argv[],
+                                char *const envp[]) {
+    starshell_elf_info_t main_info = {0};
+    char interp[PATH_MAX] = {0};
+    void *main_base = NULL;
+    size_t main_span = 0;
+    int rc = load_elf_image(elf_path, &main_info, interp, sizeof(interp), &main_base, &main_span);
+    if (rc != 0) {
+        return rc;
+    }
+
+    uintptr_t jump_entry = main_info.entry;
+    uintptr_t interp_base = 0;
+    void *ld_base = NULL;
+    size_t ld_span = 0;
+    if (interp[0] != '\0') {
+        char resolved_interp[PATH_MAX] = {0};
+        const char *interp_to_load = interp;
+        if (interp[0] == '/' && access(interp, R_OK) != 0) {
+            const char *sysroot = getenv("STARSHELL_SYSROOT");
+            if (!sysroot || !*sysroot) {
+                if (main_base && main_span) munmap(main_base, main_span);
+                return -ENOENT;
+            }
+            snprintf(resolved_interp, sizeof(resolved_interp), "%s%s", sysroot, interp);
+            interp_to_load = resolved_interp;
+        }
+        starshell_elf_info_t interp_info = {0};
+        rc = load_elf_image(interp_to_load, &interp_info, NULL, 0, &ld_base, &ld_span);
+        if (rc != 0) {
+            if (main_base && main_span) munmap(main_base, main_span);
+            return rc;
+        }
+        jump_entry = interp_info.entry;
+        interp_base = interp_info.load_bias;
+    }
+
+    size_t stack_sz = 2 * 1024 * 1024;
+    void *stack_mem = mmap(NULL, stack_sz, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    if (stack_mem == MAP_FAILED) {
+        int err = errno;
+        if (ld_base && ld_span) munmap(ld_base, ld_span);
+        if (main_base && main_span) munmap(main_base, main_span);
+        return -err;
+    }
+
+    uintptr_t sp = ((uintptr_t)stack_mem + stack_sz) & ~15UL;
+    uint8_t random_bytes[16] = {0x53, 0x74, 0x61, 0x72, 0x53, 0x68, 0x65, 0x6c,
+                                0x6c, 0x45, 0x4c, 0x46, 0x36, 0x34, 0x01, 0x02};
+    sp -= sizeof(random_bytes);
+    uintptr_t random_ptr = sp;
+    memcpy((void *)random_ptr, random_bytes, sizeof(random_bytes));
+
+    int envc = 0;
+    if (envp) {
+        while (envp[envc]) envc++;
+    }
+
+    /* Push auxv, envp, argv, argc onto guest stack */
+    uintptr_t auxv[] = {
+        AT_PHDR,   main_info.phdr,
+        AT_PHENT,  main_info.phent,
+        AT_PHNUM,  main_info.phnum,
+        AT_PAGESZ, PAGE_SZ,
+        AT_BASE,   interp_base,
+        AT_ENTRY,  main_info.entry,
+        AT_RANDOM, random_ptr,
+        AT_UID,    (uintptr_t)getuid(),
+        AT_EUID,   (uintptr_t)geteuid(),
+        AT_GID,    (uintptr_t)getgid(),
+        AT_EGID,   (uintptr_t)getegid(),
+        AT_SECURE, 0,
+        AT_NULL,   0,
+    };
+
+    size_t ptr_slots = 1 + (size_t)argc + 1 + (size_t)envc + 1;
+    sp -= ptr_slots * sizeof(uintptr_t) + sizeof(auxv);
+    sp &= ~15UL;
+
+    uintptr_t *slot = (uintptr_t *)sp;
+    *slot++ = (uintptr_t)argc;
+    for (int i = 0; i < argc; i++) {
+        *slot++ = (uintptr_t)argv[i];
+    }
+    *slot++ = 0;
+    for (int i = 0; i < envc; i++) {
+        *slot++ = (uintptr_t)envp[i];
+    }
+    *slot++ = 0;
+    memcpy((void *)slot, auxv, sizeof(auxv));
+    for (int i = 0; i < envc; i++) {
+        if (strncmp(envp[i], "STARSHELL_ELF_DBG=", 18) == 0) {
+            dprintf(STDERR_FILENO, "[elfloader] %s sp=%p argc=%d envc=%d last_env=%s uid=%d/%d\n",
+                    elf_path, (void *)sp, argc, envc, envc > 0 ? envp[envc - 1] : "(none)",
+                    (int)getuid(), (int)geteuid());
+            break;
+        }
+    }
+
+    /* Emulate kernel execve() FD_CLOEXEC cleanup so parent pipes (e.g. git start_command) see EOF. */
+    DIR *fddir = opendir("/proc/self/fd");
+    if (fddir) {
+        int dfd = dirfd(fddir);
+        struct dirent *de;
+        int to_close[1024];
+        int nclose = 0;
+        while ((de = readdir(fddir)) != NULL) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            int fd = atoi(de->d_name);
+            if (fd >= 3 && fd != dfd && nclose < 1024) {
+                int fl = fcntl(fd, F_GETFD);
+                if (fl >= 0 && (fl & FD_CLOEXEC)) {
+                    to_close[nclose++] = fd;
+                }
+            }
+        }
+        closedir(fddir);
+        for (int i = 0; i < nclose; i++) {
+            close(to_close[i]);
+        }
+    } else {
+        for (int fd = 3; fd < 1024; fd++) {
+            int fl = fcntl(fd, F_GETFD);
+            if (fl >= 0 && (fl & FD_CLOEXEC)) {
+                close(fd);
+            }
+        }
+    }
+
+    /* Emulate kernel execve() signal reset so host/parent handlers don't run under guest TLS. */
+    for (int sig = 1; sig <= 64; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP) continue;
+        struct sigaction cur;
+        if (sigaction(sig, NULL, &cur) == 0) {
+            if ((cur.sa_flags & SA_SIGINFO) ||
+                (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN)) {
+                struct sigaction dfl;
+                memset(&dfl, 0, sizeof(dfl));
+                dfl.sa_handler = SIG_DFL;
+                sigaction(sig, &dfl, NULL);
+            }
+        }
+    }
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+    stack_t dis_ss;
+    memset(&dis_ss, 0, sizeof(dis_ss));
+    dis_ss.ss_flags = SS_DISABLE;
+    sigaltstack(&dis_ss, NULL);
+
+    starshell_guest_switch(jump_entry, sp);
+}

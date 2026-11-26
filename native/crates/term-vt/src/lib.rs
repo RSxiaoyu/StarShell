@@ -1,0 +1,1118 @@
+//! Safe wrapper around `libghostty-vt` 1.0 C ABI and terminal grid state.
+
+use thiserror::Error;
+
+/// Errors returned by the VT state machine.
+#[derive(Debug, Error)]
+pub enum VtError {
+    #[error("invalid terminal dimensions: {cols}x{rows}")]
+    InvalidSize { cols: u16, rows: u16 },
+    #[error("libghostty-vt call failed (code {0})")]
+    NativeInit(i32),
+}
+
+/// Packed RGBA8 color.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rgba8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba8 {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        (self.r as u32)
+            | ((self.g as u32) << 8)
+            | ((self.b as u32) << 16)
+            | ((self.a as u32) << 24)
+    }
+}
+
+/// Bitflags for cell text decorations and cursor state.
+pub mod cell_flags {
+    pub const BOLD: u32 = 1 << 0;
+    pub const ITALIC: u32 = 1 << 1;
+    pub const UNDERLINE: u32 = 1 << 2;
+    pub const CURLY_UNDERLINE: u32 = 1 << 3;
+    pub const STRIKETHROUGH: u32 = 1 << 4;
+    pub const CURSOR: u32 = 1 << 5;
+    pub const WIDE_CONTINUATION: u32 = 1 << 6;
+    pub const WIDE_LEAD: u32 = 1 << 7;
+    pub const CURSOR_BAR: u32 = 1 << 8;
+    pub const INVERSE: u32 = 1 << 9;
+}
+
+/// Render-ready terminal cell snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VtCell {
+    pub codepoint: u32,
+    pub fg: Rgba8,
+    pub bg: Rgba8,
+    pub flags: u32,
+}
+
+impl Default for VtCell {
+    fn default() -> Self {
+        Self {
+            codepoint: b' ' as u32,
+            fg: Rgba8::new(0xE5, 0xE9, 0xF0, 0xFF),
+            bg: Rgba8::new(0x00, 0x00, 0x00, 0xFF),
+            flags: 0,
+        }
+    }
+}
+
+/// Render-ready Kitty graphics placement in viewport coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KittyImagePlacement {
+    pub image_id: u32,
+    pub generation: u64,
+    pub layer: i32,
+    pub z: i32,
+    pub viewport_col: i32,
+    pub viewport_row: i32,
+    pub cell_offset_x: u32,
+    pub cell_offset_y: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+}
+
+/// Decoded RGBA8 pixel buffer for a Kitty graphics image.
+#[derive(Debug, Clone)]
+pub struct KittyImagePixels {
+    pub image_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// C ABI bindings for `libghostty-vt` 1.0 (enabled when `ghostty-ffi` feature is active).
+#[cfg(feature = "ghostty-ffi")]
+pub mod ffi {
+    use core::ffi::c_void;
+
+    pub type GhosttyResult = i32;
+    pub type GhosttyTerminal = *mut c_void;
+    pub type GhosttyRenderState = *mut c_void;
+    pub type GhosttyRenderStateRowIterator = *mut c_void;
+    pub type GhosttyRenderStateRowCells = *mut c_void;
+    pub type GhosttyRenderStateImageIterator = *mut c_void;
+    pub type GhosttyKittyGraphics = *mut c_void;
+    pub type GhosttyKittyGraphicsImage = *mut c_void;
+    pub type GhosttyCell = u64;
+
+    pub const GHOSTTY_SUCCESS: GhosttyResult = 0;
+    pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: i32 = 6;
+    pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: i32 = 11;
+    pub const GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS: i32 = 30;
+    pub const GHOSTTY_TERMINAL_SCREEN_ALTERNATE: i32 = 1;
+    pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA: i32 = 2;
+
+    pub const GHOSTTY_RENDER_STATE_DATA_DIRTY: i32 = 3;
+    pub const GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR: i32 = 4;
+    pub const GHOSTTY_RENDER_STATE_DATA_CURSOR: i32 = 18;
+    pub const GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR: i32 = 22;
+    pub const GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION: i32 = 23;
+    pub const GHOSTTY_IMAGE_PROTOCOL_KITTY: i32 = 0;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL: i32 = 1;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID: i32 = 2;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION: i32 = 3;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER: i32 = 4;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_Z: i32 = 5;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL: i32 = 6;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW: i32 = 7;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X: i32 = 10;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y: i32 = 11;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH: i32 = 12;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT: i32 = 13;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X: i32 = 14;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y: i32 = 15;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH: i32 = 16;
+    pub const GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT: i32 = 17;
+    pub const GHOSTTY_KITTY_IMAGE_FORMAT_RGB: i32 = 0;
+    pub const GHOSTTY_KITTY_IMAGE_FORMAT_RGBA: i32 = 1;
+    pub const GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA: i32 = 3;
+    pub const GHOSTTY_KITTY_IMAGE_FORMAT_GRAY: i32 = 4;
+    pub const GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH: i32 = 3;
+    pub const GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT: i32 = 4;
+    pub const GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT: i32 = 5;
+    pub const GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS: i32 = 7;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct GhosttyString {
+        pub ptr: *const u8,
+        pub len: usize,
+    }
+    pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: i32 = 3;
+    pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW: i32 = 1;
+    pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE: i32 = 2;
+    pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR: i32 = 5;
+    pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR: i32 = 6;
+    pub const GHOSTTY_CELL_DATA_CODEPOINT: i32 = 1;
+    pub const GHOSTTY_CELL_DATA_WIDE: i32 = 3;
+    pub const GHOSTTY_CELL_WIDE_WIDE: i32 = 1;
+    pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: i32 = 2;
+    pub const GHOSTTY_STYLE_FLAG_BOLD: u16 = 1 << 0;
+    pub const GHOSTTY_STYLE_FLAG_ITALIC: u16 = 1 << 1;
+    pub const GHOSTTY_STYLE_FLAG_INVERSE: u16 = 1 << 4;
+    pub const GHOSTTY_STYLE_FLAG_STRIKETHROUGH: u16 = 1 << 6;
+    pub const GHOSTTY_STYLE_UNDERLINE_SHIFT: u16 = 8;
+    pub const GHOSTTY_STYLE_UNDERLINE_MASK: u16 = 0x7 << 8;
+    pub const GHOSTTY_SGR_UNDERLINE_CURLY: u16 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct GhosttyStyle {
+        pub fg_color: [u8; 4],
+        pub bg_color: [u8; 4],
+        pub underline_color: [u8; 4],
+        pub flags: u16,
+        pub reserved: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct GhosttyColorRgb {
+        pub r: u8,
+        pub g: u8,
+        pub b: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct GhosttyRenderStateCursor {
+        pub size: usize,
+        pub viewport_has_value: bool,
+        pub viewport_x: u16,
+        pub viewport_y: u16,
+        pub wide_tail: bool,
+        pub visible: bool,
+        pub blinking: bool,
+        pub password_input: bool,
+        pub visual_style: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub union GhosttyTerminalScrollViewportValue {
+        pub delta: isize,
+        pub row: usize,
+        pub delta_prompt: isize,
+        pub _padding: [u64; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct GhosttyTerminalScrollViewport {
+        pub tag: i32,
+        pub value: GhosttyTerminalScrollViewportValue,
+    }
+
+    unsafe extern "C" {
+        pub fn ghostty_terminal_new(
+            allocator: *const c_void,
+            terminal: *mut GhosttyTerminal,
+            cols: u16,
+            rows: u16,
+        ) -> GhosttyResult;
+        pub fn ghostty_terminal_free(terminal: GhosttyTerminal);
+        pub fn ghostty_terminal_resize(
+            terminal: GhosttyTerminal,
+            cols: u16,
+            rows: u16,
+            cell_width_px: u32,
+            cell_height_px: u32,
+        ) -> GhosttyResult;
+        pub fn ghostty_terminal_vt_write(terminal: GhosttyTerminal, data: *const u8, len: usize);
+        pub fn ghostty_terminal_scroll_viewport(
+            terminal: GhosttyTerminal,
+            behavior: GhosttyTerminalScrollViewport,
+        ) -> GhosttyResult;
+        pub fn ghostty_terminal_get(
+            terminal: GhosttyTerminal,
+            data: i32,
+            out: *mut c_void,
+        ) -> GhosttyResult;
+
+        pub fn ghostty_render_state_new(
+            allocator: *const c_void,
+            state: *mut GhosttyRenderState,
+        ) -> GhosttyResult;
+        pub fn ghostty_render_state_free(state: GhosttyRenderState);
+        pub fn ghostty_render_state_update(
+            state: GhosttyRenderState,
+            terminal: GhosttyTerminal,
+        ) -> GhosttyResult;
+        pub fn ghostty_render_state_clean(state: GhosttyRenderState) -> GhosttyResult;
+        pub fn ghostty_render_state_get(
+            state: GhosttyRenderState,
+            data: i32,
+            out: *mut c_void,
+        ) -> GhosttyResult;
+
+        pub fn ghostty_render_state_row_iterator_new(
+            allocator: *const c_void,
+            out_iterator: *mut GhosttyRenderStateRowIterator,
+        ) -> GhosttyResult;
+        pub fn ghostty_render_state_row_iterator_free(iterator: GhosttyRenderStateRowIterator);
+        pub fn ghostty_render_state_row_iterator_next(
+            iterator: GhosttyRenderStateRowIterator,
+        ) -> bool;
+        pub fn ghostty_render_state_row_get(
+            iterator: GhosttyRenderStateRowIterator,
+            data: i32,
+            out: *mut c_void,
+        ) -> GhosttyResult;
+
+        pub fn ghostty_render_state_row_cells_new(
+            allocator: *const c_void,
+            out_cells: *mut GhosttyRenderStateRowCells,
+        ) -> GhosttyResult;
+        pub fn ghostty_render_state_row_cells_free(cells: GhosttyRenderStateRowCells);
+        pub fn ghostty_render_state_row_cells_next(cells: GhosttyRenderStateRowCells) -> bool;
+        pub fn ghostty_render_state_row_cells_get(
+            cells: GhosttyRenderStateRowCells,
+            data: i32,
+            out: *mut c_void,
+        ) -> GhosttyResult;
+        pub fn ghostty_cell_get(cell: GhosttyCell, data: i32, out: *mut c_void) -> GhosttyResult;
+
+        pub fn ghostty_render_state_image_iterator_new(
+            allocator: *const c_void,
+            out_iterator: *mut GhosttyRenderStateImageIterator,
+        ) -> GhosttyResult;
+        pub fn ghostty_render_state_image_iterator_free(iterator: GhosttyRenderStateImageIterator);
+        pub fn ghostty_render_state_image_iterator_next(
+            iterator: GhosttyRenderStateImageIterator,
+        ) -> bool;
+        pub fn ghostty_render_state_image_get(
+            iterator: GhosttyRenderStateImageIterator,
+            data: i32,
+            out: *mut c_void,
+        ) -> GhosttyResult;
+
+        pub fn ghostty_kitty_graphics_image(
+            graphics: GhosttyKittyGraphics,
+            image_id: u32,
+        ) -> GhosttyKittyGraphicsImage;
+        pub fn ghostty_kitty_graphics_image_get(
+            image: GhosttyKittyGraphicsImage,
+            data: i32,
+            out: *mut c_void,
+        ) -> GhosttyResult;
+    }
+}
+
+/// Terminal state machine facade backed by `libghostty-vt` 1.0.
+pub struct VtTerminal {
+    cols: u16,
+    rows: u16,
+    #[cfg(not(feature = "ghostty-ffi"))]
+    cursor_col: u16,
+    #[cfg(not(feature = "ghostty-ffi"))]
+    cursor_row: u16,
+    cells: Vec<VtCell>,
+    dirty: bool,
+    #[cfg(feature = "ghostty-ffi")]
+    raw: ffi::GhosttyTerminal,
+    #[cfg(feature = "ghostty-ffi")]
+    render_state: ffi::GhosttyRenderState,
+    #[cfg(feature = "ghostty-ffi")]
+    row_iter: ffi::GhosttyRenderStateRowIterator,
+    #[cfg(feature = "ghostty-ffi")]
+    row_cells: ffi::GhosttyRenderStateRowCells,
+    #[cfg(feature = "ghostty-ffi")]
+    image_iter: ffi::GhosttyRenderStateImageIterator,
+    #[cfg(feature = "ghostty-ffi")]
+    last_image_gen: u64,
+    #[cfg(feature = "ghostty-ffi")]
+    last_cursor: Option<(u16, u16)>,
+}
+
+// SAFETY: `VtTerminal` owns its opaque `libghostty-vt` handles exclusively and is guarded by `Mutex`.
+#[cfg(feature = "ghostty-ffi")]
+unsafe impl Send for VtTerminal {}
+
+impl VtTerminal {
+    /// Creates a new terminal grid with `cols` x `rows` dimensions.
+    pub fn new(cols: u16, rows: u16) -> Result<Self, VtError> {
+        if cols == 0 || rows == 0 {
+            return Err(VtError::InvalidSize { cols, rows });
+        }
+
+        #[cfg(feature = "ghostty-ffi")]
+        let (raw, render_state, row_iter, row_cells, image_iter) = {
+            let mut term: ffi::GhosttyTerminal = core::ptr::null_mut();
+            let rc = unsafe { ffi::ghostty_terminal_new(core::ptr::null(), &mut term, cols, rows) };
+            if rc != ffi::GHOSTTY_SUCCESS || term.is_null() {
+                return Err(VtError::NativeInit(rc));
+            }
+            let mut rs: ffi::GhosttyRenderState = core::ptr::null_mut();
+            let rc2 = unsafe { ffi::ghostty_render_state_new(core::ptr::null(), &mut rs) };
+            if rc2 != ffi::GHOSTTY_SUCCESS || rs.is_null() {
+                unsafe { ffi::ghostty_terminal_free(term) };
+                return Err(VtError::NativeInit(rc2));
+            }
+            let mut ri: ffi::GhosttyRenderStateRowIterator = core::ptr::null_mut();
+            let rc3 =
+                unsafe { ffi::ghostty_render_state_row_iterator_new(core::ptr::null(), &mut ri) };
+            if rc3 != ffi::GHOSTTY_SUCCESS || ri.is_null() {
+                unsafe {
+                    ffi::ghostty_render_state_free(rs);
+                    ffi::ghostty_terminal_free(term);
+                }
+                return Err(VtError::NativeInit(rc3));
+            }
+            let mut rcells: ffi::GhosttyRenderStateRowCells = core::ptr::null_mut();
+            let rc4 =
+                unsafe { ffi::ghostty_render_state_row_cells_new(core::ptr::null(), &mut rcells) };
+            if rc4 != ffi::GHOSTTY_SUCCESS || rcells.is_null() {
+                unsafe {
+                    ffi::ghostty_render_state_row_iterator_free(ri);
+                    ffi::ghostty_render_state_free(rs);
+                    ffi::ghostty_terminal_free(term);
+                }
+                return Err(VtError::NativeInit(rc4));
+            }
+            let mut ii: ffi::GhosttyRenderStateImageIterator = core::ptr::null_mut();
+            let rc5 =
+                unsafe { ffi::ghostty_render_state_image_iterator_new(core::ptr::null(), &mut ii) };
+            if rc5 != ffi::GHOSTTY_SUCCESS || ii.is_null() {
+                unsafe {
+                    ffi::ghostty_render_state_row_cells_free(rcells);
+                    ffi::ghostty_render_state_row_iterator_free(ri);
+                    ffi::ghostty_render_state_free(rs);
+                    ffi::ghostty_terminal_free(term);
+                }
+                return Err(VtError::NativeInit(rc5));
+            }
+            (term, rs, ri, rcells, ii)
+        };
+
+        let len = (cols as usize) * (rows as usize);
+        Ok(Self {
+            cols,
+            rows,
+            #[cfg(not(feature = "ghostty-ffi"))]
+            cursor_col: 0,
+            #[cfg(not(feature = "ghostty-ffi"))]
+            cursor_row: 0,
+            cells: vec![VtCell::default(); len],
+            dirty: true,
+            #[cfg(feature = "ghostty-ffi")]
+            raw,
+            #[cfg(feature = "ghostty-ffi")]
+            render_state,
+            #[cfg(feature = "ghostty-ffi")]
+            row_iter,
+            #[cfg(feature = "ghostty-ffi")]
+            row_cells,
+            #[cfg(feature = "ghostty-ffi")]
+            image_iter,
+            #[cfg(feature = "ghostty-ffi")]
+            last_image_gen: 0,
+            #[cfg(feature = "ghostty-ffi")]
+            last_cursor: None,
+        })
+    }
+
+    /// Feeds raw VT/ANSI byte stream into the terminal parser.
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        #[cfg(feature = "ghostty-ffi")]
+        {
+            unsafe {
+                ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
+            }
+            self.sync_render_state();
+        }
+
+        #[cfg(not(feature = "ghostty-ffi"))]
+        {
+            let text = String::from_utf8_lossy(bytes);
+            for ch in text.chars() {
+                match ch {
+                    '\n' => {
+                        self.cursor_col = 0;
+                        if self.cursor_row + 1 < self.rows {
+                            self.cursor_row += 1;
+                        }
+                    }
+                    '\r' => {
+                        self.cursor_col = 0;
+                    }
+                    c if !c.is_control() => {
+                        let idx = (self.cursor_row as usize) * (self.cols as usize)
+                            + (self.cursor_col as usize);
+                        if let Some(cell) = self.cells.get_mut(idx) {
+                            cell.codepoint = c as u32;
+                            self.dirty = true;
+                        }
+                        if self.cursor_col + 1 < self.cols {
+                            self.cursor_col += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Scrolls the terminal scrollback viewport by `delta_rows` (negative = up, positive = down).
+    pub fn scroll_viewport(&mut self, delta_rows: isize) {
+        if delta_rows != 0 {
+            #[cfg(feature = "ghostty-ffi")]
+            unsafe {
+                let behavior = ffi::GhosttyTerminalScrollViewport {
+                    tag: ffi::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
+                    value: ffi::GhosttyTerminalScrollViewportValue { delta: delta_rows },
+                };
+                if ffi::ghostty_terminal_scroll_viewport(self.raw, behavior)
+                    == ffi::GHOSTTY_SUCCESS
+                {
+                    self.sync_render_state();
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when the alternate screen buffer is active (e.g., `nvim`, `htop`, `tmux`).
+    pub fn is_alternate_screen(&self) -> bool {
+        #[cfg(feature = "ghostty-ffi")]
+        unsafe {
+            let mut screen: i32 = 0;
+            if ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+                (&mut screen as *mut i32).cast::<core::ffi::c_void>(),
+            ) == ffi::GHOSTTY_SUCCESS
+            {
+                return screen == ffi::GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when the running application enabled mouse tracking.
+    pub fn is_mouse_tracking(&self) -> bool {
+        #[cfg(feature = "ghostty-ffi")]
+        unsafe {
+            let mut mode: i32 = 0;
+            if ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING,
+                (&mut mode as *mut i32).cast::<core::ffi::c_void>(),
+            ) == ffi::GHOSTTY_SUCCESS
+            {
+                return mode != 0;
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "ghostty-ffi")]
+    fn sync_render_state(&mut self) {
+        use core::ffi::c_void;
+        unsafe {
+            if ffi::ghostty_render_state_update(self.render_state, self.raw) != ffi::GHOSTTY_SUCCESS
+            {
+                return;
+            }
+            let mut dirty_kind: i32 = 0;
+            let _ = ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                (&mut dirty_kind as *mut i32).cast::<c_void>(),
+            );
+            let mut img_gen = 0u64;
+            if ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION,
+                (&mut img_gen as *mut u64).cast::<c_void>(),
+            ) == ffi::GHOSTTY_SUCCESS
+                && img_gen != self.last_image_gen
+            {
+                self.last_image_gen = img_gen;
+                self.dirty = true;
+            }
+            let mut cursor = ffi::GhosttyRenderStateCursor {
+                size: core::mem::size_of::<ffi::GhosttyRenderStateCursor>(),
+                ..Default::default()
+            };
+            let has_cursor = ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                (&mut cursor as *mut ffi::GhosttyRenderStateCursor).cast::<c_void>(),
+            ) == ffi::GHOSTTY_SUCCESS
+                && cursor.visible
+                && cursor.viewport_has_value;
+            let cur_pos = if has_cursor {
+                Some((cursor.viewport_x, cursor.viewport_y))
+            } else {
+                None
+            };
+            if dirty_kind == 0 {
+                if cur_pos != self.last_cursor {
+                    if let Some((ox, oy)) = self.last_cursor
+                        && (oy as usize) < self.rows as usize
+                        && (ox as usize) < self.cols as usize
+                    {
+                        let oidx = (oy as usize) * (self.cols as usize) + (ox as usize);
+                        self.cells[oidx].flags &= !(cell_flags::CURSOR | cell_flags::CURSOR_BAR);
+                    }
+                    if let Some((nx, ny)) = cur_pos
+                        && (ny as usize) < self.rows as usize
+                        && (nx as usize) < self.cols as usize
+                    {
+                        let nidx = (ny as usize) * (self.cols as usize) + (nx as usize);
+                        self.cells[nidx].flags |= cell_flags::CURSOR | cell_flags::CURSOR_BAR;
+                    }
+                    self.last_cursor = cur_pos;
+                    self.dirty = true;
+                }
+                return;
+            }
+            self.last_cursor = cur_pos;
+
+            let mut iter = self.row_iter;
+            if ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                (&mut iter as *mut ffi::GhosttyRenderStateRowIterator).cast::<c_void>(),
+            ) != ffi::GHOSTTY_SUCCESS
+            {
+                return;
+            }
+
+            let mut row_idx = 0usize;
+            while ffi::ghostty_render_state_row_iterator_next(self.row_iter)
+                && row_idx < self.rows as usize
+            {
+                let mut rcells = self.row_cells;
+                if ffi::ghostty_render_state_row_get(
+                    self.row_iter,
+                    ffi::GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                    (&mut rcells as *mut ffi::GhosttyRenderStateRowCells).cast::<c_void>(),
+                ) != ffi::GHOSTTY_SUCCESS
+                {
+                    row_idx += 1;
+                    continue;
+                }
+
+                let mut col_idx = 0usize;
+                while ffi::ghostty_render_state_row_cells_next(self.row_cells)
+                    && col_idx < self.cols as usize
+                {
+                    let mut raw_cell: ffi::GhosttyCell = 0;
+                    let _ = ffi::ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+                        (&mut raw_cell as *mut ffi::GhosttyCell).cast::<c_void>(),
+                    );
+
+                    let mut cp: u32 = 0;
+                    let _ = ffi::ghostty_cell_get(
+                        raw_cell,
+                        ffi::GHOSTTY_CELL_DATA_CODEPOINT,
+                        (&mut cp as *mut u32).cast::<c_void>(),
+                    );
+
+                    let mut wide: i32 = 0;
+                    let _ = ffi::ghostty_cell_get(
+                        raw_cell,
+                        ffi::GHOSTTY_CELL_DATA_WIDE,
+                        (&mut wide as *mut i32).cast::<c_void>(),
+                    );
+
+                    let mut fg_rgb = ffi::GhosttyColorRgb {
+                        r: 0xE5,
+                        g: 0xE9,
+                        b: 0xF0,
+                    };
+                    let _ = ffi::ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+                        (&mut fg_rgb as *mut ffi::GhosttyColorRgb).cast::<c_void>(),
+                    );
+
+                    let mut bg_rgb = ffi::GhosttyColorRgb {
+                        r: 0x00,
+                        g: 0x00,
+                        b: 0x00,
+                    };
+                    let _ = ffi::ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+                        (&mut bg_rgb as *mut ffi::GhosttyColorRgb).cast::<c_void>(),
+                    );
+
+                    let mut style = ffi::GhosttyStyle::default();
+                    let _ = ffi::ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                        (&mut style as *mut ffi::GhosttyStyle).cast::<c_void>(),
+                    );
+
+                    let mut flags = 0u32;
+                    if (style.flags & ffi::GHOSTTY_STYLE_FLAG_BOLD) != 0 {
+                        flags |= cell_flags::BOLD;
+                    }
+                    if (style.flags & ffi::GHOSTTY_STYLE_FLAG_ITALIC) != 0 {
+                        flags |= cell_flags::ITALIC;
+                    }
+                    if (style.flags & ffi::GHOSTTY_STYLE_FLAG_INVERSE) != 0 {
+                        flags |= cell_flags::INVERSE;
+                    }
+                    if (style.flags & ffi::GHOSTTY_STYLE_FLAG_STRIKETHROUGH) != 0 {
+                        flags |= cell_flags::STRIKETHROUGH;
+                    }
+                    let ul = (style.flags & ffi::GHOSTTY_STYLE_UNDERLINE_MASK)
+                        >> ffi::GHOSTTY_STYLE_UNDERLINE_SHIFT;
+                    if ul == ffi::GHOSTTY_SGR_UNDERLINE_CURLY {
+                        flags |= cell_flags::CURLY_UNDERLINE;
+                    } else if ul != 0 {
+                        flags |= cell_flags::UNDERLINE;
+                    }
+                    if wide == ffi::GHOSTTY_CELL_WIDE_WIDE {
+                        flags |= cell_flags::WIDE_LEAD;
+                    } else if wide == ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL {
+                        flags |= cell_flags::WIDE_CONTINUATION;
+                    }
+                    if has_cursor
+                        && row_idx == cursor.viewport_y as usize
+                        && col_idx == cursor.viewport_x as usize
+                    {
+                        flags |= cell_flags::CURSOR | cell_flags::CURSOR_BAR;
+                    }
+
+                    let idx = row_idx * (self.cols as usize) + col_idx;
+                    self.cells[idx] = VtCell {
+                        codepoint: if cp == 0 { b' ' as u32 } else { cp },
+                        fg: Rgba8::new(fg_rgb.r, fg_rgb.g, fg_rgb.b, 0xFF),
+                        bg: Rgba8::new(bg_rgb.r, bg_rgb.g, bg_rgb.b, 0xFF),
+                        flags,
+                    };
+                    col_idx += 1;
+                }
+                row_idx += 1;
+            }
+            let _ = ffi::ghostty_render_state_clean(self.render_state);
+            self.dirty = true;
+        }
+    }
+
+    /// Resizes the terminal grid and marks all rows dirty.
+    pub fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_w_px: u32,
+        cell_h_px: u32,
+    ) -> Result<(), VtError> {
+        if cols == 0 || rows == 0 {
+            return Err(VtError::InvalidSize { cols, rows });
+        }
+
+        #[cfg(feature = "ghostty-ffi")]
+        {
+            let rc = unsafe {
+                ffi::ghostty_terminal_resize(self.raw, cols, rows, cell_w_px, cell_h_px)
+            };
+            if rc != ffi::GHOSTTY_SUCCESS {
+                return Err(VtError::NativeInit(rc));
+            }
+        }
+        #[cfg(not(feature = "ghostty-ffi"))]
+        let _ = (cell_w_px, cell_h_px);
+
+        self.cols = cols;
+        self.rows = rows;
+        #[cfg(not(feature = "ghostty-ffi"))]
+        {
+            self.cursor_col = self.cursor_col.min(cols - 1);
+            self.cursor_row = self.cursor_row.min(rows - 1);
+        }
+        self.cells
+            .resize((cols as usize) * (rows as usize), VtCell::default());
+        #[cfg(feature = "ghostty-ffi")]
+        self.sync_render_state();
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    pub fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    pub fn cells(&self) -> &[VtCell] {
+        &self.cells
+    }
+
+    pub fn has_dirty_rows(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn clear_dirty_rows(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Returns visible Kitty graphics placements sorted by layer and z-index.
+    /// Zero-allocation fast path when no images are active.
+    pub fn image_placements(&self) -> Vec<KittyImagePlacement> {
+        #[cfg(not(feature = "ghostty-ffi"))]
+        {
+            Vec::new()
+        }
+        #[cfg(feature = "ghostty-ffi")]
+        unsafe {
+            use core::ffi::c_void;
+            let mut img_gen = 0u64;
+            if ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION,
+                (&mut img_gen as *mut u64).cast::<c_void>(),
+            ) != ffi::GHOSTTY_SUCCESS
+                || img_gen == 0
+            {
+                return Vec::new();
+            }
+
+            let mut iter = self.image_iter;
+            if ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR,
+                (&mut iter as *mut ffi::GhosttyRenderStateImageIterator).cast::<c_void>(),
+            ) != ffi::GHOSTTY_SUCCESS
+            {
+                return Vec::new();
+            }
+
+            let mut out = Vec::new();
+            while ffi::ghostty_render_state_image_iterator_next(self.image_iter) {
+                let mut protocol = -1i32;
+                if ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL,
+                    (&mut protocol as *mut i32).cast::<c_void>(),
+                ) != ffi::GHOSTTY_SUCCESS
+                    || protocol != ffi::GHOSTTY_IMAGE_PROTOCOL_KITTY
+                {
+                    continue;
+                }
+                let mut image_id = 0u32;
+                let mut generation = 0u64;
+                let mut layer = 0i32;
+                let mut z = 0i32;
+                let mut viewport_col = 0i32;
+                let mut viewport_row = 0i32;
+                let mut cell_offset_x = 0u32;
+                let mut cell_offset_y = 0u32;
+                let mut pixel_width = 0u32;
+                let mut pixel_height = 0u32;
+                let mut source_x = 0u32;
+                let mut source_y = 0u32;
+                let mut source_width = 0u32;
+                let mut source_height = 0u32;
+
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID,
+                    (&mut image_id as *mut u32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION,
+                    (&mut generation as *mut u64).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER,
+                    (&mut layer as *mut i32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_Z,
+                    (&mut z as *mut i32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL,
+                    (&mut viewport_col as *mut i32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW,
+                    (&mut viewport_row as *mut i32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X,
+                    (&mut cell_offset_x as *mut u32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y,
+                    (&mut cell_offset_y as *mut u32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH,
+                    (&mut pixel_width as *mut u32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT,
+                    (&mut pixel_height as *mut u32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X,
+                    (&mut source_x as *mut u32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y,
+                    (&mut source_y as *mut u32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH,
+                    (&mut source_width as *mut u32).cast::<c_void>(),
+                );
+                let _ = ffi::ghostty_render_state_image_get(
+                    self.image_iter,
+                    ffi::GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT,
+                    (&mut source_height as *mut u32).cast::<c_void>(),
+                );
+                if pixel_width == 0 || pixel_height == 0 {
+                    continue;
+                }
+                out.push(KittyImagePlacement {
+                    image_id,
+                    generation,
+                    layer,
+                    z,
+                    viewport_col,
+                    viewport_row,
+                    cell_offset_x,
+                    cell_offset_y,
+                    pixel_width,
+                    pixel_height,
+                    source_x,
+                    source_y,
+                    source_width,
+                    source_height,
+                });
+            }
+            out.sort_by_key(|p| (p.layer, p.z));
+            out
+        }
+    }
+
+    /// Reads decoded pixel data (Wuffs PNG / zlib already decoded by `libghostty-vt`) as RGBA8.
+    pub fn kitty_image_rgba(&self, image_id: u32) -> Option<KittyImagePixels> {
+        #[cfg(not(feature = "ghostty-ffi"))]
+        {
+            let _ = image_id;
+            None
+        }
+        #[cfg(feature = "ghostty-ffi")]
+        unsafe {
+            use core::ffi::c_void;
+            let mut gfx: ffi::GhosttyKittyGraphics = core::ptr::null_mut();
+            if ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS,
+                (&mut gfx as *mut ffi::GhosttyKittyGraphics).cast::<c_void>(),
+            ) != ffi::GHOSTTY_SUCCESS
+                || gfx.is_null()
+            {
+                return None;
+            }
+            let img = ffi::ghostty_kitty_graphics_image(gfx, image_id);
+            if img.is_null() {
+                return None;
+            }
+            let mut width = 0u32;
+            let mut height = 0u32;
+            let mut format = -1i32;
+            let mut pixels = ffi::GhosttyString::default();
+            if ffi::ghostty_kitty_graphics_image_get(
+                img,
+                ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,
+                (&mut width as *mut u32).cast::<c_void>(),
+            ) != ffi::GHOSTTY_SUCCESS
+                || ffi::ghostty_kitty_graphics_image_get(
+                    img,
+                    ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,
+                    (&mut height as *mut u32).cast::<c_void>(),
+                ) != ffi::GHOSTTY_SUCCESS
+                || ffi::ghostty_kitty_graphics_image_get(
+                    img,
+                    ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
+                    (&mut format as *mut i32).cast::<c_void>(),
+                ) != ffi::GHOSTTY_SUCCESS
+                || ffi::ghostty_kitty_graphics_image_get(
+                    img,
+                    ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
+                    (&mut pixels as *mut ffi::GhosttyString).cast::<c_void>(),
+                ) != ffi::GHOSTTY_SUCCESS
+                || pixels.ptr.is_null()
+                || pixels.len == 0
+                || width == 0
+                || height == 0
+            {
+                return None;
+            }
+            let raw = core::slice::from_raw_parts(pixels.ptr, pixels.len);
+            let px_count = (width as usize).saturating_mul(height as usize);
+            let rgba = match format {
+                ffi::GHOSTTY_KITTY_IMAGE_FORMAT_RGBA => raw.to_vec(),
+                ffi::GHOSTTY_KITTY_IMAGE_FORMAT_RGB => {
+                    let mut buf = Vec::with_capacity(px_count * 4);
+                    for chunk in raw.as_chunks::<3>().0 {
+                        buf.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 0xFF]);
+                    }
+                    buf
+                }
+                ffi::GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA => {
+                    let mut buf = Vec::with_capacity(px_count * 4);
+                    for chunk in raw.as_chunks::<2>().0 {
+                        buf.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+                    }
+                    buf
+                }
+                ffi::GHOSTTY_KITTY_IMAGE_FORMAT_GRAY => {
+                    let mut buf = Vec::with_capacity(px_count * 4);
+                    for &g in raw {
+                        buf.extend_from_slice(&[g, g, g, 0xFF]);
+                    }
+                    buf
+                }
+                _ => return None,
+            };
+            Some(KittyImagePixels {
+                image_id,
+                width,
+                height,
+                rgba,
+            })
+        }
+    }
+
+    /// Extracts all viewport rows joined by newlines (for native selection overlay).
+    pub fn viewport_text(&self) -> String {
+        let mut lines = Vec::with_capacity(self.rows as usize);
+        for r in 0..self.rows {
+            lines.push(self.row_text(r));
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    /// Extracts trimmed text for a single viewport row.
+    pub fn row_text(&self, row: u16) -> String {
+        if row >= self.rows {
+            return String::new();
+        }
+        let cols = self.cols as usize;
+        let base = (row as usize) * cols;
+        let mut s = String::new();
+        for c in 0..cols {
+            let cell = self.cells[base + c];
+            if (cell.flags & cell_flags::WIDE_CONTINUATION) != 0 {
+                continue;
+            }
+            if cell.codepoint >= 0x20
+                && let Some(ch) = char::from_u32(cell.codepoint)
+            {
+                s.push(ch);
+            } else {
+                s.push(' ');
+            }
+        }
+        s.trim_end().to_string()
+    }
+
+    /// Extracts the OSC 133 command block (or contiguous non-empty lines) around `row`.
+    pub fn get_command_block_at(&self, row: u16) -> String {
+        if row >= self.rows {
+            return String::new();
+        }
+        let is_prompt = |text: &str| {
+            let t = text.trim_start();
+            t.starts_with("$ ") || t.starts_with("# ") || t == "$" || t == "#"
+        };
+        let mut start = row;
+        while start > 0 {
+            let prev = self.row_text(start - 1);
+            if prev.is_empty() || is_prompt(&prev) {
+                break;
+            }
+            start -= 1;
+        }
+        let mut end = row;
+        while end + 1 < self.rows {
+            let next = self.row_text(end + 1);
+            if next.is_empty() || is_prompt(&next) {
+                break;
+            }
+            end += 1;
+        }
+        let mut lines = Vec::new();
+        for r in start..=end {
+            let line = self.row_text(r);
+            if !line.is_empty() {
+                lines.push(line);
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+#[cfg(feature = "ghostty-ffi")]
+impl Drop for VtTerminal {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::ghostty_render_state_image_iterator_free(self.image_iter);
+            ffi::ghostty_render_state_row_cells_free(self.row_cells);
+            ffi::ghostty_render_state_row_iterator_free(self.row_iter);
+            ffi::ghostty_render_state_free(self.render_state);
+            ffi::ghostty_terminal_free(self.raw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vt_write_and_dirty_tracking() {
+        let mut vt = VtTerminal::new(80, 24).expect("valid terminal");
+        assert!(vt.has_dirty_rows());
+        vt.clear_dirty_rows();
+        assert!(!vt.has_dirty_rows());
+
+        vt.write_bytes(b"StarShell");
+        assert!(vt.has_dirty_rows());
+        assert_eq!(vt.cells()[0].codepoint, 'S' as u32);
+        assert_eq!(vt.cells()[8].codepoint, 'l' as u32);
+    }
+}
