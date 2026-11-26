@@ -1,1 +1,1 @@
-bash -c 'dpkg --unpack /tmp/p2.deb 2>&1 | tail -22; echo DDONE'
+bash -c 'echo ROOTLS; ls -ld /; ls / 2>&1 | head -8; echo END'
