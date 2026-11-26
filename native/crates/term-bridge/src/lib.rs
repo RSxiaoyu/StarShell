@@ -1060,6 +1060,12 @@ pub fn prepare_runtime(dest: String) -> bool {
             ok = false;
         }
     }
+    // dpkg-preconfigure (debconf hook) feeds package lists to dpkg over stdin, which is not
+    // reliable under the emulated tty; debconf is not needed for the CLI environment.
+    let debconf_hook = std::path::Path::new(&dest).join("etc/apt/apt.conf.d/70debconf");
+    if debconf_hook.exists() {
+        let _ = std::fs::remove_file(&debconf_hook);
+    }
     log_message(LOG_INFO, &format!("prepare_runtime {dest} ok={ok}"));
     ok
 }
