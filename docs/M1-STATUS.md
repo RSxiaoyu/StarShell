@@ -1,19 +1,19 @@
-# M1 状态：apt/dpkg 完整可用；perl threads 仍卡在 @INC 查找（2026-11-26 22:0x）
+# M1 状态：apt/dpkg + perl threads 全部通过（2026-11-26 22:13）
 
-## 已打通
-- **apt install 端到端**：less、perl-modules-5.38、perl 全部完成（INST=0）。
-- **dpkg configure 全链路**：`dpkg --configure -a` 成功 `Setting up libc-bin (2.39-0ubuntu8.5)`。
-- **ldconfig 拦截生效**：execve 入口按 basename 拦截 `ldconfig/ldconfig.real` → `_exit(0)`；apt 升级覆盖文件也不受影响（LDC=0，libc-bin configure 通过）。
-- **中间目录软链展开生效**：`resolve_components_host()` 逐段展开 sidecar；`/usr/lib/aarch64-linux-gnu/perl/5.38`（→5.38.2）下的 `threads.pm` 已能被 `open()` 打开（OPEN=OK）。
+## 里程碑
+- **apt install 端到端**：less / perl-modules-5.38 / perl 完成（INST=0）。
+- **dpkg configure 全通**：libc-bin 2.39-0ubuntu8.5 配置成功。
+- **perl 线程验证通过**：`perl -e 'use threads; threads->create(...)->join'` → **THREAD_OK**。
+  - 证明 clone3 回退/rseq 处理正常（pthread_create 成功）；
+  - 证明 sidecar 软链与 dlopen 在真实发行版运行时可穿透。
 
-## 剩余
-- `perl -e 'use threads'` 仍报 "Can't locate threads.pm in @INC"，但：
-  - `dpkg -S` 确认文件在 `libperl5.38t64`；
-  - 直接 `perl -e 'open(..., "/usr/lib/aarch64-linux-gnu/perl/5.38/threads.pm")'` 返回 **OPEN=OK**。
-  - 说明 perl 内部 @INC 搜索路径与 shim 的 open/stat 视图仍有细微差异（可能是 perl 用 openat/fstatat 组合或对 @INC 目录先做 stat 再拼路径），下一步用 STARSHELL 调试日志比对具体 syscall 路径。
-- P0-7 tty/SIGWINCH 未收口。
+## 相关 shim 修复（本轮）
+- `stat64/lstat64/fstatat64/fstat64`：perl 用 LFS 变体做文件测试，之前未拦截导致 threads.pm "找不到"。
+- `dlopen` 路径翻译：ld.so 内部不走 shim，绝对路径经 remap + 中间目录 sidecar 展开后再 dlopen（threads.so 加载成功）。
+- execve 拦截 `ldconfig/ldconfig.real` → _exit(0)（Gemini 方案），libc-bin configure 不再 127。
+- `resolve_components_host()` 中间目录 sidecar 逐段展开。
 
-## 下一步
-1. 记录 perl require 期间实际调用的 open/stat 路径（shim 增加 STARSHELL_PATH_DBG 日志）定位差异。
-2. threads 通过后验证 clone3/rseq 补丁。
-3. P0-7 + 清理 probe/临时设施。
+## 剩余（收尾）
+- P0-7：tty/SIGWINCH（isatty 已真实判定；SIGWINCH 只到会话 leader）。
+- 清理开发临时设施：rawfile/debug/probe.txt、EntryAbility 自动探针、GLIBC_BUILD_TAG 流程说明。
+- M2/M3：node/npm、真实脚本场景批测。

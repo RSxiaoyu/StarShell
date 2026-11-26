@@ -1214,6 +1214,43 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
     return real_linkat ? real_linkat(olddirfd, oldpath, newdirfd, newpath, flags) : -1;
 }
 
+typedef void *(*dlopen_fn)(const char *, int);
+
+__attribute__((visibility("default")))
+void *dlopen(const char *filename, int flags) {
+    static dlopen_fn real;
+    if (!real) real = (dlopen_fn)dlsym(RTLD_NEXT, "dlopen");
+    if (!filename || filename[0] != '/') return real ? real(filename, flags) : NULL;
+    char mapped[PATH_MAX];
+    const char *path = remap_sys_path(filename, mapped, sizeof(mapped));
+    return real ? real(path, flags) : NULL;
+}
+
+typedef int (*fstat_fn2)(int, struct stat *);
+
+__attribute__((visibility("default")))
+int stat64(const char *pathname, struct stat64 *buf) {
+    return stat(pathname, (struct stat *)buf);
+}
+
+__attribute__((visibility("default")))
+int lstat64(const char *pathname, struct stat64 *buf) {
+    return lstat(pathname, (struct stat *)buf);
+}
+
+__attribute__((visibility("default")))
+int fstatat64(int dirfd, const char *pathname, struct stat64 *buf, int flags) {
+    return fstatat(dirfd, pathname, (struct stat *)buf, flags);
+}
+
+__attribute__((visibility("default")))
+int fstat64(int fd, struct stat64 *buf) {
+    static fstat_fn2 real;
+    if (!real) real = (fstat_fn2)dlsym(RTLD_NEXT, "fstat64");
+    if (!real) real = (fstat_fn2)dlsym(RTLD_NEXT, "fstat");
+    return real ? real(fd, (struct stat *)buf) : -1;
+}
+
 typedef int (*stat_fn)(const char *, struct stat *);
 typedef int (*fstatat_fn)(int, const char *, struct stat *, int);
 typedef int (*access_fn)(const char *, int);
