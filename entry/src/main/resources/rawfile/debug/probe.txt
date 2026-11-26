@@ -1,0 +1,1 @@
+bash --version | head -1; dpkg --version | head -1; perl -v | grep -m1 version; perl -e 'use threads; threads->create(sub { print "THREAD_OK\n" })->join;'; echo PROBE_DONE

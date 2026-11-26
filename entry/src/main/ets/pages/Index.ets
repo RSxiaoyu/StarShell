@@ -34,10 +34,9 @@ struct Index {
   private xcomponentController: XComponentController = new XComponentController();
   private panAccumY: number = 0;
   private lastPinchMs: number = 0;
-  @StorageLink('rootfsStaged') @Watch('onRootfsStaged') rootfsStaged: boolean = false;
   private uiTimer: number = -1;
   private uiTickCount: number = 0;
-  private probeSent: boolean = false;
+  private lastTabsSignature: string = '';
   private reportedRendererFailure: boolean = false;
   private mainKeys: KeyDef[] = [
     { id: 'esc', label: 'ESC' }, { id: 'tab', label: 'TAB' },
@@ -88,16 +87,6 @@ struct Index {
   }
 
 
-  onRootfsStaged(): void {
-    if (!this.rootfsStaged || this.probeSent) {
-      return;
-    }
-    this.probeSent = true;
-    setTimeout(() => {
-      this.termWrite('bash --version; dpkg --version 2>&1 | head -2; perl -v 2>&1 | head -6; echo SPIKE_DONE\r');
-    }, 1500);
-  }
-
   private toast(message: string): void {
     try {
       this.getUIContext().getPromptAction().showToast({ message: message, duration: 2200 });
@@ -113,7 +102,15 @@ struct Index {
 
   private refreshTabs(): void {
     try {
-      this.tabs = termBridge.listTabs();
+      const next = termBridge.listTabs();
+      let signature = '';
+      for (const tab of next) {
+        signature += tab.id + ':' + (tab.active ? '1' : '0') + (tab.alive ? '1' : '0') + ',';
+      }
+      if (signature !== this.lastTabsSignature) {
+        this.lastTabsSignature = signature;
+        this.tabs = next;
+      }
     } catch (err) {
       this.reportError('读取会话列表', err as BusinessError);
     }

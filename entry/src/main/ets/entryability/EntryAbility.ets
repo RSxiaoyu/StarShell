@@ -17,9 +17,11 @@ import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.Ab
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
 import termBridge from 'libterm_bridge.so';
 
 const DOMAIN = 0x0000;
+const GLIBC_BUILD_TAG = 'ohos-2.39-r1';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -46,6 +48,13 @@ export default class EntryAbility extends UIAbility {
         }
       }
       const rm = this.context.resourceManager;
+      const buildTagPath = `${sysroot}/.glibc-build`;
+      let refreshGlibc = true;
+      try {
+        refreshGlibc = !fileIo.accessSync(buildTagPath);
+      } catch (err) {
+        refreshGlibc = true;
+      }
       const installRaw = (rawPath: string, dest: string, force: boolean = false) => {
         if (!force && fileIo.accessSync(dest)) {
           return;
@@ -60,7 +69,14 @@ export default class EntryAbility extends UIAbility {
       installRaw('glibc/libfs_shim_glibc.so', `${libDir}/libfs_shim_glibc.so`, true);
       installRaw('glibc/sh', `${sysroot}/bin/sh`, true);
       for (const lib of ['libc.so.6', 'libm.so.6', 'libresolv.so.2', 'libpthread.so.0', 'libdl.so.2', 'librt.so.1', 'libnss_dns.so.2', 'libnss_files.so.2']) {
-        installRaw(`glibc/${lib}`, `${gnuDir}/${lib}`, lib === 'libc.so.6');
+        installRaw(`glibc/${lib}`, `${gnuDir}/${lib}`, refreshGlibc || lib === 'libc.so.6');
+      }
+      if (refreshGlibc) {
+        const tagBytes = new util.TextEncoder().encodeInto(GLIBC_BUILD_TAG);
+        const tagFd = fileIo.openSync(buildTagPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        fileIo.writeSync(tagFd.fd, tagBytes.buffer);
+        fileIo.closeSync(tagFd);
+        hilog.info(DOMAIN, 'testTag', 'glibc build refreshed: %{public}s', GLIBC_BUILD_TAG);
       }
       for (const lc of ['LC_ADDRESS', 'LC_COLLATE', 'LC_CTYPE', 'LC_IDENTIFICATION', 'LC_MEASUREMENT', 'LC_MONETARY', 'LC_NAME', 'LC_NUMERIC', 'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME']) {
         installRaw(`locale/C.utf8/${lc}`, `${localeDir}/${lc}`);
@@ -127,6 +143,36 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+
+  /** Development probe: feed rawfile/debug/probe.txt into the active terminal once. */
+  private runProbe(): void {
+    try {
+      const probeBytes = this.context.resourceManager.getRawFileContentSync('debug/probe.txt');
+      const probeText = util.TextDecoder.create('utf-8').decodeToString(probeBytes).trim();
+      if (probeText.length === 0) {
+        return;
+      }
+      let attempts = 0;
+      const timer = setInterval(() => {
+        attempts += 1;
+        try {
+          if (termBridge.writeInput(probeText + '\r')) {
+            clearInterval(timer);
+            hilog.info(DOMAIN, 'testTag', 'probe injected');
+          }
+        } catch (err) {
+          hilog.warn(DOMAIN, 'testTag', 'probe write failed: %{public}s', JSON.stringify(err));
+        }
+        if (attempts > 20) {
+          clearInterval(timer);
+          hilog.error(DOMAIN, 'testTag', 'probe injection timed out');
+        }
+      }, 1000);
+    } catch (err) {
+      hilog.error(DOMAIN, 'testTag', 'no debug probe file: %{public}s', JSON.stringify(err));
+    }
+  }
+
   onDestroy(): void {
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
   }
@@ -140,6 +186,9 @@ export default class EntryAbility extends UIAbility {
         hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
         return;
       }
+      setTimeout(() => {
+        this.runProbe();
+      }, 4000);
       windowStage.getMainWindow().then((win) => {
         win.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
         win.setWindowLayoutFullScreen(true);
