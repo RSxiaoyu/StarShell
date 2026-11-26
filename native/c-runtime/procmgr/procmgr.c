@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "procmgr.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -347,6 +348,42 @@ ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, s
     return (ssize_t)written;
 }
 
+/* Deliver SIGWINCH to every process in the shell session (the sandbox has no real pty,
+   so kernel job-control signals never reach the foreground group). */
+static int winch_session(pid_t sid) {
+    if (sid <= 0) return 0;
+    DIR *dir = opendir("/proc");
+    if (!dir) {
+        kill(-sid, SIGWINCH);
+        return 1;
+    }
+    int delivered = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%s/stat", ent->d_name);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char buf[512];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        char *rp = strrchr(buf, ')');
+        if (!rp) continue;
+        char state;
+        int ppid = 0, pgrp = 0, session = 0;
+        if (sscanf(rp + 2, "%c %d %d %d", &state, &ppid, &pgrp, &session) != 4) continue;
+        if (session != (int)sid) continue;
+        int pid = atoi(ent->d_name);
+        if (pid <= 1 || pid == (int)getpid()) continue;
+        if (kill(pid, SIGWINCH) == 0) delivered++;
+    }
+    closedir(dir);
+    return delivered;
+}
+
 int starshell_session_resize(starshell_session_t *sess, uint16_t cols, uint16_t rows) {
     if (!sess) {
         return -EINVAL;
@@ -362,7 +399,8 @@ int starshell_session_resize(starshell_session_t *sess, uint16_t cols, uint16_t 
         }
     }
     if (sess->child_pid > 0) {
-        kill(-sess->child_pid, SIGWINCH);
+        int delivered = winch_session(sess->child_pid);
+        dprintf(STDERR_FILENO, "[procmgr] winch %ux%u delivered=%d\r\n", cols, rows, delivered);
     }
     return 0;
 }

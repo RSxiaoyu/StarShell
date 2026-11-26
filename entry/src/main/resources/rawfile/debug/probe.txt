@@ -1,1 +1,0 @@
-bash -c 'perl -e "use threads; threads->create(sub { print qq(THREAD_OK\n) })->join;" 2>&1 | head -5; echo X'

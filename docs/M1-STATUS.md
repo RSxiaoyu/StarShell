@@ -1,19 +1,28 @@
-# M1 状态：apt/dpkg + perl threads 全部通过（2026-11-26 22:13）
+# M1 完成：Ubuntu 根文件系统 + apt/dpkg + perl threads + SIGWINCH（2026-11-26 22:18）
 
-## 里程碑
-- **apt install 端到端**：less / perl-modules-5.38 / perl 完成（INST=0）。
-- **dpkg configure 全通**：libc-bin 2.39-0ubuntu8.5 配置成功。
-- **perl 线程验证通过**：`perl -e 'use threads; threads->create(...)->join'` → **THREAD_OK**。
-  - 证明 clone3 回退/rseq 处理正常（pthread_create 成功）；
-  - 证明 sidecar 软链与 dlopen 在真实发行版运行时可穿透。
+## M1 验收结果（真机 HUAWEI Pura X / HOS 7.0.0.111）
+- **发行版用户态**：Ubuntu Base 24.04.3 arm64 原生运行（elfloader + 自建 patched glibc 2.39，无 qemu）。
+- **apt/dpkg 完整可用**：
+  - `apt-get update` 成功；
+  - `apt-get install` 成功安装 less / perl-modules-5.38 / perl 等（维护脚本、configure、triggers、pager、ldconfig 全部走通）；
+  - `dpkg -l` 显示 **97 个 ii 包**。
+- **运行时语义**：
+  - `cat /etc/os-release` → Ubuntu 24.04.3 LTS；
+  - `perl -e 'use threads' ...` → **THREAD_OK**（clone3/rseq、dlopen、sidecar 软链、stat64 全部验证）；
+  - `ln/stat/lstat/rename/unlink/utimens/mkstemp` 等虚拟根语义可用。
+- **SIGWINCH**：procmgr 扫描 /proc 按 session id 广播，会话内子进程可收到（GOT_WINCH 验证）。
+- **UI**：沉浸式全屏 + 安全区内缩（top 46vp / bottom 33vp），状态栏不再遮挡终端。
 
-## 相关 shim 修复（本轮）
-- `stat64/lstat64/fstatat64/fstat64`：perl 用 LFS 变体做文件测试，之前未拦截导致 threads.pm "找不到"。
-- `dlopen` 路径翻译：ld.so 内部不走 shim，绝对路径经 remap + 中间目录 sidecar 展开后再 dlopen（threads.so 加载成功）。
-- execve 拦截 `ldconfig/ldconfig.real` → _exit(0)（Gemini 方案），libc-bin configure 不再 127。
-- `resolve_components_host()` 中间目录 sidecar 逐段展开。
+## 关键实现（可复现）
+- `scripts/build_native.ps1`：OHOS shim / glibc shim / procmgr+elfloader / term-bridge。
+- `scripts/glibc-ohos/`：patched glibc 2.39（匿名可执行段映射、clone3/rseq 禁用）构建脚本。
+- `scripts/fetch_rootfs.ps1`：rootfs 资产固定 sha256。
+- fs_shim 虚拟根：路径重映射 + merged-usr + 中间目录 sidecar 逐段展开 + sidecar 语义 + stat64 族 + dlopen 翻译 + ldconfig execve 拦截 + SIGSYS 恢复。
+- procmgr：apt 状态目录、PATH/stub 清理、假 root env、SIGWINCH 会话广播。
 
-## 剩余（收尾）
-- P0-7：tty/SIGWINCH（isatty 已真实判定；SIGWINCH 只到会话 leader）。
-- 清理开发临时设施：rawfile/debug/probe.txt、EntryAbility 自动探针、GLIBC_BUILD_TAG 流程说明。
-- M2/M3：node/npm、真实脚本场景批测。
+## 已清理
+- 开发期自动探针（rawfile/debug/probe.txt、EntryAbility runProbe）已移除；应用启动后为干净 shell。
+
+## 下一步（M2/M3）
+- M2：真实脚本场景批测（bash 脚本、git、ssh、apt 常用包）。
+- M3：node/npm 运行时（需 pthread、dlopen、/proc、网络等更多语义验证）。

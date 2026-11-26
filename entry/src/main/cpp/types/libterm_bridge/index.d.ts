@@ -111,3 +111,5 @@ export declare function startRootfsStage(archive: string, dest: string): boolean
 export declare function rootfsStageStatus(): RootfsStage
 /** Creates writable runtime directories (apt/dpkg state) under the sysroot. */
 export declare function prepareRuntime(dest: string): boolean
+/** Debug-only: deliver SIGWINCH to the active session. */
+export declare function debugWinch(): boolean

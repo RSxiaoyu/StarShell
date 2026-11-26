@@ -143,39 +143,8 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-
-  /** Development probe: feed rawfile/debug/probe.txt into the active terminal once. */
-  private runProbe(): void {
-    try {
-      const probeBytes = this.context.resourceManager.getRawFileContentSync('debug/probe.txt');
-      const probeText = util.TextDecoder.create('utf-8').decodeToString(probeBytes).trim();
-      if (probeText.length === 0) {
-        return;
-      }
-      let attempts = 0;
-      const timer = setInterval(() => {
-        attempts += 1;
-        try {
-          if (termBridge.writeInput(probeText + '\r')) {
-            clearInterval(timer);
-            hilog.info(DOMAIN, 'testTag', 'probe injected');
-          }
-        } catch (err) {
-          hilog.warn(DOMAIN, 'testTag', 'probe write failed: %{public}s', JSON.stringify(err));
-        }
-        if (attempts > 20) {
-          clearInterval(timer);
-          hilog.error(DOMAIN, 'testTag', 'probe injection timed out');
-        }
-      }, 1000);
-    } catch (err) {
-      hilog.error(DOMAIN, 'testTag', 'no debug probe file: %{public}s', JSON.stringify(err));
-    }
-  }
-
-
-  /** Full-screen window: hand the status/navigation bar insets to the page so the terminal
-   *  grid and key bar never render underneath the system bars. */
+  /** Full-screen window: hand status/navigation bar insets to the page so the terminal grid
+   *  and key bar never render underneath the system bars. */
   private applySafeArea(win: window.Window): void {
     try {
       const density = display.getDefaultDisplaySync().densityPixels;
@@ -204,9 +173,6 @@ export default class EntryAbility extends UIAbility {
         hilog.error(DOMAIN, 'testTag', 'Failed to load the content. Cause: %{public}s', JSON.stringify(err));
         return;
       }
-      setTimeout(() => {
-        this.runProbe();
-      }, 4000);
       windowStage.getMainWindow().then((win) => {
         win.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
         win.setWindowLayoutFullScreen(true);
