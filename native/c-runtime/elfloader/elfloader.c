@@ -193,7 +193,9 @@ int starshell_elf_load_and_exec(const char *elf_path,
     if (interp[0] != '\0') {
         char resolved_interp[PATH_MAX] = {0};
         const char *interp_to_load = interp;
-        if (interp[0] == '/' && access(interp, R_OK) != 0) {
+        /* Use the raw syscall: the guest shim interposes access()/stat() and would otherwise
+           report the sysroot-rebased path as accessible, skipping the prefix below. */
+        if (interp[0] == '/' && syscall(SYS_faccessat, AT_FDCWD, interp, R_OK, 0) != 0) {
             const char *sysroot = getenv("STARSHELL_SYSROOT");
             if (!sysroot || !*sysroot) {
                 if (main_base && main_span) munmap(main_base, main_span);

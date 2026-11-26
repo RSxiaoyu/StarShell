@@ -18,6 +18,10 @@
 #define SYM_SUFFIX ".starshell_sym"
 #define SYM_MAGIC  "STARSHELL_SYM:"
 
+static const char *guest_root(void);
+static const char *remap_sys_path(const char *path, char *buf, size_t cap);
+static void strip_guest_root(char *path);
+
 typedef int (*orig_symlink_fn)(const char *, const char *);
 typedef int (*orig_symlinkat_fn)(const char *, int, const char *);
 typedef ssize_t (*orig_readlink_fn)(const char *, char *, size_t);
@@ -95,11 +99,15 @@ int symlinkat(const char *target, int newdirfd, const char *linkpath) {
 
 __attribute__((visibility("default")))
 ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     orig_readlink_fn real_readlink = (orig_readlink_fn)dlsym(RTLD_NEXT, "readlink");
     if (real_readlink) {
         ssize_t n = real_readlink(pathname, buf, bufsiz);
         if (n >= 0) {
-            return n;
+            buf[n] = '\0';
+            strip_guest_root(buf);
+            return (ssize_t)strlen(buf);
         }
     }
     ssize_t sn = read_sidecar(pathname, buf, bufsiz);
@@ -112,6 +120,8 @@ ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
 
 __attribute__((visibility("default")))
 ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
+    char mapped[PATH_MAX];
+    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     orig_readlinkat_fn real_readlinkat = (orig_readlinkat_fn)dlsym(RTLD_NEXT, "readlinkat");
     if (real_readlinkat) {
         ssize_t n = real_readlinkat(dirfd, pathname, buf, bufsiz);
@@ -196,14 +206,70 @@ static int is_elf_file(const char *path, char *resolved_out, size_t cap) {
     return (n == 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F');
 }
 
+/* Execute a #! script by loading its interpreter through the guest ELF loader. */
+static int exec_script(const char *host_path, int argc, char *const argv[], char *const envp[]) {
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, host_path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    char line[256];
+    ssize_t n = read(fd, line, sizeof(line) - 1);
+    close(fd);
+    if (n < 3 || line[0] != '#' || line[1] != '!') return -1;
+    line[n] = '\0';
+    char *p = line + 2;
+    while (*p == ' ' || *p == '\t') p++;
+    char *interp = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+    int has_nl = (*p == '\n');
+    *p = '\0';
+    char interp_arg[256] = {0};
+    if (!has_nl) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p && *p != '\n') {
+            char *arg_start = p;
+            while (*p && *p != '\n' && *p != ' ' && *p != '\t') p++;
+            int saved = *p;
+            *p = '\0';
+            snprintf(interp_arg, sizeof(interp_arg), "%s", arg_start);
+            (void)saved;
+        }
+    }
+    if (!interp[0]) return -1;
+    char host_interp[PATH_MAX];
+    const char *mapped = remap_sys_path(interp, host_interp, sizeof(host_interp));
+    if (syscall(SYS_faccessat, AT_FDCWD, mapped, R_OK, 0) != 0) {
+        const char *slash = strrchr(interp, '/');
+        snprintf(host_interp, sizeof(host_interp), "%s/usr/bin/%s", guest_root(),
+                 slash ? slash + 1 : interp);
+        mapped = host_interp;
+        if (syscall(SYS_faccessat, AT_FDCWD, mapped, R_OK, 0) != 0) return -1;
+    }
+    int new_argc = 0;
+    char **new_argv = (char **)malloc(sizeof(char *) * (size_t)(argc + 4));
+    if (!new_argv) return -1;
+    new_argv[new_argc++] = (char *)mapped;
+    if (interp_arg[0]) new_argv[new_argc++] = interp_arg;
+    new_argv[new_argc++] = (char *)host_path;
+    for (int i = 1; i < argc; i++) new_argv[new_argc++] = argv[i];
+    new_argv[new_argc] = NULL;
+    int rc = starshell_elf_load_and_exec(mapped, new_argc, new_argv, envp);
+    free(new_argv);
+    return rc;
+}
+
 __attribute__((visibility("default")))
 int execve(const char *pathname, char *const argv[], char *const envp[]) {
     pathname = remap_shell_path(pathname);
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     char resolved[PATH_MAX];
+    int argc = 0;
+    while (argv && argv[argc]) argc++;
     if (is_elf_file(pathname, resolved, sizeof(resolved))) {
-        int argc = 0;
-        while (argv && argv[argc]) argc++;
-        (void)starshell_elf_load_and_exec(resolved, argc, argv, envp ? envp : environ);
+        int rc = starshell_elf_load_and_exec(resolved, argc, argv, envp ? envp : environ);
+        dprintf(2, "[shim] loader rc=%d errno=%d path=%s\n", rc, errno, resolved);
+    } else {
+        int src = exec_script(resolved, argc, argv, envp ? envp : environ);
+        if (src == 0) return 0;
     }
     orig_execve_fn real_execve = (orig_execve_fn)dlsym(RTLD_NEXT, "execve");
     return real_execve ? real_execve(pathname, argv, envp) : -1;
@@ -473,16 +539,55 @@ static struct termios g_glibc_termios = {
     .c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN,
 };
 
-static const char *remap_sys_path(const char *path, char *buf, size_t cap) {
-    if (!path) return NULL;
-    if (strcmp(path, "/etc/resolv.conf") == 0 || strcmp(path, "/etc/hosts") == 0 ||
-        strcmp(path, "/etc/ssl/certs/ca-certificates.crt") == 0) {
+/* Virtual root: guest absolute paths are rebased onto the staged Ubuntu sysroot. */
+static const char *guest_root(void) {
+    static char cached[PATH_MAX];
+    static int ready = 0;
+    if (!ready) {
         const char *sysroot = getenv("STARSHELL_SYSROOT");
         if (!sysroot || !*sysroot) sysroot = "/data/storage/el2/base/haps/entry/files/sysroot";
-        snprintf(buf, cap, "%s%s", sysroot, path);
-        return buf;
+        snprintf(cached, sizeof(cached), "%s", sysroot);
+        ready = 1;
     }
-    return path;
+    return cached;
+}
+
+static int is_passthrough_prefix(const char *path) {
+    static const char *const prefixes[] = {
+        "/proc", "/dev", "/sys", "/data", "/storage", "/mnt", "/system", "/vendor",
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        const char *prefix = prefixes[i];
+        size_t len = strlen(prefix);
+        if (strncmp(path, prefix, len) == 0) return 1;
+    }
+    return 0;
+}
+
+static const char *remap_sys_path(const char *path, char *buf, size_t cap) {
+    if (!path || path[0] != '/') return path;
+    const char *root = guest_root();
+    size_t root_len = strlen(root);
+    if (root_len > 0 && strncmp(path, root, root_len) == 0 &&
+        (path[root_len] == '/' || path[root_len] == '\0')) {
+        return path;
+    }
+    if (is_passthrough_prefix(path)) return path;
+    if (strcmp(path, "/") == 0) return root;
+    snprintf(buf, cap, "%s%s", root, path);
+    return buf;
+}
+
+/* Strip the host sysroot prefix when handing a path back to the guest. */
+static void strip_guest_root(char *path) {
+    if (!path) return;
+    const char *root = guest_root();
+    size_t root_len = strlen(root);
+    if (root_len > 0 && strncmp(path, root, root_len) == 0 &&
+        (path[root_len] == '/' || path[root_len] == '\0')) {
+        memmove(path, path + root_len, strlen(path + root_len) + 1);
+        if (path[0] == '\0') strcpy(path, "/");
+    }
 }
 
 static int open_dev_tty_fd(void) {
@@ -581,6 +686,213 @@ int __openat_2(int dirfd, const char *pathname, int flags) {
 __attribute__((visibility("default")))
 int __openat64_2(int dirfd, const char *pathname, int flags) {
     return shim_openat_impl(dirfd, pathname, flags, 0);
+}
+
+typedef int (*stat_fn)(const char *, struct stat *);
+typedef int (*fstatat_fn)(int, const char *, struct stat *, int);
+typedef int (*access_fn)(const char *, int);
+typedef int (*faccessat_fn)(int, const char *, int, int);
+typedef DIR *(*opendir_fn)(const char *);
+typedef char *(*realpath_fn)(const char *, char *);
+typedef FILE *(*fopen_fn)(const char *, const char *);
+typedef FILE *(*fopen64_fn)(const char *, const char *);
+typedef FILE *(*freopen_fn)(const char *, const char *, FILE *);
+typedef int (*rename_fn)(const char *, const char *);
+typedef int (*renameat_fn)(int, const char *, int, const char *);
+typedef int (*unlink_fn)(const char *);
+typedef int (*unlinkat_fn)(int, const char *, int);
+typedef int (*mkdir_fn)(const char *, mode_t);
+typedef int (*mkdirat_fn)(int, const char *, mode_t);
+typedef int (*rmdir_fn)(const char *);
+typedef int (*chdir_fn)(const char *);
+
+__attribute__((visibility("default")))
+int stat(const char *pathname, struct stat *buf) {
+    static stat_fn real;
+    if (!real) real = (stat_fn)dlsym(RTLD_NEXT, "stat");
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    if (real) return real(pathname, buf);
+    long rc = syscall(SYS_newfstatat, AT_FDCWD, pathname, buf, 0);
+    if (rc < 0) { errno = (int)-rc; return -1; }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int lstat(const char *pathname, struct stat *buf) {
+    static stat_fn real_lstat;
+    if (!real_lstat) real_lstat = (stat_fn)dlsym(RTLD_NEXT, "lstat");
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    if (real_lstat) return real_lstat(pathname, buf);
+    long rc = syscall(SYS_newfstatat, AT_FDCWD, pathname, buf, AT_SYMLINK_NOFOLLOW);
+    if (rc < 0) { errno = (int)-rc; return -1; }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
+    static fstatat_fn real;
+    if (!real) real = (fstatat_fn)dlsym(RTLD_NEXT, "fstatat");
+    char mapped[PATH_MAX];
+    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    if (real) return real(dirfd, pathname, buf, flags);
+    long rc = syscall(SYS_newfstatat, dirfd, pathname, buf, flags);
+    if (rc < 0) { errno = (int)-rc; return -1; }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int access(const char *pathname, int mode) {
+    static access_fn real;
+    if (!real) real = (access_fn)dlsym(RTLD_NEXT, "access");
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    if (real) return real(pathname, mode);
+    long rc = syscall(SYS_faccessat, AT_FDCWD, pathname, mode, 0);
+    if (rc < 0) { errno = (int)-rc; return -1; }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int faccessat(int dirfd, const char *pathname, int mode, int flags) {
+    static faccessat_fn real;
+    if (!real) real = (faccessat_fn)dlsym(RTLD_NEXT, "faccessat");
+    char mapped[PATH_MAX];
+    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    if (real) return real(dirfd, pathname, mode, flags);
+    long rc = syscall(SYS_faccessat, dirfd, pathname, mode, flags);
+    if (rc < 0) { errno = (int)-rc; return -1; }
+    return 0;
+}
+
+__attribute__((visibility("default")))
+DIR *opendir(const char *name) {
+    static opendir_fn real;
+    if (!real) real = (opendir_fn)dlsym(RTLD_NEXT, "opendir");
+    char mapped[PATH_MAX];
+    name = remap_sys_path(name, mapped, sizeof(mapped));
+    return real ? real(name) : NULL;
+}
+
+__attribute__((visibility("default")))
+char *realpath(const char *path, char *resolved) {
+    static realpath_fn real;
+    if (!real) real = (realpath_fn)dlsym(RTLD_NEXT, "realpath");
+    char mapped[PATH_MAX];
+    path = remap_sys_path(path, mapped, sizeof(mapped));
+    char *out = real ? real(path, resolved) : NULL;
+    if (out) strip_guest_root(out);
+    return out;
+}
+
+__attribute__((visibility("default")))
+char *__realpath_chk(const char *path, char *resolved, size_t resolved_len) {
+    (void)resolved_len;
+    return realpath(path, resolved);
+}
+
+__attribute__((visibility("default")))
+FILE *fopen(const char *path, const char *mode) {
+    static fopen_fn real;
+    if (!real) real = (fopen_fn)dlsym(RTLD_NEXT, "fopen");
+    char mapped[PATH_MAX];
+    path = remap_sys_path(path, mapped, sizeof(mapped));
+    return real ? real(path, mode) : NULL;
+}
+
+__attribute__((visibility("default")))
+FILE *fopen64(const char *path, const char *mode) {
+    static fopen64_fn real;
+    if (!real) real = (fopen64_fn)dlsym(RTLD_NEXT, "fopen64");
+    char mapped[PATH_MAX];
+    path = remap_sys_path(path, mapped, sizeof(mapped));
+    return real ? real(path, mode) : NULL;
+}
+
+__attribute__((visibility("default")))
+FILE *freopen(const char *path, const char *mode, FILE *stream) {
+    static freopen_fn real;
+    if (!real) real = (freopen_fn)dlsym(RTLD_NEXT, "freopen");
+    char mapped[PATH_MAX];
+    if (path) path = remap_sys_path(path, mapped, sizeof(mapped));
+    return real ? real(path, mode, stream) : NULL;
+}
+
+__attribute__((visibility("default")))
+int rename(const char *oldpath, const char *newpath) {
+    static rename_fn real;
+    if (!real) real = (rename_fn)dlsym(RTLD_NEXT, "rename");
+    char mapped_old[PATH_MAX];
+    char mapped_new[PATH_MAX];
+    oldpath = remap_sys_path(oldpath, mapped_old, sizeof(mapped_old));
+    newpath = remap_sys_path(newpath, mapped_new, sizeof(mapped_new));
+    return real ? real(oldpath, newpath) : -1;
+}
+
+__attribute__((visibility("default")))
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+    static renameat_fn real;
+    if (!real) real = (renameat_fn)dlsym(RTLD_NEXT, "renameat");
+    char mapped_old[PATH_MAX];
+    char mapped_new[PATH_MAX];
+    if (olddirfd == AT_FDCWD) oldpath = remap_sys_path(oldpath, mapped_old, sizeof(mapped_old));
+    if (newdirfd == AT_FDCWD) newpath = remap_sys_path(newpath, mapped_new, sizeof(mapped_new));
+    return real ? real(olddirfd, oldpath, newdirfd, newpath) : -1;
+}
+
+__attribute__((visibility("default")))
+int unlink(const char *pathname) {
+    static unlink_fn real;
+    if (!real) real = (unlink_fn)dlsym(RTLD_NEXT, "unlink");
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(pathname) : -1;
+}
+
+__attribute__((visibility("default")))
+int unlinkat(int dirfd, const char *pathname, int flags) {
+    static unlinkat_fn real;
+    if (!real) real = (unlinkat_fn)dlsym(RTLD_NEXT, "unlinkat");
+    char mapped[PATH_MAX];
+    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(dirfd, pathname, flags) : -1;
+}
+
+__attribute__((visibility("default")))
+int mkdir(const char *pathname, mode_t mode) {
+    static mkdir_fn real;
+    if (!real) real = (mkdir_fn)dlsym(RTLD_NEXT, "mkdir");
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(pathname, mode) : -1;
+}
+
+__attribute__((visibility("default")))
+int mkdirat(int dirfd, const char *pathname, mode_t mode) {
+    static mkdirat_fn real;
+    if (!real) real = (mkdirat_fn)dlsym(RTLD_NEXT, "mkdirat");
+    char mapped[PATH_MAX];
+    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(dirfd, pathname, mode) : -1;
+}
+
+__attribute__((visibility("default")))
+int rmdir(const char *pathname) {
+    static rmdir_fn real;
+    if (!real) real = (rmdir_fn)dlsym(RTLD_NEXT, "rmdir");
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(pathname) : -1;
+}
+
+__attribute__((visibility("default")))
+int chdir(const char *path) {
+    static chdir_fn real;
+    if (!real) real = (chdir_fn)dlsym(RTLD_NEXT, "chdir");
+    char mapped[PATH_MAX];
+    path = remap_sys_path(path, mapped, sizeof(mapped));
+    return real ? real(path) : -1;
 }
 
 __attribute__((visibility("default")))

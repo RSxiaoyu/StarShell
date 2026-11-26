@@ -31,6 +31,26 @@ static void ensure_sysroot_applets(void) {
     mkdir("/data/storage/el2/base/haps/entry/files/sysroot/tmp", 0777);
     mkdir("/data/storage/el2/base/haps/entry/files/sysroot/etc", 0755);
     {
+        /* apt/dpkg expect these state directories to exist (normally created by postinst). */
+        static const char *const dirs[] = {
+            "/data/storage/el2/base/haps/entry/files/sysroot/var",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/apt",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/apt/lists",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/apt/lists/partial",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/cache",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/cache/apt",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/cache/apt/archives",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/cache/apt/archives/partial",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/dpkg",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/dpkg/updates",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/log",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/tmp",
+            NULL,
+        };
+        for (int i = 0; dirs[i]; i++) mkdir(dirs[i], 0755);
+    }
+    {
         const char *resolv = "/data/storage/el2/base/haps/entry/files/sysroot/etc/resolv.conf";
         if (access(resolv, R_OK) != 0) {
             int rfd = open(resolv, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -57,13 +77,15 @@ static void ensure_sysroot_applets(void) {
         "base64", "free", "df", "du", "kill", "seq", "hostname",
         "printf", "awk", "tee", "test", "[", "expr", NULL
     };
+    /* P0-6: stale zero-byte applet stubs shadowed the real rootfs binaries and broke PATH
+       lookups inside the guest (e.g. cat/dpkg). Remove them; toybox dispatch happens by
+       basename in exec_shim and does not need placeholder files. */
     char path[256];
+    struct stat st;
     for (int i = 0; applets[i]; i++) {
         snprintf(path, sizeof(path), "%s/%s", bin_dir, applets[i]);
-        int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0755);
-        if (fd >= 0) {
-            close(fd);
-            chmod(path, 0755);
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) {
+            unlink(path);
         }
     }
 }
@@ -234,8 +256,12 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
         setenv("GIT_TEMPLATE_DIR", "/data/storage/el2/base/haps/entry/files/sysroot/usr/share/git-core/templates", 1);
         setenv("GIT_SSL_CAINFO", "/data/storage/el2/base/haps/entry/files/sysroot/etc/ssl/certs/ca-certificates.crt", 1);
         setenv("CURL_CA_BUNDLE", "/data/storage/el2/base/haps/entry/files/sysroot/etc/ssl/certs/ca-certificates.crt", 1);
+        setenv("DPKG_PAGER", "cat", 1);
         setenv("PATH",
-               "/data/storage/el2/base/haps/entry/files/sysroot/bin:/data/storage/el2/base/haps/entry/files/sysroot/usr/bin",
+               "/data/storage/el2/base/haps/entry/files/sysroot/usr/bin:"
+               "/data/storage/el2/base/haps/entry/files/sysroot/bin:"
+               "/data/storage/el2/base/haps/entry/files/sysroot/usr/sbin:"
+               "/data/storage/el2/base/haps/entry/files/sysroot/sbin",
                1);
         char cols_buf[16], rows_buf[16];
         snprintf(cols_buf, sizeof(cols_buf), "%u", (unsigned)cols);

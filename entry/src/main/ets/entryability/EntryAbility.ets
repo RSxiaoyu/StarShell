@@ -16,7 +16,7 @@
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import termBridge from 'libterm_bridge.so';
 
@@ -173,6 +173,24 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+
+  /** Full-screen window: hand the status/navigation bar insets to the page so the terminal
+   *  grid and key bar never render underneath the system bars. */
+  private applySafeArea(win: window.Window): void {
+    try {
+      const density = display.getDefaultDisplaySync().densityPixels;
+      const system = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const navigation = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      const top = Math.ceil(system.topRect.height / density);
+      const bottom = Math.ceil(Math.max(navigation.bottomRect.height, system.bottomRect.height) / density);
+      AppStorage.setOrCreate('safeTop', top);
+      AppStorage.setOrCreate('safeBottom', bottom);
+      hilog.info(DOMAIN, 'testTag', 'safe area top=%{public}d bottom=%{public}d', top, bottom);
+    } catch (err) {
+      hilog.warn(DOMAIN, 'testTag', 'applySafeArea failed: %{public}s', JSON.stringify(err));
+    }
+  }
+
   onDestroy(): void {
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
   }
@@ -197,6 +215,10 @@ export default class EntryAbility extends UIAbility {
           statusBarContentColor: '#E5E9F0',
           navigationBarColor: '#000000',
           navigationBarContentColor: '#E5E9F0'
+        });
+        this.applySafeArea(win);
+        win.on('avoidAreaChange', () => {
+          this.applySafeArea(win);
         });
       });
       hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');

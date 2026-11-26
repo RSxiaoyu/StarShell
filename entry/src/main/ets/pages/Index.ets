@@ -37,6 +37,8 @@ struct Index {
   private uiTimer: number = -1;
   private uiTickCount: number = 0;
   private lastTabsSignature: string = '';
+  @StorageLink('safeTop') safeTop: number = 0;
+  @StorageLink('safeBottom') safeBottom: number = 0;
   private reportedRendererFailure: boolean = false;
   private mainKeys: KeyDef[] = [
     { id: 'esc', label: 'ESC' }, { id: 'tab', label: 'TAB' },
@@ -637,7 +639,7 @@ struct Index {
         .width('100%')
       }
       .width('100%')
-      .padding({ left: 6, right: 6, top: 4, bottom: 8 })
+      .padding({ left: 6, right: 6, top: 4, bottom: 8 + this.safeBottom })
       .backgroundColor('#000000')
       .onAreaChange((oldValue: Area, newValue: Area) => {
         const width = newValue.width as number;
@@ -649,6 +651,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
+    .padding({ top: this.safeTop })
     .backgroundColor('#000000')
     .bindSheet($$this.showSettings, this.SettingsSheet(), {
       height: 360,

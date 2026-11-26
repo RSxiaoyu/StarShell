@@ -1,26 +1,23 @@
-# M1 状态：真发行版用户态 + 自建 patched glibc 已在真机跑通（2026-11-26）
+# M1 状态：虚拟根 + PATH 打通，apt 已能联网（2026-11-26）
 
 ## 已完成
-- P0-1 可重建：`scripts/build_native.ps1`（shim/loader/procmgr/term-bridge）+ `scripts/glibc-ohos/build.sh`（patched glibc 2.39）。
-- **patched glibc 从源码重建**（WSL + aarch64-linux-gnu-gcc）：`scripts/glibc-ohos/apply_patches.py` 自动打入三个补丁：
-  1. `elf/dl-map-segments.h`：可执行段改为匿名映射 + pread64 填充 + JIT prctl(0x6a6974) 包住 mprotect（沙箱拒绝文件映射 PROT_EXEC）；
-  2. `clone-internal.c`/`spawni.c`：禁用 clone3（沙箱 seccomp SIGSYS），强制 clone 回退；
-  3. `rseq-internal.h`：跳过 rseq 注册。
-  产物 strip 后与云端版本尺寸接近（libc 1.59MB / ld.so 203KB），导出符号 3046 vs 3048（缺 2 个 GLIBC_PRIVATE 的 nscd 符号）。
-- rootfs：Ubuntu Base 24.04.3 arm64 首启原生解包（2559 files / 654 dirs / 194 links 中 93 条物化）；HAP 63MB。
-- 真机验收（Pura X / HOS 7.0.0.111，重建 glibc 生效）：
-  - `bash --version` → 5.2.21(1)-release
-  - `dpkg --version` → 1.22.6 (arm64)
-  - `perl -v` → 5.38.2 aarch64-linux-gnu-thread-multi
-  - 全部 elfloader + 自建 glibc 原生执行（无 qemu）。
+- P0-1 可重建：`scripts/build_native.ps1` + `scripts/glibc-ohos/`（自建 patched glibc 2.39：匿名可执行段映射、clone3/rseq 禁用）。
+- M1 rootfs：Ubuntu Base 24.04.3 arm64 首启原生解包进 sysroot（HAP 63MB）。
+- **P0-5 虚拟根（核心已通）**：fs_shim 对 open/openat/stat/lstat/fstatat/access/faccessat/opendir/realpath/fopen/rename/unlink/mkdir/rmdir/chdir/readlink/execve 全部做 guest→sysroot 重映射；`/proc /dev /sys /data /storage /mnt` 直通；返回路径时剥离前缀。
+- **P0-6 PATH/桩清理**：procmgr 删除 49 个零字节 applet 桩、PATH 改为 usr/bin 优先；内嵌执行需用裸 syscall 检查 interp（避免被 shim 自拦截）。
+- **脚本 shebang 支持**：execve 对非 ELF 解析 `#!`，经 elfloader 加载解释器（`/bin/sh`→rootfs dash）。
+- 真机验收（虚拟根生效后）：
+  - `cat /etc/os-release` → `PRETTY_NAME="Ubuntu 24.04.3 LTS"`
+  - `DPKG_PAGER=cat dpkg -l` → 正常输出表头（读取虚拟 `/var/lib/dpkg/status`）
+  - `apt-get --version` → `apt 2.8.3 (arm64)`
+  - `apt-get update` → 已走到网络/签名阶段（apt-key 需 shebang 支持，已实现；待解锁后复测）
+- UI：改为全屏 + 安全区（状态栏 46vp/导航条 33vp）内缩，终端不再被状态栏遮挡。
 
-## 当前阻塞（下一步 P0-5）
-- `perl -e 'use threads'` 失败：`Can't Locate threads.pm ... /usr/lib/aarch64-linux-gnu/perl/5.38` —— 不是 clone3 问题，而是 **虚拟根缺失**：guest 的 `/usr/lib/...` 仍指向宿主。线程/现代 Perl 模块需要 rootfs 路径映射。
-- 因此 P0-5（fs_shim 虚拟根 + 软链全入口）是解锁 apt/perl modules/node 的关键。
+## 阻塞 / 待办
+- 设备锁屏，`devecocli run` 无法自动解锁（需用户手动解锁后复测 apt）。
+- `devecocli run` 的 Smoke 报 FAIL_UI_OVERLAP：命中 1×1 隐藏 IME TextInput 被 XComponent 覆盖，属误报（可把 sink 移出 Stack 消除）。
+- 剩余 M1：apt 安装验证（需 rootfs 可写 + maintainer 脚本）、软链运行时语义（sidecar/manifest 全入口）、tty/SIGWINCH（P0-7）。
+- 临时探针：`rawfile/debug/probe.txt` 启动 4s 注入终端；M1 收口移除。
 
-## 开发期便利设施（M1 收口时移除）
-- `rawfile/debug/probe.txt`：每次启动 4s 后把内容注入终端，用于真机验收。
-- EntryAbility 的 `.glibc-build` tag 机制：glibc 重新构建后需 bump `GLIBC_BUILD_TAG` 才会替换设备上的旧库。
-
-## 下一步顺序
-P0-5（虚拟根 + 软链全入口）→ P0-4/P0-6（exec/PATH）→ P0-7（tty/SIGWINCH）→ 真 `apt-get update/install` → M3 node/npm。
+## 下一步
+解锁后复测 `apt-get update && apt-get install -y --no-install-recommends less perl-modules-5.38`，再跑 `perl -e 'use threads'` 验证 clone3 补丁；随后收口软链与 tty。
