@@ -1048,6 +1048,9 @@ pub fn prepare_runtime(dest: String) -> bool {
         "var/cache", "var/cache/apt", "var/cache/apt/archives",
         "var/cache/apt/archives/partial", "var/lib/dpkg", "var/lib/dpkg/updates",
         "var/log", "var/log/apt", "var/tmp", "tmp",
+        "usr/share/man/man1", "usr/share/man/man2", "usr/share/man/man3", "usr/share/man/man4",
+        "usr/share/man/man5", "usr/share/man/man6", "usr/share/man/man7", "usr/share/man/man8",
+        "usr/share/man/man9", "usr/share/doc", "usr/share/info", "etc/alternatives",
     ];
     let mut ok = true;
     for dir in dirs {

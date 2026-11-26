@@ -160,6 +160,41 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+
+  /** DEV-ONLY: stage tests/m2.sh from rawfile into filesDir and run it in the active shell. */
+  private runDevTests(): void {
+    try {
+      const bytes = this.context.resourceManager.getRawFileContentSync('tests/m2.sh');
+      const text = util.TextDecoder.create('utf-8').decodeToString(bytes);
+      const testsDir = `${this.context.filesDir}/tests`;
+      try {
+        fileIo.mkdirSync(testsDir);
+      } catch (err) {
+      }
+      const scriptPath = `${testsDir}/m2.sh`;
+      const fd = fileIo.openSync(scriptPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      fileIo.writeSync(fd.fd, new util.TextEncoder().encodeInto(text).buffer);
+      fileIo.closeSync(fd);
+      let attempts = 0;
+      const timer = setInterval(() => {
+        attempts += 1;
+        try {
+          if (termBridge.writeInput(`bash ${scriptPath}\r`)) {
+            clearInterval(timer);
+            hilog.info(DOMAIN, 'testTag', 'm2 tests injected');
+          }
+        } catch (err) {
+        }
+        if (attempts > 20) {
+          clearInterval(timer);
+          hilog.error(DOMAIN, 'testTag', 'm2 injection timed out');
+        }
+      }, 1000);
+    } catch (err) {
+      hilog.info(DOMAIN, 'testTag', 'no m2 tests: %{public}s', JSON.stringify(err));
+    }
+  }
+
   onDestroy(): void {
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
   }
@@ -188,6 +223,9 @@ export default class EntryAbility extends UIAbility {
         });
       });
       hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
+      setTimeout(() => {
+        this.runDevTests();
+      }, 4000);
     });
   }
 

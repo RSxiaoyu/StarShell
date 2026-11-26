@@ -1,28 +1,19 @@
-# M1 完成：Ubuntu 根文件系统 + apt/dpkg + perl threads + SIGWINCH（2026-11-26 22:18）
+# M2 进展：真机脚本批测 12/16 通过（2026-11-26 22:34）
 
-## M1 验收结果（真机 HUAWEI Pura X / HOS 7.0.0.111）
-- **发行版用户态**：Ubuntu Base 24.04.3 arm64 原生运行（elfloader + 自建 patched glibc 2.39，无 qemu）。
-- **apt/dpkg 完整可用**：
-  - `apt-get update` 成功；
-  - `apt-get install` 成功安装 less / perl-modules-5.38 / perl 等（维护脚本、configure、triggers、pager、ldconfig 全部走通）；
-  - `dpkg -l` 显示 **97 个 ii 包**。
-- **运行时语义**：
-  - `cat /etc/os-release` → Ubuntu 24.04.3 LTS；
-  - `perl -e 'use threads' ...` → **THREAD_OK**（clone3/rseq、dlopen、sidecar 软链、stat64 全部验证）；
-  - `ln/stat/lstat/rename/unlink/utimens/mkstemp` 等虚拟根语义可用。
-- **SIGWINCH**：procmgr 扫描 /proc 按 session id 广播，会话内子进程可收到（GOT_WINCH 验证）。
-- **UI**：沉浸式全屏 + 安全区内缩（top 46vp / bottom 33vp），状态栏不再遮挡终端。
+## 本轮修复
+- **errno 根因**：shim 把 glibc `syscall()` 的 -1 误当 -errno 取反，所有失败路径 errno 变成 EPERM(1)。修正后 `cat 不存在文件` 恢复 ENOENT，git 可正常读取 .git。
+- **假 root 的 stat 归属**：`getuid()=0` 但文件 stat uid 仍是 app uid，导致 git 报 dubious ownership。现在 stat/lstat/fstatat 在假 root 下把 st_uid/st_gid 伪装为 0，git init/add/commit/log 全部通过。
+- **prepareRuntime 预建目录**：补 `/usr/share/man/man1..man9`、`/usr/share/doc`、`/usr/share/info`、`/etc/alternatives`。
+- M2 批测夹具：rawfile `tests/m2.sh` 由 EntryAbility 写入 filesDir 并注入 shell 执行（DEV 用）。
 
-## 关键实现（可复现）
-- `scripts/build_native.ps1`：OHOS shim / glibc shim / procmgr+elfloader / term-bridge。
-- `scripts/glibc-ohos/`：patched glibc 2.39（匿名可执行段映射、clone3/rseq 禁用）构建脚本。
-- `scripts/fetch_rootfs.ps1`：rootfs 资产固定 sha256。
-- fs_shim 虚拟根：路径重映射 + merged-usr + 中间目录 sidecar 逐段展开 + sidecar 语义 + stat64 族 + dlopen 翻译 + ldconfig execve 拦截 + SIGSYS 恢复。
-- procmgr：apt 状态目录、PATH/stub 清理、假 root env、SIGWINCH 会话广播。
+## M2 当前结果（pass=12 fail=4）
+通过：bash/管道/sed/awk/find、不存在文件语义、git 全流程、jq。
+失败（全部由 apt 安装 adduser/openssh-client 链失败引起）：
+- `apt-get install adduser jq curl openssh-client` → RC=100
+- dpkg 报 `error setting timestamps of '/usr/share/man/man8/addgroup.8.gz.dpkg-new': No such file or directory`
+- 连带 ssh/curl 未安装 → ssh-version/ssh-keygen/curl-net 失败。
 
-## 已清理
-- 开发期自动探针（rawfile/debug/probe.txt、EntryAbility runProbe）已移除；应用启动后为干净 shell。
-
-## 下一步（M2/M3）
-- M2：真实脚本场景批测（bash 脚本、git、ssh、apt 常用包）。
-- M3：node/npm 运行时（需 pthread、dlopen、/proc、网络等更多语义验证）。
+## 下一步（已定位方向）
+- dpkg unpack 使用 **dirfd（其 root fd）+ 相对路径** 调 `utimensat/chmod/unlinkat/renameat`；当前 shim 的 sidecar 守卫只在 `dirfd==AT_FDCWD` 生效，导致对 sidecar 软链的 `.dpkg-new` 时间戳失败。
+- 修法：对 dirfd != AT_FDCWD 的情况，用 `/proc/self/fd/<dirfd>` 拼出 host 路径并做 sidecar 检查/无操作返回。
+- 完成后重跑 M2 期望 16/16。

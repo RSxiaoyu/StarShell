@@ -831,7 +831,7 @@ static int shim_openat_impl(int dirfd, const char *pathname, int flags, mode_t m
     char mapped[PATH_MAX];
     pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     long rc = syscall(SYS_openat, dirfd, pathname, flags, mode);
-    if (rc < 0) { errno = (int)-rc; return -1; }
+    if (rc < 0) return -1;
     return (int)rc;
 }
 
@@ -1025,6 +1025,13 @@ gid_t getegid(void) {
     return real ? real() : (gid_t)2000;
 }
 
+static void fake_stat_owner(struct stat *st) {
+    if (st && starshell_fake_root()) {
+        st->st_uid = 0;
+        st->st_gid = 0;
+    }
+}
+
 typedef int (*chmod_fn)(const char *, mode_t);
 typedef int (*fchmod_fn)(int, mode_t);
 typedef int (*fchmodat_fn)(int, const char *, mode_t, int);
@@ -1198,7 +1205,7 @@ int link(const char *oldpath, const char *newpath) {
     }
     long rc = syscall(SYS_linkat, AT_FDCWD, src, AT_FDCWD, dst, 0);
     if (rc == 0) return 0;
-    int e = (int)-rc;
+    int e = errno;
     if (e == EACCES || e == EPERM || e == EXDEV || e == EOPNOTSUPP || e == EMLINK || e == ENOENT) {
         if (copy_file_host(src, dst) == 0) return 0;
     }
@@ -1275,10 +1282,9 @@ int stat(const char *pathname, struct stat *buf) {
     if (!real) real = (stat_fn)dlsym(RTLD_NEXT, "stat");
     char mapped[PATH_MAX];
     pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
-    if (real) return real(pathname, buf);
-    long rc = syscall(SYS_newfstatat, AT_FDCWD, pathname, buf, 0);
-    if (rc < 0) { errno = (int)-rc; return -1; }
-    return 0;
+    int rc = real ? real(pathname, buf) : (syscall(SYS_newfstatat, AT_FDCWD, pathname, buf, 0) < 0 ? -1 : 0);
+    if (rc == 0) fake_stat_owner(buf);
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -1297,10 +1303,10 @@ int lstat(const char *pathname, struct stat *buf) {
     }
     char mapped[PATH_MAX];
     pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
-    if (real_lstat) return real_lstat(pathname, buf);
-    long rc = syscall(SYS_newfstatat, AT_FDCWD, pathname, buf, AT_SYMLINK_NOFOLLOW);
-    if (rc < 0) { errno = (int)-rc; return -1; }
-    return 0;
+    int rc = real_lstat ? real_lstat(pathname, buf)
+                        : (syscall(SYS_newfstatat, AT_FDCWD, pathname, buf, AT_SYMLINK_NOFOLLOW) < 0 ? -1 : 0);
+    if (rc == 0) fake_stat_owner(buf);
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -1309,10 +1315,10 @@ int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
     if (!real) real = (fstatat_fn)dlsym(RTLD_NEXT, "fstatat");
     char mapped[PATH_MAX];
     if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
-    if (real) return real(dirfd, pathname, buf, flags);
-    long rc = syscall(SYS_newfstatat, dirfd, pathname, buf, flags);
-    if (rc < 0) { errno = (int)-rc; return -1; }
-    return 0;
+    int rc = real ? real(dirfd, pathname, buf, flags)
+                  : (syscall(SYS_newfstatat, dirfd, pathname, buf, flags) < 0 ? -1 : 0);
+    if (rc == 0) fake_stat_owner(buf);
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -1323,7 +1329,7 @@ int access(const char *pathname, int mode) {
     pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     if (real) return real(pathname, mode);
     long rc = syscall(SYS_faccessat, AT_FDCWD, pathname, mode, 0);
-    if (rc < 0) { errno = (int)-rc; return -1; }
+    if (rc < 0) return -1;
     return 0;
 }
 
@@ -1335,7 +1341,7 @@ int faccessat(int dirfd, const char *pathname, int mode, int flags) {
     if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     if (real) return real(dirfd, pathname, mode, flags);
     long rc = syscall(SYS_faccessat, dirfd, pathname, mode, flags);
-    if (rc < 0) { errno = (int)-rc; return -1; }
+    if (rc < 0) return -1;
     return 0;
 }
 
@@ -1407,7 +1413,7 @@ int rename(const char *oldpath, const char *newpath) {
             if (make_sidecar_path(mapped, new_sc, sizeof(new_sc)) != 0) { errno = ENAMETOOLONG; return -1; }
         }
         long rc = syscall(SYS_renameat, AT_FDCWD, old_sc, AT_FDCWD, new_sc);
-        if (rc < 0) { errno = (int)-rc; return -1; }
+        if (rc < 0) return -1;
         return 0;
     }
     static rename_fn real;
@@ -1436,7 +1442,7 @@ int unlink(const char *pathname) {
     char sidecar[PATH_MAX];
     if (sidecar_guest_path(pathname, sidecar, sizeof(sidecar))) {
         long rc = syscall(SYS_unlinkat, AT_FDCWD, sidecar, 0);
-        if (rc < 0) { errno = (int)-rc; return -1; }
+        if (rc < 0) return -1;
         return 0;
     }
     static unlink_fn real;
@@ -1609,7 +1615,7 @@ int ioctl(int fd, unsigned long req, ...) {
         }
     }
     long rc = syscall(SYS_ioctl, fd, req, arg);
-    if (rc < 0) { errno = (int)-rc; return -1; }
+    if (rc < 0) return -1;
     return (int)rc;
 }
 
