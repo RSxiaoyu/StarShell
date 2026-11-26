@@ -26,6 +26,7 @@ static void strip_guest_root(char *path);
 static const char *guest_root(void);
 static int make_sidecar_path(const char *linkpath, char *out, size_t cap);
 static int host_path_for_dirfd(int dirfd, const char *path, char *out, size_t cap);
+static const char *guest_to_host_raw(const char *path, char *buf, size_t cap);
 static int sidecar_at_host_path(const char *host, char *target, size_t cap);
 
 static int link_create_host_path(int dirfd, const char *linkpath, char *out, size_t cap) {
@@ -118,7 +119,7 @@ static int sidecar_guest_exists(const char *guest_path) {
     char host[PATH_MAX];
     const char *mapped = guest_path;
     if (guest_path[0] == '/') {
-        mapped = remap_sys_path(guest_path, host, sizeof(host));
+        mapped = guest_to_host_raw(guest_path, host, sizeof(host));
     } else {
         char cwd[PATH_MAX];
         if (!getcwd(cwd, sizeof(cwd))) return 0;
@@ -798,6 +799,21 @@ static int resolve_components_host(const char *host_abs, char *out, size_t cap) 
     return 0;
 }
 
+/* Prefix-only mapping (no sidecar component resolution), used for sidecar checks. */
+static const char *guest_to_host_raw(const char *path, char *buf, size_t cap) {
+    if (!path || path[0] != '/') return path;
+    const char *root = guest_root();
+    size_t root_len = strlen(root);
+    if (root_len > 0 && strncmp(path, root, root_len) == 0 &&
+        (path[root_len] == '/' || path[root_len] == '\0')) {
+        return path;
+    }
+    if (is_passthrough_prefix(path)) return path;
+    if (strcmp(path, "/") == 0) return root;
+    snprintf(buf, cap, "%s%s", root, path);
+    return buf;
+}
+
 static const char *remap_sys_path(const char *path, char *buf, size_t cap) {
     if (!path || path[0] != '/') return path;
     const char *root = guest_root();
@@ -1166,7 +1182,7 @@ static int host_path_for_dirfd(int dirfd, const char *path, char *out, size_t ca
     if (!path) return -1;
     if (path[0] == '/') {
         char tmp[PATH_MAX];
-        snprintf(out, cap, "%s", remap_sys_path(path, tmp, sizeof(tmp)));
+        snprintf(out, cap, "%s", guest_to_host_raw(path, tmp, sizeof(tmp)));
         return 0;
     }
     if (dirfd == AT_FDCWD) {
