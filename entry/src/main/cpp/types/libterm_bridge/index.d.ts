@@ -109,3 +109,5 @@ export declare function startRootfsStage(archive: string, dest: string): boolean
 
 /** Returns the current background rootfs staging state. */
 export declare function rootfsStageStatus(): RootfsStage
+/** Creates writable runtime directories (apt/dpkg state) under the sysroot. */
+export declare function prepareRuntime(dest: string): boolean

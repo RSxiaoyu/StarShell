@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 /*
@@ -19,11 +20,49 @@
 #define SYM_MAGIC  "STARSHELL_SYM:"
 
 static const char *guest_root(void);
-static const char *remap_host_path(const char *path, char *buf, size_t cap);
 static const char *remap_sys_path(const char *path, char *buf, size_t cap);
 static void strip_guest_root(char *path);
-static int sidecar_target_host(const char *host_path, char *target, size_t cap);
-static void normalize_host_path(char *path);
+
+static const char *guest_root(void);
+static int make_sidecar_path(const char *linkpath, char *out, size_t cap);
+
+static int link_create_host_path(int dirfd, const char *linkpath, char *out, size_t cap) {
+    if (!linkpath) return -1;
+    if (linkpath[0] == '/') {
+        char mapped[PATH_MAX];
+        snprintf(out, cap, "%s", remap_sys_path(linkpath, mapped, sizeof(mapped)));
+        return 0;
+    }
+    if (dirfd != AT_FDCWD) {
+        char proc[64];
+        snprintf(proc, sizeof(proc), "/proc/self/fd/%d", dirfd);
+        char dir[PATH_MAX];
+        ssize_t n = readlink(proc, dir, sizeof(dir) - 1);
+        if (n > 0) {
+            dir[n] = '\0';
+            snprintf(out, cap, "%s/%s", dir, linkpath);
+            return 0;
+        }
+    }
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd))) {
+        snprintf(out, cap, "%s/%s", cwd, linkpath);
+        return 0;
+    }
+    snprintf(out, cap, "%s/%s", guest_root(), linkpath);
+    return 0;
+}
+
+static int write_sidecar_host(const char *target, const char *host_link) {
+    char sidecar[PATH_MAX];
+    if (make_sidecar_path(host_link, sidecar, sizeof(sidecar)) != 0) return -1;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, sidecar,
+                          O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    dprintf(fd, "%s%s", SYM_MAGIC, target);
+    close(fd);
+    return 0;
+}
 
 typedef int (*orig_symlink_fn)(const char *, const char *);
 typedef int (*orig_symlinkat_fn)(const char *, int, const char *);
@@ -33,6 +72,63 @@ typedef ssize_t (*orig_readlinkat_fn)(int, const char *, char *, size_t);
 static int make_sidecar_path(const char *linkpath, char *out, size_t cap) {
     int n = snprintf(out, cap, "%s%s", linkpath, SYM_SUFFIX);
     return (n > 0 && (size_t)n < cap) ? 0 : -ENAMETOOLONG;
+}
+
+/* Build the host path of a guest path's sidecar; returns 1 when it exists. */
+static int sidecar_guest_path(const char *guest, char *out, size_t cap) {
+    if (!guest || !*guest) return 0;
+    char host[PATH_MAX];
+    const char *mapped = guest;
+    if (guest[0] == '/') {
+        mapped = remap_sys_path(guest, host, sizeof(host));
+    } else {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof(cwd))) return 0;
+        snprintf(host, sizeof(host), "%s/%s", cwd, guest);
+        mapped = host;
+    }
+    if (make_sidecar_path(mapped, out, cap) != 0) return 0;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, out, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+}
+
+/* Read the target of a guest path's sidecar; returns 1 on success. */
+static int sidecar_guest_target(const char *guest, char *target, size_t cap) {
+    char sidecar[PATH_MAX];
+    if (!sidecar_guest_path(guest, sidecar, sizeof(sidecar))) return 0;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, sidecar, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    char tmp[PATH_MAX + 32];
+    ssize_t n = read(fd, tmp, sizeof(tmp) - 1);
+    close(fd);
+    if (n <= (ssize_t)strlen(SYM_MAGIC)) return 0;
+    tmp[n] = '\0';
+    if (strncmp(tmp, SYM_MAGIC, strlen(SYM_MAGIC)) != 0) return 0;
+    snprintf(target, cap, "%s", tmp + strlen(SYM_MAGIC));
+    return 1;
+}
+
+/* Returns 1 when guest_path refers to a sidecar symlink. */
+static int sidecar_guest_exists(const char *guest_path) {
+    if (!guest_path || !*guest_path) return 0;
+    char host[PATH_MAX];
+    const char *mapped = guest_path;
+    if (guest_path[0] == '/') {
+        mapped = remap_sys_path(guest_path, host, sizeof(host));
+    } else {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof(cwd))) return 0;
+        snprintf(host, sizeof(host), "%s/%s", cwd, guest_path);
+        mapped = host;
+    }
+    char sidecar[PATH_MAX];
+    if (make_sidecar_path(mapped, sidecar, sizeof(sidecar)) != 0) return 0;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, sidecar, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
 }
 
 static int write_sidecar(const char *target, const char *linkpath) {
@@ -82,9 +178,13 @@ int symlink(const char *target, const char *linkpath) {
     if (real_symlink && real_symlink(target, linkpath) == 0) {
         return 0;
     }
-    if (errno == EACCES || errno == EPERM || errno == ENOSYS) {
-        return write_sidecar(target, linkpath);
+    int sym_errno = errno;
+    char host_link[PATH_MAX];
+    if (link_create_host_path(AT_FDCWD, linkpath, host_link, sizeof(host_link)) == 0 &&
+        write_sidecar_host(target, host_link) == 0) {
+        return 0;
     }
+    errno = sym_errno;
     return -1;
 }
 
@@ -94,16 +194,20 @@ int symlinkat(const char *target, int newdirfd, const char *linkpath) {
     if (real_symlinkat && real_symlinkat(target, newdirfd, linkpath) == 0) {
         return 0;
     }
-    if ((errno == EACCES || errno == EPERM || errno == ENOSYS) && newdirfd == AT_FDCWD) {
-        return write_sidecar(target, linkpath);
+    int sym_errno = errno;
+    char host_link[PATH_MAX];
+    if (link_create_host_path(newdirfd, linkpath, host_link, sizeof(host_link)) == 0 &&
+        write_sidecar_host(target, host_link) == 0) {
+        return 0;
     }
+    errno = sym_errno;
     return -1;
 }
 
 __attribute__((visibility("default")))
 ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
     char mapped[PATH_MAX];
-    pathname = remap_host_path(pathname, mapped, sizeof(mapped));
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     orig_readlink_fn real_readlink = (orig_readlink_fn)dlsym(RTLD_NEXT, "readlink");
     if (real_readlink) {
         ssize_t n = real_readlink(pathname, buf, bufsiz);
@@ -124,7 +228,7 @@ ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
 __attribute__((visibility("default")))
 ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
     char mapped[PATH_MAX];
-    if (dirfd == AT_FDCWD) pathname = remap_host_path(pathname, mapped, sizeof(mapped));
+    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     orig_readlinkat_fn real_readlinkat = (orig_readlinkat_fn)dlsym(RTLD_NEXT, "readlinkat");
     if (real_readlinkat) {
         ssize_t n = real_readlinkat(dirfd, pathname, buf, bufsiz);
@@ -569,7 +673,7 @@ static int is_passthrough_prefix(const char *path) {
     return 0;
 }
 
-static const char *remap_host_path(const char *path, char *buf, size_t cap) {
+static const char *remap_sys_path(const char *path, char *buf, size_t cap) {
     if (!path || path[0] != '/') return path;
     const char *root = guest_root();
     size_t root_len = strlen(root);
@@ -580,88 +684,6 @@ static const char *remap_host_path(const char *path, char *buf, size_t cap) {
     if (is_passthrough_prefix(path)) return path;
     if (strcmp(path, "/") == 0) return root;
     snprintf(buf, cap, "%s%s", root, path);
-    return buf;
-}
-
-static void normalize_host_path(char *path) {
-    char out[PATH_MAX];
-    size_t used = 0;
-    const char *p = path;
-    out[0] = '\0';
-    while (*p) {
-        while (*p == '/') p++;
-        if (!*p) break;
-        const char *start = p;
-        while (*p && *p != '/') p++;
-        size_t len = (size_t)(p - start);
-        if (len == 1 && start[0] == '.') continue;
-        if (len == 2 && start[0] == '.' && start[1] == '.') {
-            while (used > 0 && out[used - 1] != '/') used--;
-            if (used > 0) used--;
-            out[used] = '\0';
-            continue;
-        }
-        if (used + len + 2 >= sizeof(out)) break;
-        if (used > 0) out[used++] = '/';
-        memcpy(out + used, start, len);
-        used += len;
-        out[used] = '\0';
-    }
-    if (used == 0) snprintf(out, sizeof(out), "/");
-    snprintf(path, PATH_MAX, "%s", out);
-}
-
-/* Read a symlink sidecar for an already host-mapped path. */
-static int sidecar_target_host(const char *host_path, char *target, size_t cap) {
-    char sidecar[PATH_MAX];
-    if (make_sidecar_path(host_path, sidecar, sizeof(sidecar)) != 0) return -1;
-    int fd = (int)syscall(SYS_openat, AT_FDCWD, sidecar, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    char tmp[PATH_MAX + 32];
-    ssize_t n = read(fd, tmp, sizeof(tmp) - 1);
-    close(fd);
-    if (n <= (ssize_t)strlen(SYM_MAGIC)) return -1;
-    tmp[n] = '\0';
-    if (strncmp(tmp, SYM_MAGIC, strlen(SYM_MAGIC)) != 0) return -1;
-    snprintf(target, cap, "%s", tmp + strlen(SYM_MAGIC));
-    return 0;
-}
-
-/* Follow sidecar links (guest symlinks) from an already host-mapped path. */
-static int resolve_host_chain(const char *host_path, char *out, size_t cap) {
-    char current[PATH_MAX];
-    snprintf(current, sizeof(current), "%s", host_path);
-    for (int depth = 0; depth < 32; depth++) {
-        char target[PATH_MAX];
-        if (sidecar_target_host(current, target, sizeof(target)) != 0) {
-            snprintf(out, cap, "%s", current);
-            return 0;
-        }
-        char next[PATH_MAX];
-        if (target[0] == '/') {
-            snprintf(next, sizeof(next), "%s%s", guest_root(), target);
-        } else {
-            char dir[PATH_MAX];
-            snprintf(dir, sizeof(dir), "%s", current);
-            char *slash = strrchr(dir, '/');
-            if (slash) *slash = '\0';
-            else snprintf(dir, sizeof(dir), "/");
-            snprintf(next, sizeof(next), "%s/%s", dir, target);
-        }
-        normalize_host_path(next);
-        snprintf(current, sizeof(current), "%s", next);
-    }
-    errno = ELOOP;
-    return -1;
-}
-
-static const char *remap_sys_path(const char *path, char *buf, size_t cap) {
-    if (!path) return NULL;
-    if (path[0] != '/') return path;
-    char host[PATH_MAX];
-    const char *mapped = remap_host_path(path, host, sizeof(host));
-    snprintf(host, sizeof(host), "%s", mapped);
-    if (resolve_host_chain(host, buf, cap) != 0) return path;
     return buf;
 }
 
@@ -903,6 +925,7 @@ typedef int (*fchmodat_fn)(int, const char *, mode_t, int);
 
 __attribute__((visibility("default")))
 int chmod(const char *pathname, mode_t mode) {
+    if (sidecar_guest_exists(pathname)) return 0;
     static chmod_fn real;
     if (!real) real = (chmod_fn)dlsym(RTLD_NEXT, "chmod");
     char mapped[PATH_MAX];
@@ -919,6 +942,7 @@ int fchmod(int fd, mode_t mode) {
 
 __attribute__((visibility("default")))
 int fchmodat(int dirfd, const char *pathname, mode_t mode, int flags) {
+    if (dirfd == AT_FDCWD && sidecar_guest_exists(pathname)) return 0;
     static fchmodat_fn real;
     if (!real) real = (fchmodat_fn)dlsym(RTLD_NEXT, "fchmodat");
     char mapped[PATH_MAX];
@@ -989,6 +1013,7 @@ typedef int (*futimens_fn)(int, const struct timespec[2]);
 
 __attribute__((visibility("default")))
 int utimensat(int dirfd, const char *pathname, const struct timespec times[2], int flags) {
+    if (dirfd == AT_FDCWD && sidecar_guest_exists(pathname)) return 0;
     static utimensat_fn real;
     if (!real) real = (utimensat_fn)dlsym(RTLD_NEXT, "utimensat");
     char mapped[PATH_MAX];
@@ -998,6 +1023,7 @@ int utimensat(int dirfd, const char *pathname, const struct timespec times[2], i
 
 __attribute__((visibility("default")))
 int utimes(const char *pathname, const struct timeval times[2]) {
+    if (sidecar_guest_exists(pathname)) return 0;
     static utimes_fn real;
     if (!real) real = (utimes_fn)dlsym(RTLD_NEXT, "utimes");
     char mapped[PATH_MAX];
@@ -1007,6 +1033,7 @@ int utimes(const char *pathname, const struct timeval times[2]) {
 
 __attribute__((visibility("default")))
 int lutimes(const char *pathname, const struct timeval times[2]) {
+    if (sidecar_guest_exists(pathname)) return 0;
     static utimes_fn real;
     if (!real) real = (utimes_fn)dlsym(RTLD_NEXT, "lutimes");
     char mapped[PATH_MAX];
@@ -1021,18 +1048,16 @@ int futimens(int fd, const struct timespec times[2]) {
     return real ? real(fd, times) : -1;
 }
 
-static int host_abs_path(const char *path, char *out, size_t cap) {
+static int link_operand_host(const char *path, char *out, size_t cap) {
     if (!path) return -1;
     if (path[0] == '/') {
-        char host[PATH_MAX];
-        const char *mapped = remap_host_path(path, host, sizeof(host));
-        snprintf(out, cap, "%s", mapped);
+        char tmp[PATH_MAX];
+        snprintf(out, cap, "%s", remap_sys_path(path, tmp, sizeof(tmp)));
         return 0;
     }
     char cwd[PATH_MAX];
     if (!getcwd(cwd, sizeof(cwd))) return -1;
     snprintf(out, cap, "%s/%s", cwd, path);
-    normalize_host_path(out);
     return 0;
 }
 
@@ -1047,7 +1072,7 @@ static int copy_file_host(const char *src, const char *dst) {
         ssize_t off = 0;
         while (off < n) {
             ssize_t w = write(out, buf + off, (size_t)(n - off));
-            if (w <= 0) { close(in); close(out); return -1; }
+            if (w <= 0) { close(in); close(out); errno = EIO; return -1; }
             off += w;
         }
     }
@@ -1058,30 +1083,18 @@ static int copy_file_host(const char *src, const char *dst) {
     return 0;
 }
 
-static int sidecar_copy_host(const char *src, const char *dst) {
-    char src_sc[PATH_MAX], dst_sc[PATH_MAX];
-    if (make_sidecar_path(src, src_sc, sizeof(src_sc)) != 0 ||
-        make_sidecar_path(dst, dst_sc, sizeof(dst_sc)) != 0) return -1;
-    return copy_file_host(src_sc, dst_sc);
-}
-
 __attribute__((visibility("default")))
 int link(const char *oldpath, const char *newpath) {
-    char old_host[PATH_MAX], new_host[PATH_MAX];
-    if (host_abs_path(oldpath, old_host, sizeof(old_host)) != 0 ||
-        host_abs_path(newpath, new_host, sizeof(new_host)) != 0) {
+    char src[PATH_MAX], dst[PATH_MAX];
+    if (link_operand_host(oldpath, src, sizeof(src)) != 0 ||
+        link_operand_host(newpath, dst, sizeof(dst)) != 0) {
         errno = ENOENT; return -1;
     }
-    char target[PATH_MAX];
-    if (sidecar_target_host(old_host, target, sizeof(target)) == 0) {
-        return sidecar_copy_host(old_host, new_host);
-    }
-    long rc = syscall(SYS_linkat, AT_FDCWD, old_host, AT_FDCWD, new_host, 0);
+    long rc = syscall(SYS_linkat, AT_FDCWD, src, AT_FDCWD, dst, 0);
     if (rc == 0) return 0;
     int e = (int)-rc;
     if (e == EACCES || e == EPERM || e == EXDEV || e == EOPNOTSUPP || e == EMLINK || e == ENOENT) {
-        if (copy_file_host(old_host, new_host) == 0) return 0;
-        errno = e; return -1;
+        if (copy_file_host(src, dst) == 0) return 0;
     }
     errno = e;
     return -1;
@@ -1089,9 +1102,7 @@ int link(const char *oldpath, const char *newpath) {
 
 __attribute__((visibility("default")))
 int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
-    if (olddirfd == AT_FDCWD && newdirfd == AT_FDCWD && flags == 0) {
-        return link(oldpath, newpath);
-    }
+    if (olddirfd == AT_FDCWD && newdirfd == AT_FDCWD && flags == 0) return link(oldpath, newpath);
     static int (*real_linkat)(int, const char *, int, const char *, int);
     if (!real_linkat) real_linkat = (int (*)(int, const char *, int, const char *, int))dlsym(RTLD_NEXT, "linkat");
     return real_linkat ? real_linkat(olddirfd, oldpath, newdirfd, newpath, flags) : -1;
@@ -1131,25 +1142,15 @@ __attribute__((visibility("default")))
 int lstat(const char *pathname, struct stat *buf) {
     static stat_fn real_lstat;
     if (!real_lstat) real_lstat = (stat_fn)dlsym(RTLD_NEXT, "lstat");
-    char host[PATH_MAX];
-    {
-        char cwd[PATH_MAX];
-        const char *mapped = remap_host_path(pathname, host, sizeof(host));
-        if (mapped == pathname && pathname[0] != '/' && getcwd(cwd, sizeof(cwd))) {
-            snprintf(host, sizeof(host), "%s/%s", cwd, pathname);
-            normalize_host_path(host);
-            mapped = host;
-        }
-        char target[PATH_MAX];
-        if (mapped && mapped[0] == '/' && sidecar_target_host(mapped, target, sizeof(target)) == 0) {
-            memset(buf, 0, sizeof(*buf));
-            buf->st_mode = S_IFLNK | 0777;
-            buf->st_size = (off_t)strlen(target);
-            buf->st_nlink = 1;
-            buf->st_uid = getuid();
-            buf->st_gid = getgid();
-            return 0;
-        }
+    char side_target[PATH_MAX];
+    if (sidecar_guest_target(pathname, side_target, sizeof(side_target))) {
+        memset(buf, 0, sizeof(*buf));
+        buf->st_mode = S_IFLNK | 0777;
+        buf->st_size = (off_t)strlen(side_target);
+        buf->st_nlink = 1;
+        buf->st_uid = getuid();
+        buf->st_gid = getgid();
+        return 0;
     }
     char mapped[PATH_MAX];
     pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
@@ -1250,25 +1251,34 @@ FILE *freopen(const char *path, const char *mode, FILE *stream) {
 
 __attribute__((visibility("default")))
 int rename(const char *oldpath, const char *newpath) {
-    char old_host[PATH_MAX], new_host[PATH_MAX];
-    if (host_abs_path(oldpath, old_host, sizeof(old_host)) != 0 ||
-        host_abs_path(newpath, new_host, sizeof(new_host)) != 0) { errno = ENOENT; return -1; }
-    char target[PATH_MAX];
     char old_sc[PATH_MAX], new_sc[PATH_MAX];
-    if (sidecar_target_host(old_host, target, sizeof(target)) == 0) {
-        if (make_sidecar_path(old_host, old_sc, sizeof(old_sc)) != 0 ||
-            make_sidecar_path(new_host, new_sc, sizeof(new_sc)) != 0) { errno = ENAMETOOLONG; return -1; }
+    if (sidecar_guest_path(oldpath, old_sc, sizeof(old_sc))) {
+        char target[PATH_MAX];
+        (void)sidecar_guest_target(oldpath, target, sizeof(target));
+        if (!sidecar_guest_path(newpath, new_sc, sizeof(new_sc))) {
+            /* destination has no sidecar: compute its path without the existence check */
+            char host[PATH_MAX];
+            const char *mapped = newpath;
+            if (newpath[0] == '/') mapped = remap_sys_path(newpath, host, sizeof(host));
+            else { char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof(cwd))) { errno = ENOENT; return -1; } snprintf(host, sizeof(host), "%s/%s", cwd, newpath); mapped = host; }
+            if (make_sidecar_path(mapped, new_sc, sizeof(new_sc)) != 0) { errno = ENAMETOOLONG; return -1; }
+        }
         long rc = syscall(SYS_renameat, AT_FDCWD, old_sc, AT_FDCWD, new_sc);
         if (rc < 0) { errno = (int)-rc; return -1; }
         return 0;
     }
-    long rc = syscall(SYS_renameat, AT_FDCWD, old_host, AT_FDCWD, new_host);
-    if (rc < 0) { errno = (int)-rc; return -1; }
-    return 0;
+    static rename_fn real;
+    if (!real) real = (rename_fn)dlsym(RTLD_NEXT, "rename");
+    char mapped_old[PATH_MAX];
+    char mapped_new[PATH_MAX];
+    oldpath = remap_sys_path(oldpath, mapped_old, sizeof(mapped_old));
+    newpath = remap_sys_path(newpath, mapped_new, sizeof(mapped_new));
+    return real ? real(oldpath, newpath) : -1;
 }
 
 __attribute__((visibility("default")))
 int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+    if (olddirfd == AT_FDCWD && newdirfd == AT_FDCWD) return rename(oldpath, newpath);
     static renameat_fn real;
     if (!real) real = (renameat_fn)dlsym(RTLD_NEXT, "renameat");
     char mapped_old[PATH_MAX];
@@ -1280,28 +1290,26 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
 
 __attribute__((visibility("default")))
 int unlink(const char *pathname) {
-    char host[PATH_MAX];
-    if (host_abs_path(pathname, host, sizeof(host)) != 0) { errno = ENOENT; return -1; }
-    char target[PATH_MAX];
-    if (sidecar_target_host(host, target, sizeof(target)) == 0) {
-        char sidecar[PATH_MAX];
-        if (make_sidecar_path(host, sidecar, sizeof(sidecar)) != 0) { errno = ENAMETOOLONG; return -1; }
+    char sidecar[PATH_MAX];
+    if (sidecar_guest_path(pathname, sidecar, sizeof(sidecar))) {
         long rc = syscall(SYS_unlinkat, AT_FDCWD, sidecar, 0);
         if (rc < 0) { errno = (int)-rc; return -1; }
         return 0;
     }
-    long rc = syscall(SYS_unlinkat, AT_FDCWD, host, 0);
-    if (rc < 0) { errno = (int)-rc; return -1; }
-    return 0;
+    static unlink_fn real;
+    if (!real) real = (unlink_fn)dlsym(RTLD_NEXT, "unlink");
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(pathname) : -1;
 }
 
 __attribute__((visibility("default")))
 int unlinkat(int dirfd, const char *pathname, int flags) {
     static unlinkat_fn real;
     if (!real) real = (unlinkat_fn)dlsym(RTLD_NEXT, "unlinkat");
-    if (dirfd != AT_FDCWD) return real ? real(dirfd, pathname, flags) : -1;
-    (void)flags;
-    return unlink(pathname);
+    char mapped[PATH_MAX];
+    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(dirfd, pathname, flags) : -1;
 }
 
 __attribute__((visibility("default")))

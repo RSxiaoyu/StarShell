@@ -1039,6 +1039,28 @@ pub fn tick_render() -> Result<bool> {
     Ok(true)
 }
 
+/// Creates the writable runtime directories (apt/dpkg state, logs) inside the staged sysroot.
+/// Called on every launch so package management works even after a fresh install.
+#[napi]
+pub fn prepare_runtime(dest: String) -> bool {
+    let dirs = [
+        "var", "var/lib", "var/lib/apt", "var/lib/apt/lists", "var/lib/apt/lists/partial",
+        "var/cache", "var/cache/apt", "var/cache/apt/archives",
+        "var/cache/apt/archives/partial", "var/lib/dpkg", "var/lib/dpkg/updates",
+        "var/log", "var/log/apt", "var/tmp", "tmp",
+    ];
+    let mut ok = true;
+    for dir in dirs {
+        let path = std::path::Path::new(&dest).join(dir);
+        if let Err(err) = std::fs::create_dir_all(&path) {
+            log_message(LOG_INFO, &format!("prepare_runtime {path:?}: {err}"));
+            ok = false;
+        }
+    }
+    log_message(LOG_INFO, &format!("prepare_runtime {dest} ok={ok}"));
+    ok
+}
+
 static ROOTFS_STAGE_STATE: AtomicU32 = AtomicU32::new(0);
 static ROOTFS_STAGE_DETAIL: Mutex<String> = Mutex::new(String::new());
 
