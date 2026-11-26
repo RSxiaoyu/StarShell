@@ -1,1 +1,1 @@
-bash -c 'ls -l /usr/lib/aarch64-linux-gnu/perl/5.38.2/threads.pm 2>&1; perl -I/usr/lib/aarch64-linux-gnu/perl/5.38.2 -e "require threads; print qq(THREAD_LOAD_OK\n)" 2>&1 | head -3; echo X'
+bash -c 'ls -l /usr/lib/aarch64-linux-gnu/perl/5.38/threads.pm 2>&1 | head -2; perl -e "use threads; threads->create(sub { print qq(THREAD_OK\n) })->join;" 2>&1 | head -4; ldconfig -r /; echo LDC=$?; echo DONE'

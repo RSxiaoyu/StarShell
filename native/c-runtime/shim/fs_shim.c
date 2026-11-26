@@ -365,8 +365,18 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
     return rc;
 }
 
+static int is_ldconfig_path(const char *p) {
+    if (!p) return 0;
+    const char *base = strrchr(p, '/');
+    base = base ? base + 1 : p;
+    return strcmp(base, "ldconfig") == 0 || strcmp(base, "ldconfig.real") == 0;
+}
+
 __attribute__((visibility("default")))
 int execve(const char *pathname, char *const argv[], char *const envp[]) {
+    /* ldconfig is killed by the sandbox seccomp policy; the runtime uses LD_LIBRARY_PATH,
+       so treat it as a successful no-op no matter which package (re)installed it. */
+    if (is_ldconfig_path(pathname)) _exit(0);
     pathname = remap_shell_path(pathname);
     char mapped[PATH_MAX];
     pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
@@ -667,13 +677,100 @@ static int is_passthrough_prefix(const char *path) {
     return 0;
 }
 
+/* Read a symlink sidecar for an already host-mapped path. */
+static int read_sidecar_host(const char *host_path, char *target, size_t cap) {
+    char sidecar[PATH_MAX];
+    if (make_sidecar_path(host_path, sidecar, sizeof(sidecar)) != 0) return -1;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, sidecar, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    char tmp[PATH_MAX + 32];
+    ssize_t n = read(fd, tmp, sizeof(tmp) - 1);
+    close(fd);
+    if (n <= (ssize_t)strlen(SYM_MAGIC)) return -1;
+    tmp[n] = '\0';
+    if (strncmp(tmp, SYM_MAGIC, strlen(SYM_MAGIC)) != 0) return -1;
+    snprintf(target, cap, "%s", tmp + strlen(SYM_MAGIC));
+    return 0;
+}
+
+static void normalize_path_inplace(char *p) {
+    char out[PATH_MAX];
+    size_t used = 0;
+    const char *s = p;
+    out[0] = '\0';
+    while (*s) {
+        while (*s == '/') s++;
+        if (!*s) break;
+        const char *st = s;
+        while (*s && *s != '/') s++;
+        size_t len = (size_t)(s - st);
+        if (len == 1 && st[0] == '.') continue;
+        if (len == 2 && st[0] == '.' && st[1] == '.') {
+            while (used > 0 && out[used - 1] != '/') used--;
+            if (used > 0) used--;
+            out[used] = '\0';
+            continue;
+        }
+        if (used + len + 2 >= sizeof(out)) break;
+        if (used == 0 || out[used - 1] != '/') out[used++] = '/';
+        memcpy(out + used, st, len);
+        used += len;
+        out[used] = '\0';
+    }
+    if (used == 0) { out[0] = '/'; out[1] = '\0'; }
+    snprintf(p, PATH_MAX, "%s", out);
+}
+
+/* Expand every intermediate sidecar symlink component (e.g. perl/5.38 -> 5.38.2). */
+static int resolve_components_host(const char *host_abs, char *out, size_t cap) {
+    if (!host_abs || host_abs[0] != '/') {
+        snprintf(out, cap, "%s", host_abs ? host_abs : "");
+        return 0;
+    }
+    char acc[PATH_MAX];
+    acc[0] = '\0';
+    const char *p = host_abs;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *st = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - st);
+        if (len >= NAME_MAX) len = NAME_MAX - 1;
+        char comp[NAME_MAX];
+        memcpy(comp, st, len);
+        comp[len] = '\0';
+        char cand[PATH_MAX];
+        snprintf(cand, sizeof(cand), "%s/%s", acc, comp);
+        char target[PATH_MAX];
+        if (read_sidecar_host(cand, target, sizeof(target)) == 0) {
+            if (target[0] == '/') {
+                snprintf(acc, sizeof(acc), "%s%s", guest_root(), target);
+            } else {
+                char dir[PATH_MAX];
+                snprintf(dir, sizeof(dir), "%s", cand);
+                char *slash = strrchr(dir, '/');
+                if (slash) *slash = '\0';
+                snprintf(acc, sizeof(acc), "%s/%s", dir, target);
+            }
+            normalize_path_inplace(acc);
+        } else {
+            snprintf(acc, sizeof(acc), "%s", cand);
+            normalize_path_inplace(acc);
+        }
+    }
+    if (acc[0] == '\0') snprintf(acc, sizeof(acc), "/");
+    snprintf(out, cap, "%s", acc);
+    return 0;
+}
+
 static const char *remap_sys_path(const char *path, char *buf, size_t cap) {
     if (!path || path[0] != '/') return path;
     const char *root = guest_root();
     size_t root_len = strlen(root);
     if (root_len > 0 && strncmp(path, root, root_len) == 0 &&
         (path[root_len] == '/' || path[root_len] == '\0')) {
-        return path;
+        return resolve_components_host(path, buf, cap) == 0 ? buf : path;
     }
     if (is_passthrough_prefix(path)) return path;
     if (strcmp(path, "/") == 0) return root;
@@ -683,14 +780,16 @@ static const char *remap_sys_path(const char *path, char *buf, size_t cap) {
         {"/bin/", "/usr/bin/"}, {"/sbin/", "/usr/sbin/"},
         {"/lib/", "/usr/lib/"}, {"/lib64/", "/usr/lib64/"},
     };
+    char host[PATH_MAX];
+    snprintf(host, sizeof(host), "%s%s", root, path);
     for (size_t i = 0; i < sizeof(merged) / sizeof(merged[0]); i++) {
         size_t from_len = strlen(merged[i].from);
         if (strncmp(path, merged[i].from, from_len) == 0) {
-            snprintf(buf, cap, "%s%s%s", root, merged[i].to, path + from_len);
-            return buf;
+            snprintf(host, sizeof(host), "%s%s%s", root, merged[i].to, path + from_len);
+            break;
         }
     }
-    snprintf(buf, cap, "%s%s", root, path);
+    resolve_components_host(host, buf, cap);
     return buf;
 }
 
