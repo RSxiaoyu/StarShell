@@ -45,6 +45,7 @@ static void ensure_sysroot_applets(void) {
             "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/dpkg",
             "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/dpkg/updates",
             "/data/storage/el2/base/haps/entry/files/sysroot/var/log",
+            "/data/storage/el2/base/haps/entry/files/sysroot/var/log/apt",
             "/data/storage/el2/base/haps/entry/files/sysroot/var/tmp",
             NULL,
         };
@@ -257,6 +258,7 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
         setenv("GIT_SSL_CAINFO", "/data/storage/el2/base/haps/entry/files/sysroot/etc/ssl/certs/ca-certificates.crt", 1);
         setenv("CURL_CA_BUNDLE", "/data/storage/el2/base/haps/entry/files/sysroot/etc/ssl/certs/ca-certificates.crt", 1);
         setenv("DPKG_PAGER", "cat", 1);
+        setenv("STARSHELL_FAKE_ROOT", "1", 1);
         setenv("PATH",
                "/data/storage/el2/base/haps/entry/files/sysroot/usr/bin:"
                "/data/storage/el2/base/haps/entry/files/sysroot/bin:"

@@ -149,6 +149,8 @@ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/statvfs.h>
+#include <sys/vfs.h>
 #include <termios.h>
 #include <ucontext.h>
 #include "../elfloader/elfloader.h"
@@ -688,6 +690,252 @@ int __openat64_2(int dirfd, const char *pathname, int flags) {
     return shim_openat_impl(dirfd, pathname, flags, 0);
 }
 
+typedef int (*mkstemp_fn)(char *);
+typedef int (*mkostemp_fn)(char *, int);
+typedef int (*mkstemps_fn)(char *, int);
+typedef char *(*mkdtemp_fn)(char *);
+
+/* libc-internal temp-file helpers open the path directly and bypass open(); rebase them. */
+static void copy_back_template(char *guest_tmpl, const char *host_tmpl) {
+    char *slash = strrchr(guest_tmpl, '/');
+    const char *host_slash = strrchr(host_tmpl, '/');
+    if (slash && host_slash) strcpy(slash + 1, host_slash + 1);
+}
+
+__attribute__((visibility("default")))
+int mkstemp(char *tmpl) {
+    char host[PATH_MAX];
+    char tmp[PATH_MAX];
+    snprintf(host, sizeof(host), "%s", remap_sys_path(tmpl, tmp, sizeof(tmp)));
+    static mkstemp_fn real;
+    if (!real) real = (mkstemp_fn)dlsym(RTLD_NEXT, "mkstemp");
+    int fd = real ? real(host) : -1;
+    if (fd < 0) return fd;
+    copy_back_template(tmpl, host);
+    return fd;
+}
+
+__attribute__((visibility("default")))
+int mkostemp(char *tmpl, int flags) {
+    char host[PATH_MAX];
+    char tmp[PATH_MAX];
+    snprintf(host, sizeof(host), "%s", remap_sys_path(tmpl, tmp, sizeof(tmp)));
+    static mkostemp_fn real;
+    if (!real) real = (mkostemp_fn)dlsym(RTLD_NEXT, "mkostemp");
+    int fd = real ? real(host, flags) : -1;
+    if (fd < 0) return fd;
+    copy_back_template(tmpl, host);
+    return fd;
+}
+
+__attribute__((visibility("default")))
+int mkstemps(char *tmpl, int suffixlen) {
+    char host[PATH_MAX];
+    char tmp[PATH_MAX];
+    snprintf(host, sizeof(host), "%s", remap_sys_path(tmpl, tmp, sizeof(tmp)));
+    static mkstemps_fn real;
+    if (!real) real = (mkstemps_fn)dlsym(RTLD_NEXT, "mkstemps");
+    int fd = real ? real(host, suffixlen) : -1;
+    if (fd < 0) return fd;
+    copy_back_template(tmpl, host);
+    return fd;
+}
+
+__attribute__((visibility("default")))
+char *mkdtemp(char *tmpl) {
+    char host[PATH_MAX];
+    char tmp[PATH_MAX];
+    snprintf(host, sizeof(host), "%s", remap_sys_path(tmpl, tmp, sizeof(tmp)));
+    static mkdtemp_fn real;
+    if (!real) real = (mkdtemp_fn)dlsym(RTLD_NEXT, "mkdtemp");
+    if (!real || !real(host)) return NULL;
+    copy_back_template(tmpl, host);
+    return tmpl;
+}
+
+typedef int (*statvfs_fn)(const char *, struct statvfs *);
+typedef int (*statfs_fn)(const char *, struct statfs *);
+
+__attribute__((visibility("default")))
+int statvfs(const char *path, struct statvfs *buf) {
+    static statvfs_fn real;
+    if (!real) real = (statvfs_fn)dlsym(RTLD_NEXT, "statvfs");
+    char mapped[PATH_MAX];
+    path = remap_sys_path(path, mapped, sizeof(mapped));
+    return real ? real(path, buf) : -1;
+}
+
+__attribute__((visibility("default")))
+int statfs(const char *path, struct statfs *buf) {
+    static statfs_fn real;
+    if (!real) real = (statfs_fn)dlsym(RTLD_NEXT, "statfs");
+    char mapped[PATH_MAX];
+    path = remap_sys_path(path, mapped, sizeof(mapped));
+    return real ? real(path, buf) : -1;
+}
+
+/* ---- Fake root identity + pty/chmod shims for dpkg/apt ---- */
+static int starshell_fake_root(void) {
+    const char *v = getenv("STARSHELL_FAKE_ROOT");
+    return v && *v && strcmp(v, "0") != 0;
+}
+
+__attribute__((visibility("default")))
+uid_t getuid(void) {
+    if (starshell_fake_root()) return 0;
+    static uid_t (*real)(void);
+    if (!real) real = (uid_t (*)(void))dlsym(RTLD_NEXT, "getuid");
+    return real ? real() : (uid_t)2000;
+}
+
+__attribute__((visibility("default")))
+uid_t geteuid(void) {
+    if (starshell_fake_root()) return 0;
+    static uid_t (*real)(void);
+    if (!real) real = (uid_t (*)(void))dlsym(RTLD_NEXT, "geteuid");
+    return real ? real() : (uid_t)2000;
+}
+
+__attribute__((visibility("default")))
+gid_t getgid(void) {
+    if (starshell_fake_root()) return 0;
+    static gid_t (*real)(void);
+    if (!real) real = (gid_t (*)(void))dlsym(RTLD_NEXT, "getgid");
+    return real ? real() : (gid_t)2000;
+}
+
+__attribute__((visibility("default")))
+gid_t getegid(void) {
+    if (starshell_fake_root()) return 0;
+    static gid_t (*real)(void);
+    if (!real) real = (gid_t (*)(void))dlsym(RTLD_NEXT, "getegid");
+    return real ? real() : (gid_t)2000;
+}
+
+typedef int (*chmod_fn)(const char *, mode_t);
+typedef int (*fchmod_fn)(int, mode_t);
+typedef int (*fchmodat_fn)(int, const char *, mode_t, int);
+
+__attribute__((visibility("default")))
+int chmod(const char *pathname, mode_t mode) {
+    static chmod_fn real;
+    if (!real) real = (chmod_fn)dlsym(RTLD_NEXT, "chmod");
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(pathname, mode) : -1;
+}
+
+__attribute__((visibility("default")))
+int fchmod(int fd, mode_t mode) {
+    static fchmod_fn real;
+    if (!real) real = (fchmod_fn)dlsym(RTLD_NEXT, "fchmod");
+    return real ? real(fd, mode) : -1;
+}
+
+__attribute__((visibility("default")))
+int fchmodat(int dirfd, const char *pathname, mode_t mode, int flags) {
+    static fchmodat_fn real;
+    if (!real) real = (fchmodat_fn)dlsym(RTLD_NEXT, "fchmodat");
+    char mapped[PATH_MAX];
+    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(dirfd, pathname, mode, flags) : -1;
+}
+
+__attribute__((visibility("default")))
+int chown(const char *pathname, uid_t owner, gid_t group) {
+    (void)pathname; (void)owner; (void)group;
+    return starshell_fake_root() ? 0 : -1;
+}
+
+__attribute__((visibility("default")))
+int lchown(const char *pathname, uid_t owner, gid_t group) {
+    (void)pathname; (void)owner; (void)group;
+    return starshell_fake_root() ? 0 : -1;
+}
+
+__attribute__((visibility("default")))
+int fchown(int fd, uid_t owner, gid_t group) {
+    (void)fd; (void)owner; (void)group;
+    return starshell_fake_root() ? 0 : -1;
+}
+
+__attribute__((visibility("default")))
+int fchownat(int dirfd, const char *pathname, uid_t owner, gid_t group, int flags) {
+    (void)dirfd; (void)pathname; (void)owner; (void)group; (void)flags;
+    return starshell_fake_root() ? 0 : -1;
+}
+
+__attribute__((visibility("default")))
+int posix_openpt(int flags) {
+    (void)flags;
+    return open_dev_tty_fd();
+}
+
+__attribute__((visibility("default")))
+int grantpt(int fd) { (void)fd; return 0; }
+
+__attribute__((visibility("default")))
+int unlockpt(int fd) { (void)fd; return 0; }
+
+__attribute__((visibility("default")))
+char *ptsname(int fd) { (void)fd; return (char *)"/dev/pts/0"; }
+
+__attribute__((visibility("default")))
+int ptsname_r(int fd, char *buf, size_t buflen) {
+    (void)fd;
+    if (buflen < 11) return ERANGE;
+    strcpy(buf, "/dev/pts/0");
+    return 0;
+}
+typedef int (*statx_fn)(int, const char *, int, unsigned int, struct statx *);
+
+__attribute__((visibility("default")))
+int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct statx *buf) {
+    static statx_fn real;
+    if (!real) real = (statx_fn)dlsym(RTLD_NEXT, "statx");
+    char mapped[PATH_MAX];
+    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(dirfd, pathname, flags, mask, buf) : -1;
+}
+
+typedef int (*utimensat_fn)(int, const char *, const struct timespec[2], int);
+typedef int (*utimes_fn)(const char *, const struct timeval[2]);
+typedef int (*futimens_fn)(int, const struct timespec[2]);
+
+__attribute__((visibility("default")))
+int utimensat(int dirfd, const char *pathname, const struct timespec times[2], int flags) {
+    static utimensat_fn real;
+    if (!real) real = (utimensat_fn)dlsym(RTLD_NEXT, "utimensat");
+    char mapped[PATH_MAX];
+    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(dirfd, pathname, times, flags) : -1;
+}
+
+__attribute__((visibility("default")))
+int utimes(const char *pathname, const struct timeval times[2]) {
+    static utimes_fn real;
+    if (!real) real = (utimes_fn)dlsym(RTLD_NEXT, "utimes");
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(pathname, times) : -1;
+}
+
+__attribute__((visibility("default")))
+int lutimes(const char *pathname, const struct timeval times[2]) {
+    static utimes_fn real;
+    if (!real) real = (utimes_fn)dlsym(RTLD_NEXT, "lutimes");
+    char mapped[PATH_MAX];
+    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    return real ? real(pathname, times) : -1;
+}
+
+__attribute__((visibility("default")))
+int futimens(int fd, const struct timespec times[2]) {
+    static futimens_fn real;
+    if (!real) real = (futimens_fn)dlsym(RTLD_NEXT, "futimens");
+    return real ? real(fd, times) : -1;
+}
+
 typedef int (*stat_fn)(const char *, struct stat *);
 typedef int (*fstatat_fn)(int, const char *, struct stat *, int);
 typedef int (*access_fn)(const char *, int);
@@ -897,7 +1145,14 @@ int chdir(const char *path) {
 
 __attribute__((visibility("default")))
 int isatty(int fd) {
-    if (is_stdio_fd(fd)) return 1;
+    if (fd >= 0 && fd < SHIM_MAX_TTY_FDS && g_tty_fds[fd]) return 1;
+    if (fd >= 0 && is_anon_unix_socketpair(fd)) {
+        if (fd < SHIM_MAX_TTY_FDS) g_tty_fds[fd] = 1;
+        return 1;
+    }
+    static int (*real_isatty)(int);
+    if (!real_isatty) real_isatty = (int (*)(int))dlsym(RTLD_NEXT, "isatty");
+    if (real_isatty) return real_isatty(fd);
     errno = ENOTTY;
     return 0;
 }

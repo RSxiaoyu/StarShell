@@ -1,23 +1,22 @@
-# M1 状态：虚拟根 + PATH 打通，apt 已能联网（2026-11-26）
+# M1 状态：虚拟根/身份/时间戳已通，dpkg 卡在沙箱硬链接与软链语义（2026-11-26 21:0x）
 
-## 已完成
-- P0-1 可重建：`scripts/build_native.ps1` + `scripts/glibc-ohos/`（自建 patched glibc 2.39：匿名可执行段映射、clone3/rseq 禁用）。
-- M1 rootfs：Ubuntu Base 24.04.3 arm64 首启原生解包进 sysroot（HAP 63MB）。
-- **P0-5 虚拟根（核心已通）**：fs_shim 对 open/openat/stat/lstat/fstatat/access/faccessat/opendir/realpath/fopen/rename/unlink/mkdir/rmdir/chdir/readlink/execve 全部做 guest→sysroot 重映射；`/proc /dev /sys /data /storage /mnt` 直通；返回路径时剥离前缀。
-- **P0-6 PATH/桩清理**：procmgr 删除 49 个零字节 applet 桩、PATH 改为 usr/bin 优先；内嵌执行需用裸 syscall 检查 interp（避免被 shim 自拦截）。
-- **脚本 shebang 支持**：execve 对非 ELF 解析 `#!`，经 elfloader 加载解释器（`/bin/sh`→rootfs dash）。
-- 真机验收（虚拟根生效后）：
-  - `cat /etc/os-release` → `PRETTY_NAME="Ubuntu 24.04.3 LTS"`
-  - `DPKG_PAGER=cat dpkg -l` → 正常输出表头（读取虚拟 `/var/lib/dpkg/status`）
-  - `apt-get --version` → `apt 2.8.3 (arm64)`
-  - `apt-get update` → 已走到网络/签名阶段（apt-key 需 shebang 支持，已实现；待解锁后复测）
-- UI：改为全屏 + 安全区（状态栏 46vp/导航条 33vp）内缩，终端不再被状态栏遮挡。
+## 本轮打通
+- 状态栏遮挡：全屏 + 安全区（top 46vp / bottom 33vp）内缩，终端不再被压住。
+- fs_shim 虚拟根覆盖：open/openat/stat/lstat/fstatat/statx/statvfs/statfs/access/faccessat/opendir/realpath/fopen/rename/unlink/mkdir/rmdir/chdir/readlink/execve/utimensat/utimes/lutimes/chmod/chmodat 等。
+- 脚本执行：execve 支持 `#!`（apt-key、dpkg-preconfigure 依赖）。
+- 假 root：getuid/geteuid/getgid/getegid 返回 0（STARSHELL_FAKE_ROOT=1），chown 系列假成功；dpkg 的超级用户检查已通过。
+- 假 pty：posix_openpt/grantpt/unlockpt/ptsname 返回会话 tty；isatty 改为真实判定（修好 tar 拒绝从终端读）。
+- mkstemp/mkostemp/mkstemps/mkdtemp 支持虚拟根（修好 apt 临时文件）。
+- apt 状态目录（/var/lib/apt/lists/partial、/var/cache/apt/archives/partial、/var/log/apt 等）由 EntryAbility 每次启动创建。
+- 真机结果：`apt-get update` 成功（UPD=0，列表落盘）；`apt-get install` 能完成下载并进入 dpkg unpack，dpkg 已读 DB（4370 files）并开始覆盖 perl-base。
 
-## 阻塞 / 待办
-- 设备锁屏，`devecocli run` 无法自动解锁（需用户手动解锁后复测 apt）。
-- `devecocli run` 的 Smoke 报 FAIL_UI_OVERLAP：命中 1×1 隐藏 IME TextInput 被 XComponent 覆盖，属误报（可把 sink 移出 Stack 消除）。
-- 剩余 M1：apt 安装验证（需 rootfs 可写 + maintainer 脚本）、软链运行时语义（sidecar/manifest 全入口）、tty/SIGWINCH（P0-7）。
-- 临时探针：`rawfile/debug/probe.txt` 启动 4s 注入终端；M1 收口移除。
+## 当前阻塞（dpkg unpack）
+- `unable to make backup link of './usr/bin/perl' before installing new version: No such file or directory` —— dpkg 依赖 **硬链接**（沙箱限制未知，需 link/linkat 虚拟根 + 失败回退 copy）。
+- 更根本：包内含大量 **symlink**，沙箱只能建 sidecar；需要把 sidecar 语义接进 stat/lstat/open/readlink 全链路，dpkg 才能校验并安装。
+- apt 的 debconf 钩子 `dpkg-preconfigure` 需要 perl-modules（当前 perl-base 缺 warnings.pm），安装 perl-modules 前该钩子报错但可忽略。
 
 ## 下一步
-解锁后复测 `apt-get update && apt-get install -y --no-install-recommends less perl-modules-5.38`，再跑 `perl -e 'use threads'` 验证 clone3 补丁；随后收口软链与 tty。
+P0-5 收尾：link/linkat + symlink 全入口语义（含 dpkg 备份回退 copy）→ 重启 apt install less perl-modules-5.38 → `perl -e 'use threads'` 验证 clone3 补丁 → P0-7 tty/SIGWINCH。
+
+## 临时设施
+`rawfile/debug/probe.txt`：启动 4s 注入终端；glibc 重建需 bump GLIBC_BUILD_TAG。devecocli 的 Smoke FAIL_UI_OVERLAP 为隐藏 IME sink 误报。
