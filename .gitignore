@@ -31,3 +31,5 @@
 /ss_*.png
 /verify_*.png
 /layout*.json
+# Fetched rootfs asset (see scripts/fetch_rootfs.ps1)
+/entry/src/main/resources/rawfile/rootfs/

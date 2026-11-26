@@ -1,6 +1,6 @@
 //! `ohos-rs` N-API bridge & XComponent surface lifecycle host for StarShell.
 
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -1037,6 +1037,210 @@ pub fn tick_render() -> Result<bool> {
     drop(guard);
     wake_render_thread();
     Ok(true)
+}
+
+static ROOTFS_STAGE_STATE: AtomicU32 = AtomicU32::new(0);
+static ROOTFS_STAGE_DETAIL: Mutex<String> = Mutex::new(String::new());
+
+/// Result of the background rootfs extraction.
+#[napi(object)]
+pub struct RootfsStage {
+    /// 0 = idle, 1 = running, 2 = done, 3 = failed.
+    pub state: u32,
+    pub detail: String,
+}
+
+/// Stages a rootfs tarball in the background by extracting it over the sysroot.
+/// Symlinks cannot be created in the app sandbox, so they are recorded in
+/// `<rootfs>/.starshell/symlinks.tsv` and, when the target is a regular file, materialized as a copy
+/// so the dynamic loader can already resolve soname chains during the M1 spike.
+#[napi]
+pub fn start_rootfs_stage(archive: String, dest: String) -> bool {
+    if ROOTFS_STAGE_STATE
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    *ROOTFS_STAGE_DETAIL.lock().unwrap_or_else(|err| err.into_inner()) = String::new();
+    std::thread::Builder::new()
+        .name("starshell-rootfs".to_string())
+        .spawn(move || {
+            let result = extract_rootfs(std::path::Path::new(&archive), std::path::Path::new(&dest));
+            let mut detail = ROOTFS_STAGE_DETAIL.lock().unwrap_or_else(|err| err.into_inner());
+            match result {
+                Ok(summary) => {
+                    *detail = summary;
+                    ROOTFS_STAGE_STATE.store(2, Ordering::Release);
+                }
+                Err(err) => {
+                    *detail = format!("{err}");
+                    ROOTFS_STAGE_STATE.store(3, Ordering::Release);
+                }
+            }
+        })
+        .is_ok()
+}
+
+/// Returns the current background staging state.
+#[napi]
+pub fn rootfs_stage_status() -> RootfsStage {
+    let state = ROOTFS_STAGE_STATE.load(Ordering::Acquire);
+    let detail = ROOTFS_STAGE_DETAIL
+        .lock()
+        .map(|detail| detail.clone())
+        .unwrap_or_default();
+    RootfsStage { state, detail }
+}
+
+fn rootfs_normalize(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn rootfs_skip_entry(relative: &std::path::Path) -> bool {
+    let text = relative.to_string_lossy();
+    text == "etc/resolv.conf"
+        || text == "etc/hosts"
+        || text.starts_with("etc/ssl/")
+        || text == "etc/ld.so.cache"
+        || text.starts_with("dev/")
+}
+
+#[cfg(unix)]
+fn extract_rootfs(
+    archive_path: &std::path::Path,
+    dest: &std::path::Path,
+) -> std::io::Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Component, PathBuf};
+
+    std::fs::create_dir_all(dest)?;
+    let file = std::fs::File::open(archive_path)?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    let mut files = 0u64;
+    let mut links: Vec<(PathBuf, String)> = Vec::new();
+    let mut hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut dirs = 0u64;
+
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let relative = entry.path()?.into_owned();
+        if relative
+            .components()
+            .any(|c| matches!(c, Component::RootDir | Component::ParentDir | Component::Prefix(_)))
+        {
+            continue;
+        }
+        if rootfs_skip_entry(&relative) {
+            continue;
+        }
+        let kind = entry.header().entry_type();
+        let out = dest.join(&relative);
+        if kind.is_dir() {
+            std::fs::create_dir_all(&out)?;
+            dirs += 1;
+        } else if kind.is_symlink() {
+            if let Ok(Some(target)) = entry.link_name() {
+                links.push((relative, target.to_string_lossy().into_owned()));
+            }
+        } else if kind.is_hard_link() {
+            if let Ok(Some(target)) = entry.link_name() {
+                let target = rootfs_normalize(&target);
+                hardlinks.push((relative, target));
+            }
+        } else if kind.is_file() {
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
+            let mut sink = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&out)?;
+            std::io::copy(&mut entry, &mut sink)?;
+            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode));
+            files += 1;
+        }
+    }
+
+    for (relative, target) in &hardlinks {
+        let out = dest.join(relative);
+        let source = dest.join(rootfs_normalize(target));
+        if source.exists() && !out.exists() {
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let _ = std::fs::copy(&source, &out);
+        }
+    }
+
+    let mut materialized = 0u64;
+    for _ in 0..4 {
+        let mut progressed = false;
+        for (relative, target) in &links {
+            let out = dest.join(relative);
+            if std::fs::symlink_metadata(&out).is_ok() {
+                continue;
+            }
+            let raw = PathBuf::from(target);
+            let resolved = if raw.is_absolute() {
+                dest.join(rootfs_normalize(raw.strip_prefix("/").unwrap_or(&raw)))
+            } else {
+                dest.join(rootfs_normalize(&relative.parent().unwrap_or(std::path::Path::new("")).join(&raw)))
+            };
+            if let Ok(metadata) = std::fs::metadata(&resolved)
+                && metadata.is_file()
+            {
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if std::fs::copy(&resolved, &out).is_ok() {
+                    materialized += 1;
+                    progressed = true;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let manifest_dir = dest.join(".starshell");
+    std::fs::create_dir_all(&manifest_dir)?;
+    let mut manifest = String::new();
+    for (relative, target) in &links {
+        manifest.push_str(&relative.to_string_lossy());
+        manifest.push('\t');
+        manifest.push_str(target);
+        manifest.push('\n');
+    }
+    std::fs::write(manifest_dir.join("symlinks.tsv"), manifest)?;
+    let summary = format!(
+        "files={files} dirs={dirs} links={} materialized={materialized} hardlinks={}",
+        links.len(),
+        hardlinks.len()
+    );
+    std::fs::write(dest.join(".starshell-rootfs"), &summary)?;
+    log_message(LOG_INFO, &format!("rootfs staged: {summary}"));
+    Ok(summary)
+}
+
+#[cfg(not(unix))]
+fn extract_rootfs(_archive: &std::path::Path, _dest: &std::path::Path) -> std::io::Result<String> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "unix only"))
 }
 
 /// Snapshot of one terminal session for the ArkTS session strip.

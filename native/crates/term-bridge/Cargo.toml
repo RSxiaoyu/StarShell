@@ -12,6 +12,8 @@ napi-ohos.workspace = true
 napi-derive-ohos.workspace = true
 ohos-xcomponent-binding.workspace = true
 libc = "0.2"
+flate2 = "1.1"
+tar = "0.4"
 term-vt = { path = "../term-vt", features = ["ghostty-ffi"] }
 term-text = { path = "../term-text" }
 term-render-vk = { path = "../term-render-vk" }

@@ -34,8 +34,10 @@ struct Index {
   private xcomponentController: XComponentController = new XComponentController();
   private panAccumY: number = 0;
   private lastPinchMs: number = 0;
+  @StorageLink('rootfsStaged') @Watch('onRootfsStaged') rootfsStaged: boolean = false;
   private uiTimer: number = -1;
   private uiTickCount: number = 0;
+  private probeSent: boolean = false;
   private reportedRendererFailure: boolean = false;
   private mainKeys: KeyDef[] = [
     { id: 'esc', label: 'ESC' }, { id: 'tab', label: 'TAB' },
@@ -83,6 +85,17 @@ struct Index {
       this.refreshTabs();
       this.checkBridgeStatus();
     }
+  }
+
+
+  onRootfsStaged(): void {
+    if (!this.rootfsStaged || this.probeSent) {
+      return;
+    }
+    this.probeSent = true;
+    setTimeout(() => {
+      this.termWrite('bash --version; dpkg --version 2>&1 | head -2; perl -v 2>&1 | head -6; echo SPIKE_DONE\r');
+    }, 1500);
   }
 
   private toast(message: string): void {

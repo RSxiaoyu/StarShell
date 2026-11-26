@@ -98,3 +98,14 @@ export declare function listTabs(): TabInfo[]
 /** Returns renderer/session health and the last native error, for UI diagnostics. */
 export declare function bridgeStatus(): BridgeStatus/** Transitional: pump + present on the calling thread so OHOS composites the XComponent surface. */
 export declare function redrawNow(): boolean
+/** Background rootfs extraction state. */
+export interface RootfsStage {
+  state: number
+  detail: string
+}
+
+/** Starts extracting a rootfs tarball over the sysroot in the background. */
+export declare function startRootfsStage(archive: string, dest: string): boolean
+
+/** Returns the current background rootfs staging state. */
+export declare function rootfsStageStatus(): RootfsStage

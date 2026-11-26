@@ -17,6 +17,7 @@ import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.Ab
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import termBridge from 'libterm_bridge.so';
 
 const DOMAIN = 0x0000;
 
@@ -29,6 +30,7 @@ export default class EntryAbility extends UIAbility {
     }
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
     this.stagePatchedGlibc();
+    this.ensureRootfsAsync();
   }
 
   private stagePatchedGlibc(): void {
@@ -65,6 +67,63 @@ export default class EntryAbility extends UIAbility {
       }
     } catch (err) {
       hilog.error(DOMAIN, 'testTag', 'Failed to stage glibc: %{public}s', JSON.stringify(err));
+    }
+  }
+
+
+  /** M1: copy the bundled Ubuntu base rootfs into filesDir and extract it over the sysroot in the
+   *  background (sandbox cannot create symlinks, the extractor records them and materializes
+   *  file targets so the dynamic loader works during the spike). */
+  private ensureRootfsAsync(): void {
+    try {
+      const filesDir = this.context.filesDir;
+      const sysroot = `${filesDir}/sysroot`;
+      const marker = `${sysroot}/.starshell-rootfs`;
+      if (fileIo.accessSync(marker)) {
+        hilog.info(DOMAIN, 'testTag', 'rootfs already staged');
+        return;
+      }
+      const archive = `${filesDir}/rootfs.tar.gz`;
+      let needsCopy = true;
+      try {
+        needsCopy = fileIo.statSync(archive).size < 28000000;
+      } catch (err) {
+        needsCopy = true;
+      }
+      if (needsCopy) {
+        const bytes = this.context.resourceManager.getRawFileContentSync('rootfs/ubuntu-base.tar.gz');
+        const fd = fileIo.openSync(archive, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        fileIo.writeSync(fd.fd, bytes.buffer);
+        fileIo.closeSync(fd);
+        hilog.info(DOMAIN, 'testTag', 'rootfs archive copied: %{public}d bytes', bytes.byteLength);
+      }
+      if (!termBridge.startRootfsStage(archive, sysroot)) {
+        hilog.warn(DOMAIN, 'testTag', 'rootfs staging already running');
+        return;
+      }
+      let attempts = 0;
+      const timer = setInterval(() => {
+        attempts += 1;
+        try {
+          const status = termBridge.rootfsStageStatus();
+          if (status.state === 2) {
+            clearInterval(timer);
+            hilog.info(DOMAIN, 'testTag', 'rootfs staged: %{public}s', status.detail);
+            AppStorage.setOrCreate('rootfsStaged', true);
+          } else if (status.state === 3) {
+            clearInterval(timer);
+            hilog.error(DOMAIN, 'testTag', 'rootfs staging failed: %{public}s', status.detail);
+          } else if (attempts > 600) {
+            clearInterval(timer);
+            hilog.error(DOMAIN, 'testTag', 'rootfs staging timed out');
+          }
+        } catch (err) {
+          clearInterval(timer);
+          hilog.error(DOMAIN, 'testTag', 'rootfs status failed: %{public}s', JSON.stringify(err));
+        }
+      }, 500);
+    } catch (err) {
+      hilog.error(DOMAIN, 'testTag', 'ensureRootfs failed: %{public}s', JSON.stringify(err));
     }
   }
 

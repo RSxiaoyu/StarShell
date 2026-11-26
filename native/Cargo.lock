@@ -1112,11 +1112,13 @@ dependencies = [
 name = "term-bridge"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "libc",
  "napi-build-ohos",
  "napi-derive-ohos",
  "napi-ohos",
  "ohos-xcomponent-binding",
+ "tar",
  "term-render-vk",
  "term-text",
  "term-transport",
