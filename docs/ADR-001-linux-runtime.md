@@ -102,3 +102,24 @@ qemu-user（仅当 loader/caps 失败时的降级通道）
 
 1. 是否确认 A+（原生 + 真 rootfs，推荐）？若你更看重"100% 兼容"而接受 VM 的性能/形态代价，则改走 B。
 2. L1–L3 的验收包清单是否按第 5 节？有无必须支持的特定软件（例如 code-server、docker、python 科学栈）？
+
+## 8. 参考实现对比（2026-11，结论已确认）
+
+| 项目 | 前端 | 执行底座 | 包生态 | 设备 | 取舍 |
+|---|---|---|---|---|---|
+| HiSH（MIT） | ArkWeb + xterm.js / 原生 VNC | 全系统 QEMU VM + 完整内核 + Alpine（可导入 Ubuntu/Debian 镜像） | VM 内真 apt/apk | 手机/平板/2in1 | 兼容性上限，性能最低；应用市场版禁 JIT |
+| Harmonix | hterm | QEMU **user-mode** + `harmonix install` 部署 Alpine/Ubuntu rootfs | rootfs 内 apk | HarmonyOS PC | 真 rootfs 但 TCG 慢；含沙箱软链修复、HNP 分发 |
+| Termony（MIT） | 原生终端 | HNP 原生包 + elf-loader + proot + qemu-vroot | 自建 HNP（bash/gcc/git/python…），rootfs 内 apk/apt | HarmonyOS PC | 原生速度但非 Debian 生态 |
+| BetterSH（无 LICENSE） | ArkWeb + xterm.js | 软 PTY + 命令 .so + 进程内 elfloader + shim 家族 | 自研 pkg（OHOS 预编译包 + 设备内 SDK） | 平板/2in1 + 手机变体 | Node22/npm/Python 完整，但 musl + 自建生态，非 apt |
+
+关键结论：
+- **没有项目同时做到"原生速度 + 真 Debian apt"**：HiSH/Harmonix 的真包管理器在模拟里跑；Termony/BetterSH 原生速度但用自建包生态。这正是 A+ 的空位。
+- **JIT 双形态是硬约束**：HiSH 市场版禁用 JIT；BetterSH 提供 phone 无 JIT 变体与 `--jitless`。StarShell 必须实现 JIT → elfloader、无 JIT → qemu-user 的同一 rootfs 双路径，并在 UI 明示当前模式。
+- **运行时规格参考 BetterSH**（`feature/bsh_main/src/main/cpp/shim/README.md`）：软链表示法与拦截清单、`readdir`/`realpath`/`lstat`/`rename` 语义、`/proc/self/exe` 替身、TLS `R_AARCH64_TLSDESC`、npm `.bin` 软链与 N-API 扩展、node-gyp 链路。其 README 已把坑列全，我们按清单验收，避免重复试错。
+- 法律边界：HiSH/Termony 为 MIT（引用需注明）；termux-app 为 GPLv3（仅参考设计）；**BetterSH 仓库无 LICENSE，只能参考设计，不得复制代码**。
+
+M1 验收按上述规格细化（不是"能跑 bash"就算过）：
+1. rootfs 内真 `bash/dash/coreutils/perl/dpkg --version` 可执行；
+2. `ln -s/readlink/lstat/readdir/realpath/rename` 语义与真 Linux 一致（对照 BetterSH 的 errno 表）；
+3. 管道/重定向/退出码/信号/SIGWINCH 正确；
+4. 无 JIT 设备自动降级 qemu-user 并提示。
