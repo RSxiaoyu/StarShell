@@ -1,0 +1,34 @@
+warning: in the working copy of 'configure', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/compat.c', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/config.guess', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/config.sub', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/default_options.h', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'src/ifndef_wrapper.sh', LF will be replaced by CRLF the next time Git touches it
+diff --git a/src/compat.c b/src/compat.c
+index d597d83..6209c23 100644
+--- a/src/compat.c
++++ b/src/compat.c
+@@ -310,3 +310,23 @@ uint32_t le32toh(uint32_t inp) {
+ }
+ 
+ #endif /* HAVE_HTOLE64 */
++
++#ifdef __OHOS__
++/* Minimal getpass fallback for OHOS SoftPTY (no /dev/tty). */
++char *getpass(const char *prompt) {
++    static char buf[256];
++    if (prompt) {
++        fputs(prompt, stderr);
++        fflush(stderr);
++    }
++    if (!fgets(buf, sizeof(buf), stdin)) {
++        buf[0] = '\0';
++        return buf;
++    }
++    size_t n = strlen(buf);
++    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
++        buf[--n] = '\0';
++    }
++    return buf;
++}
++#endif

@@ -1,0 +1,4 @@
+warning: in the working copy of 'Build.sh', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'rlimits.opt', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sh_flags.opt', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ulimits.opt', LF will be replaced by CRLF the next time Git touches it
