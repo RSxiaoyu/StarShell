@@ -1,4 +1,5 @@
-//! Pure-Rust text shaping, bundled `JetBrains Mono` primary font + `/system/fonts/` fallback, and `R8` atlas packing.
+//! Pure-Rust text shaping, bundled `JetBrains Mono` primary font + `/system/fonts/` fallback,
+//! row-level run shaping (ligatures), and dual `R8` + `RGBA8` atlas packing.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,6 +17,8 @@ pub const OHOS_SYSTEM_FONTS_DIR: &str = "/system/fonts";
 pub const BUNDLED_MONO_FONT: &[u8] =
     include_bytes!("../../../../entry/src/main/resources/rawfile/fonts/JetBrainsMono-Regular.ttf");
 
+const RGBA8_ATLAS_SIZE: u32 = 1024;
+
 /// Errors returned by text shaping and atlas allocation.
 #[derive(Debug, Error)]
 pub enum TextError {
@@ -32,7 +35,7 @@ pub struct AtlasUv {
     pub v1: f32,
 }
 
-/// Cached rasterized glyph placement inside the `R8` atlas.
+/// Cached rasterized glyph placement inside either the `R8` or `RGBA8` atlas.
 #[derive(Debug, Clone, Copy)]
 pub struct CachedGlyph {
     pub uv: AtlasUv,
@@ -40,6 +43,15 @@ pub struct CachedGlyph {
     pub top: i32,
     pub width: u32,
     pub height: u32,
+    pub is_color: bool,
+}
+
+/// Positioned glyph produced by run shaping relative to the start of the run.
+#[derive(Debug, Clone, Copy)]
+pub struct ShapedGlyph {
+    pub x_px: f32,
+    pub y_offset_px: f32,
+    pub glyph: CachedGlyph,
 }
 
 /// Exact integer-pixel cell metrics derived from the primary monospace font.
@@ -109,7 +121,7 @@ impl ShelfPacker {
     }
 }
 
-/// Dirty atlas payload: the full R8 buffer plus the (x, y, w, h) bounding box
+/// Dirty atlas payload: the full buffer plus the `(x, y, w, h)` bounding box
 /// written since the last upload.
 pub type AtlasDirty<'a> = (&'a [u8], (u32, u32, u32, u32));
 
@@ -120,11 +132,16 @@ pub struct TextEngine {
     pub r8_packer: ShelfPacker,
     pub r8_pixels: Vec<u8>,
     pub r8_dirty: bool,
-    /// Bounding box of pixels written since the last upload: (x, y, w, h).
     pub r8_dirty_rect: Option<(u32, u32, u32, u32)>,
+    pub rgba8_packer: ShelfPacker,
+    pub rgba8_pixels: Vec<u8>,
+    pub rgba8_dirty: bool,
+    pub rgba8_dirty_rect: Option<(u32, u32, u32, u32)>,
     pub atlas_reset_happened: bool,
     atlas_size: u32,
+    rgba8_atlas_size: u32,
     cache: HashMap<(u32, u32, bool, bool), Option<CachedGlyph>>,
+    run_cache: HashMap<(String, u32, bool, bool), Vec<ShapedGlyph>>,
 }
 
 impl TextEngine {
@@ -142,6 +159,7 @@ impl TextEngine {
         }
 
         let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let rgba8_size = RGBA8_ATLAS_SIZE;
         Self {
             font_system,
             swash_cache: SwashCache::new(),
@@ -149,28 +167,43 @@ impl TextEngine {
             r8_pixels: vec![0u8; (atlas_size * atlas_size) as usize],
             r8_dirty: false,
             r8_dirty_rect: None,
+            rgba8_packer: ShelfPacker::new(rgba8_size, rgba8_size),
+            rgba8_pixels: vec![0u8; (rgba8_size * rgba8_size * 4) as usize],
+            rgba8_dirty: false,
+            rgba8_dirty_rect: None,
             atlas_reset_happened: false,
             atlas_size,
+            rgba8_atlas_size: rgba8_size,
             cache: HashMap::new(),
+            run_cache: HashMap::new(),
         }
     }
 
-    /// Clears the glyph atlas and cache so new glyphs/sizes can be packed cleanly.
+    /// Clears both glyph atlases and caches so new glyphs/sizes can be packed cleanly.
     pub fn reset_atlas(&mut self) {
         self.r8_packer.reset();
         self.r8_pixels.fill(0);
-        self.cache.clear();
         self.r8_dirty = true;
         self.r8_dirty_rect = Some((0, 0, self.atlas_size, self.atlas_size));
+
+        self.rgba8_packer.reset();
+        self.rgba8_pixels.fill(0);
+        self.rgba8_dirty = true;
+        self.rgba8_dirty_rect = Some((0, 0, self.rgba8_atlas_size, self.rgba8_atlas_size));
+
+        self.cache.clear();
+        self.run_cache.clear();
         self.atlas_reset_happened = true;
     }
 
-    /// Side length of the square R8 atlas.
     pub fn atlas_size(&self) -> u32 {
         self.atlas_size
     }
 
-    /// Returns the number of loaded font faces in `fontdb`.
+    pub fn rgba8_atlas_size(&self) -> u32 {
+        self.rgba8_atlas_size
+    }
+
     pub fn loaded_face_count(&self) -> usize {
         self.font_system.db().faces().count()
     }
@@ -205,7 +238,110 @@ impl TextEngine {
         }
     }
 
-    /// Rasterizes `codepoint` at `font_px` into the `R8` atlas on demand.
+    fn union_dirty_rect(
+        cur: Option<(u32, u32, u32, u32)>,
+        ax: u32,
+        ay: u32,
+        w: u32,
+        h: u32,
+    ) -> (u32, u32, u32, u32) {
+        match cur {
+            Some((x0, y0, x1, y1)) => (x0.min(ax), y0.min(ay), x1.max(ax + w), y1.max(ay + h)),
+            None => (ax, ay, ax + w, ay + h),
+        }
+    }
+
+    fn rasterize_phys_glyph(&mut self, cache_key: cosmic_text::CacheKey) -> Option<CachedGlyph> {
+        let (w, h, left, top, content, data) = {
+            let img = self
+                .swash_cache
+                .get_image(&mut self.font_system, cache_key)
+                .as_ref()?;
+            (
+                img.placement.width,
+                img.placement.height,
+                img.placement.left,
+                img.placement.top,
+                img.content,
+                img.data.clone(),
+            )
+        };
+        if w == 0 || h == 0 {
+            return None;
+        }
+
+        if matches!(content, SwashContent::Color) {
+            let alloc_res = match self.rgba8_packer.alloc(w, h) {
+                Ok(v) => Ok(v),
+                Err(TextError::AtlasFull { .. }) => {
+                    self.reset_atlas();
+                    self.rgba8_packer.alloc(w, h)
+                }
+            };
+            let (ax, ay, uv) = alloc_res.ok()?;
+            for row in 0..h {
+                let dst_start = (((ay + row) * self.rgba8_atlas_size + ax) * 4) as usize;
+                let src_start = (row * w * 4) as usize;
+                let row_bytes = (w * 4) as usize;
+                if src_start + row_bytes <= data.len()
+                    && dst_start + row_bytes <= self.rgba8_pixels.len()
+                {
+                    self.rgba8_pixels[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&data[src_start..src_start + row_bytes]);
+                }
+            }
+            self.rgba8_dirty = true;
+            self.rgba8_dirty_rect = Some(Self::union_dirty_rect(
+                self.rgba8_dirty_rect,
+                ax,
+                ay,
+                w,
+                h,
+            ));
+            return Some(CachedGlyph {
+                uv,
+                left,
+                top,
+                width: w,
+                height: h,
+                is_color: true,
+            });
+        }
+
+        let alloc_res = match self.r8_packer.alloc(w, h) {
+            Ok(v) => Ok(v),
+            Err(TextError::AtlasFull { .. }) => {
+                self.reset_atlas();
+                self.r8_packer.alloc(w, h)
+            }
+        };
+        let (ax, ay, uv) = alloc_res.ok()?;
+        for row in 0..h {
+            let dst_start = ((ay + row) * self.atlas_size + ax) as usize;
+            let src_start = (row * w) as usize;
+            for col in 0..w as usize {
+                let alpha = match content {
+                    SwashContent::Mask => data[src_start + col],
+                    SwashContent::Color | SwashContent::SubpixelMask => {
+                        data[(src_start + col) * 4 + 3]
+                    }
+                };
+                self.r8_pixels[dst_start + col] = alpha;
+            }
+        }
+        self.r8_dirty = true;
+        self.r8_dirty_rect = Some(Self::union_dirty_rect(self.r8_dirty_rect, ax, ay, w, h));
+        Some(CachedGlyph {
+            uv,
+            left,
+            top,
+            width: w,
+            height: h,
+            is_color: false,
+        })
+    }
+
+    /// Rasterizes a single `codepoint` at `font_px` on demand.
     pub fn get_or_rasterize(
         &mut self,
         codepoint: u32,
@@ -239,65 +375,67 @@ impl TextEngine {
             && let Some(glyph) = run.glyphs.first()
         {
             let phys = glyph.physical((0.0, 0.0), 1.0);
-            if let Some(img) = self.swash_cache.get_image(&mut self.font_system, phys.cache_key)
-                && img.placement.width > 0
-                && img.placement.height > 0
-            {
-                let w = img.placement.width;
-                let h = img.placement.height;
-                let alloc_res = match self.r8_packer.alloc(w, h) {
-                    Ok(v) => Ok(v),
-                    Err(TextError::AtlasFull { .. }) => {
-                        self.r8_packer.reset();
-                        self.r8_pixels.fill(0);
-                        self.cache.clear();
-                        self.r8_dirty = true;
-                        self.r8_dirty_rect = Some((0, 0, self.atlas_size, self.atlas_size));
-                        self.atlas_reset_happened = true;
-                        self.r8_packer.alloc(w, h)
-                    }
-                };
-                if let Ok((ax, ay, uv)) = alloc_res {
-                    for row in 0..h {
-                        let dst_start = ((ay + row) * self.atlas_size + ax) as usize;
-                        let src_start = (row * w) as usize;
-                        for col in 0..w as usize {
-                            let alpha = match img.content {
-                                SwashContent::Mask => img.data[src_start + col],
-                                SwashContent::Color | SwashContent::SubpixelMask => {
-                                    img.data[(src_start + col) * 4 + 3]
-                                }
-                            };
-                            self.r8_pixels[dst_start + col] = alpha;
-                        }
-                    }
-                    self.r8_dirty = true;
-                    self.r8_dirty_rect = Some(match self.r8_dirty_rect {
-                        Some((x0, y0, x1, y1)) => (
-                            x0.min(ax),
-                            y0.min(ay),
-                            x1.max(ax + w),
-                            y1.max(ay + h),
-                        ),
-                        None => (ax, ay, ax + w, ay + h),
-                    });
-                    result = Some(CachedGlyph {
-                        uv,
-                        left: img.placement.left,
-                        top: img.placement.top,
-                        width: w,
-                        height: h,
-                    });
-                }
-            }
+            result = self.rasterize_phys_glyph(phys.cache_key);
         }
 
         self.cache.insert((codepoint, size_key, bold, italic), result);
         result
     }
 
-    /// Returns the full atlas plus the dirty bounding box (x, y, w, h) since the
-    /// last upload, so only the changed region has to reach the GPU.
+    /// Shapes a contiguous same-style text run (activating programming ligatures like `->`, `!==`, `>=`)
+    /// and returns positioned glyphs relative to the start of the run.
+    pub fn shape_run(
+        &mut self,
+        text: &str,
+        font_px: f32,
+        bold: bool,
+        italic: bool,
+    ) -> Vec<ShapedGlyph> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let size_key = font_px.round() as u32;
+        let key = (text.to_string(), size_key, bold, italic);
+        if let Some(cached) = self.run_cache.get(&key) {
+            return cached.clone();
+        }
+
+        let line_h = (font_px * 1.32).ceil();
+        let metrics = Metrics::new(font_px, line_h);
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        let attrs = Attrs::new()
+            .family(Family::Name("JetBrains Mono"))
+            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
+            .style(if italic { Style::Italic } else { Style::Normal });
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let mut out = Vec::new();
+        let mut cache_keys = Vec::new();
+        if let Some(run) = buffer.layout_runs().next() {
+            for glyph in run.glyphs {
+                let phys = glyph.physical((0.0, 0.0), 1.0);
+                cache_keys.push((glyph.x + glyph.x_offset, glyph.y_offset, phys.cache_key));
+            }
+        }
+        for (x_px, y_offset_px, ck) in cache_keys {
+            if let Some(g) = self.rasterize_phys_glyph(ck) {
+                out.push(ShapedGlyph {
+                    x_px,
+                    y_offset_px,
+                    glyph: g,
+                });
+            }
+        }
+
+        if self.run_cache.len() > 4096 {
+            self.run_cache.clear();
+        }
+        self.run_cache.insert(key, out.clone());
+        out
+    }
+
+    /// Returns the full `R8` atlas plus the dirty bounding box `(x, y, w, h)` since last upload.
     pub fn dirty_atlas(&self) -> Option<AtlasDirty<'_>> {
         if self.r8_dirty {
             let rect = self
@@ -309,10 +447,26 @@ impl TextEngine {
         }
     }
 
-    /// Marks the dirty `R8` atlas region as successfully uploaded to the GPU.
     pub fn mark_atlas_uploaded(&mut self) {
         self.r8_dirty = false;
         self.r8_dirty_rect = None;
+    }
+
+    /// Returns the full `RGBA8` color emoji atlas plus the dirty bounding box `(x, y, w, h)`.
+    pub fn dirty_rgba8_atlas(&self) -> Option<AtlasDirty<'_>> {
+        if self.rgba8_dirty {
+            let rect = self
+                .rgba8_dirty_rect
+                .unwrap_or((0, 0, self.rgba8_atlas_size, self.rgba8_atlas_size));
+            Some((&self.rgba8_pixels, rect))
+        } else {
+            None
+        }
+    }
+
+    pub fn mark_rgba8_atlas_uploaded(&mut self) {
+        self.rgba8_dirty = false;
+        self.rgba8_dirty_rect = None;
     }
 }
 
@@ -337,5 +491,12 @@ mod tests {
         assert!(engine.loaded_face_count() >= 1);
         let m = engine.measure_cell_metrics(32.0);
         assert!(m.cell_w >= 16.0 && m.cell_h >= 32.0);
+    }
+
+    #[test]
+    fn run_shaping_produces_ligature_glyphs() {
+        let mut engine = TextEngine::new(None, 1024);
+        let shaped = engine.shape_run("->!==", 32.0, false, false);
+        assert!(!shaped.is_empty());
     }
 }

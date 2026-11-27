@@ -117,8 +117,11 @@ struct AllocatedBuffer {
     mapped: *mut u8,
 }
 
+const RGBA8_ATLAS_SIZE: u32 = 1024;
+
 struct AtlasTexture {
     size: u32,
+    bpp: u32,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
@@ -147,6 +150,7 @@ pub struct VkRenderer {
     descriptor_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
     descriptor_set: vk::DescriptorSet,
+    rgba_descriptor_set: vk::DescriptorSet,
     pipeline_layout: vk::PipelineLayout,
     bg_pipeline: vk::Pipeline,
     glyph_pipeline: vk::Pipeline,
@@ -154,8 +158,11 @@ pub struct VkRenderer {
     instance_buffer: AllocatedBuffer,
     atlas: AtlasTexture,
     atlas_initialized: bool,
+    rgba_atlas: AtlasTexture,
+    rgba_atlas_initialized: bool,
     image_descriptor_pool: Option<vk::DescriptorPool>,
     kitty_images: Vec<KittyGpuImage>,
+    retired_kitty_images: [Vec<KittyGpuImage>; FRAMES_IN_FLIGHT],
     frame_staging: [Vec<AllocatedBuffer>; FRAMES_IN_FLIGHT],
     image_available: [vk::Semaphore; FRAMES_IN_FLIGHT],
     render_finished: [vk::Semaphore; FRAMES_IN_FLIGHT],
@@ -245,7 +252,7 @@ impl VkRenderer {
             width: width.max(1),
             height: height.max(1),
         };
-        let (swapchain, format) = Self::create_swapchain(
+        let (swapchain, format, swap_extent) = Self::create_swapchain(
             &surface_loader,
             &swapchain_loader,
             physical_device,
@@ -255,7 +262,7 @@ impl VkRenderer {
         )?;
         let render_pass = Self::create_render_pass(&device, format)?;
         let (image_views, framebuffers) =
-            Self::create_framebuffers(&device, &swapchain_loader, swapchain, render_pass, extent, format)?;
+            Self::create_framebuffers(&device, &swapchain_loader, swapchain, render_pass, swap_extent, format)?;
 
         let command_pool = unsafe {
             device.create_command_pool(
@@ -275,7 +282,7 @@ impl VkRenderer {
         };
         let command_buffers = [cb_vec[0], cb_vec[1], cb_vec[2]];
 
-        let (descriptor_set_layout, descriptor_pool, descriptor_set) =
+        let (descriptor_set_layout, descriptor_pool, descriptor_set, rgba_descriptor_set) =
             Self::create_descriptors(&device)?;
         let (pipeline_layout, bg_pipeline, glyph_pipeline, image_pipeline) =
             Self::create_pipelines(&device, render_pass, descriptor_set_layout)?;
@@ -291,8 +298,24 @@ impl VkRenderer {
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
 
-        let atlas = Self::create_atlas_texture(&instance, &device, physical_device, atlas_size)?;
+        let atlas = Self::create_atlas_texture(
+            &instance,
+            &device,
+            physical_device,
+            atlas_size,
+            vk::Format::R8_UNORM,
+            1,
+        )?;
         Self::update_atlas_descriptor(&device, descriptor_set, &atlas);
+        let rgba_atlas = Self::create_atlas_texture(
+            &instance,
+            &device,
+            physical_device,
+            RGBA8_ATLAS_SIZE,
+            vk::Format::R8G8B8A8_UNORM,
+            4,
+        )?;
+        Self::update_atlas_descriptor(&device, rgba_descriptor_set, &rgba_atlas);
 
         let mut image_available = [vk::Semaphore::null(); FRAMES_IN_FLIGHT];
         let mut render_finished = [vk::Semaphore::null(); FRAMES_IN_FLIGHT];
@@ -321,7 +344,7 @@ impl VkRenderer {
             swapchain_loader,
             swapchain,
             format,
-            extent,
+            extent: swap_extent,
             render_pass,
             image_views,
             framebuffers,
@@ -330,6 +353,7 @@ impl VkRenderer {
             descriptor_set_layout,
             descriptor_pool,
             descriptor_set,
+            rgba_descriptor_set,
             pipeline_layout,
             bg_pipeline,
             glyph_pipeline,
@@ -337,8 +361,11 @@ impl VkRenderer {
             instance_buffer,
             atlas,
             atlas_initialized: false,
+            rgba_atlas,
+            rgba_atlas_initialized: false,
             image_descriptor_pool: None,
             kitty_images: Vec::new(),
+            retired_kitty_images: [Vec::new(), Vec::new(), Vec::new()],
             frame_staging: [Vec::new(), Vec::new(), Vec::new()],
             image_available,
             render_finished,
@@ -406,12 +433,14 @@ impl VkRenderer {
         device: &ash::Device,
         physical_device: vk::PhysicalDevice,
         size: u32,
+        format: vk::Format,
+        bpp: u32,
     ) -> Result<AtlasTexture, VkError> {
         let image = unsafe {
             device.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(vk::Format::R8_UNORM)
+                    .format(format)
                     .extent(vk::Extent3D {
                         width: size,
                         height: size,
@@ -448,7 +477,7 @@ impl VkRenderer {
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(vk::Format::R8_UNORM)
+                    .format(format)
                     .subresource_range(vk::ImageSubresourceRange {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         base_mip_level: 0,
@@ -473,12 +502,13 @@ impl VkRenderer {
             instance,
             device,
             physical_device,
-            (size * size) as u64,
+            (size * size * bpp) as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
         Ok(AtlasTexture {
             size,
+            bpp,
             image,
             memory,
             view,
@@ -489,7 +519,15 @@ impl VkRenderer {
 
     fn create_descriptors(
         device: &ash::Device,
-    ) -> Result<(vk::DescriptorSetLayout, vk::DescriptorPool, vk::DescriptorSet), VkError> {
+    ) -> Result<
+        (
+            vk::DescriptorSetLayout,
+            vk::DescriptorPool,
+            vk::DescriptorSet,
+            vk::DescriptorSet,
+        ),
+        VkError,
+    > {
         let bindings = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -503,24 +541,24 @@ impl VkRenderer {
         };
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)];
+            .descriptor_count(2)];
         let pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(2)
                     .pool_sizes(&pool_sizes),
                 None,
             )?
         };
-        let layouts = [layout];
-        let set = unsafe {
+        let layouts = [layout, layout];
+        let sets = unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool)
                     .set_layouts(&layouts),
             )?
-        }[0];
-        Ok((layout, pool, set))
+        };
+        Ok((layout, pool, sets[0], sets[1]))
     }
 
     fn update_atlas_descriptor(device: &ash::Device, set: vk::DescriptorSet, atlas: &AtlasTexture) {
@@ -747,7 +785,7 @@ impl VkRenderer {
         surface: vk::SurfaceKHR,
         extent: vk::Extent2D,
         old_swapchain: vk::SwapchainKHR,
-    ) -> Result<(vk::SwapchainKHR, vk::Format), VkError> {
+    ) -> Result<(vk::SwapchainKHR, vk::Format, vk::Extent2D), VkError> {
         let caps = unsafe {
             surface_loader.get_physical_device_surface_capabilities(physical_device, surface)?
         };
@@ -790,7 +828,7 @@ impl VkRenderer {
                 None,
             )?
         };
-        Ok((swapchain, chosen.format))
+        Ok((swapchain, chosen.format, swap_extent))
     }
 
     fn create_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::RenderPass, VkError> {
@@ -865,6 +903,10 @@ impl VkRenderer {
         Ok((views, fbs))
     }
 
+    pub fn extent(&self) -> (u32, u32) {
+        (self.extent.width, self.extent.height)
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
@@ -900,7 +942,7 @@ impl VkRenderer {
             height: height.max(1),
         };
         let old = self.swapchain;
-        let (new_sc, new_fmt) = Self::create_swapchain(
+        let (new_sc, new_fmt, swap_extent) = Self::create_swapchain(
             &self.surface_loader,
             &self.swapchain_loader,
             self.physical_device,
@@ -908,6 +950,7 @@ impl VkRenderer {
             self.extent,
             old,
         )?;
+        self.extent = swap_extent;
         self.swapchain = new_sc;
         if new_fmt != self.format {
             // The render pass and pipelines are format-bound; rebuild them when
@@ -928,6 +971,7 @@ impl VkRenderer {
             self.glyph_pipeline = glyph;
             self.image_pipeline = image;
             self.atlas_initialized = false;
+            self.rgba_atlas_initialized = false;
         }
         self.format = new_fmt;
         unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
@@ -973,30 +1017,33 @@ impl VkRenderer {
         }
     }
 
-    fn prune_inactive_kitty_images(&mut self, active_ids: &[u32]) -> Result<(), VkError> {
-        let has_stale = self
-            .kitty_images
-            .iter()
-            .any(|img| !active_ids.contains(&img.image_id));
-        if !has_stale {
-            return Ok(());
+    fn retire_kitty_image(&mut self, img: KittyGpuImage) {
+        let slot = self.frame_index % FRAMES_IN_FLIGHT;
+        self.retired_kitty_images[slot].push(img);
+    }
+
+    unsafe fn flush_retired_kitty_images(&mut self, slot: usize) {
+        let retired = core::mem::take(&mut self.retired_kitty_images[slot]);
+        for old in retired {
+            if let Some(pool) = self.image_descriptor_pool {
+                unsafe {
+                    let _ = self.device.free_descriptor_sets(pool, &[old.descriptor_set]);
+                }
+            }
+            unsafe { self.destroy_kitty_image(old) };
         }
-        unsafe { self.device.device_wait_idle()? };
+    }
+
+    fn prune_inactive_kitty_images(&mut self, active_ids: &[u32]) {
         let mut i = 0;
         while i < self.kitty_images.len() {
             if !active_ids.contains(&self.kitty_images[i].image_id) {
                 let old = self.kitty_images.remove(i);
-                if let Some(pool) = self.image_descriptor_pool {
-                    unsafe {
-                        let _ = self.device.free_descriptor_sets(pool, &[old.descriptor_set]);
-                    }
-                }
-                unsafe { self.destroy_kitty_image(old) };
+                self.retire_kitty_image(old);
             } else {
                 i += 1;
             }
         }
-        Ok(())
     }
 
     fn ensure_image_descriptor_pool(&mut self) -> Result<vk::DescriptorPool, VkError> {
@@ -1029,23 +1076,11 @@ impl VkRenderer {
         rgba: &[u8],
     ) -> Result<(usize, AllocatedBuffer), VkError> {
         if let Some(pos) = self.kitty_images.iter().position(|i| i.image_id == image_id) {
-            unsafe { self.device.device_wait_idle()? };
             let old = self.kitty_images.remove(pos);
-            if let Some(pool) = self.image_descriptor_pool {
-                unsafe {
-                    let _ = self.device.free_descriptor_sets(pool, &[old.descriptor_set]);
-                }
-            }
-            unsafe { self.destroy_kitty_image(old) };
+            self.retire_kitty_image(old);
         } else if self.kitty_images.len() >= MAX_KITTY_IMAGES as usize {
-            unsafe { self.device.device_wait_idle()? };
             let old = self.kitty_images.remove(0);
-            if let Some(pool) = self.image_descriptor_pool {
-                unsafe {
-                    let _ = self.device.free_descriptor_sets(pool, &[old.descriptor_set]);
-                }
-            }
-            unsafe { self.destroy_kitty_image(old) };
+            self.retire_kitty_image(old);
         }
 
         let pool = self.ensure_image_descriptor_pool()?;
@@ -1158,19 +1193,132 @@ impl VkRenderer {
         Ok((self.kitty_images.len() - 1, staging))
     }
 
-    /// Uploads `atlas_r8` if `Some(...)`, draws `bg_instances` and `glyph_instances` via 2-Pass Instanced Draw when dirty.
-    /// Returns `true` if a frame was submitted; `false` when static (0 GPU wakeups).
+    unsafe fn upload_atlas_region(
+        device: &ash::Device,
+        cb: vk::CommandBuffer,
+        atlas: &AtlasTexture,
+        initialized: &mut bool,
+        pixels: &[u8],
+        dirty_rect: (u32, u32, u32, u32),
+    ) -> Result<(), VkError> {
+        let (rx, ry, rw, rh) = dirty_rect;
+        let row_bytes = rw * atlas.bpp;
+        let row_stride_bytes = (row_bytes + 3) & !3;
+        let expected = (row_bytes * rh) as usize;
+        let staging_bytes = (row_stride_bytes * rh) as usize;
+        if pixels.len() < expected
+            || staging_bytes > (atlas.size * atlas.size * atlas.bpp) as usize
+        {
+            return Err(VkError::AtlasRegionTooLarge);
+        }
+        let dst = atlas.staging.mapped;
+        for row in 0..rh {
+            let src_row = (row * row_bytes) as usize;
+            let dst_row = (row * row_stride_bytes) as usize;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    pixels.as_ptr().add(src_row),
+                    dst.add(dst_row),
+                    row_bytes as usize,
+                );
+            }
+        }
+        unsafe {
+            device.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
+                .memory(atlas.staging.memory)
+                .offset(0)
+                .size(staging_bytes as u64)])?;
+        }
+        let old_layout = if *initialized {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        };
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_transfer = [vk::ImageMemoryBarrier::default()
+            .old_layout(old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(atlas.image)
+            .subresource_range(range)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+        unsafe {
+            device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_transfer,
+            );
+        }
+        let row_stride_texels = row_stride_bytes / atlas.bpp;
+        let region = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .buffer_offset(0)
+            .buffer_row_length(row_stride_texels)
+            .buffer_image_height(0)
+            .image_offset(vk::Offset3D {
+                x: rx as i32,
+                y: ry as i32,
+                z: 0,
+            })
+            .image_extent(vk::Extent3D {
+                width: rw,
+                height: rh,
+                depth: 1,
+            })];
+        unsafe {
+            device.cmd_copy_buffer_to_image(
+                cb,
+                atlas.staging.buffer,
+                atlas.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &region,
+            );
+        }
+        let to_shader = [vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image(atlas.image)
+            .subresource_range(range)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+        unsafe {
+            device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_shader,
+            );
+        }
+        *initialized = true;
+        Ok(())
+    }
+
     pub fn render_if_dirty(
         &mut self,
         bg_instances: &[CellInstance],
         glyph_instances: &[CellInstance],
         atlas_r8: Option<AtlasUpdate<'_>>,
     ) -> Result<bool, VkError> {
-        self.render_if_dirty_with_images(bg_instances, glyph_instances, atlas_r8, &[])
+        self.render_if_dirty_full(bg_instances, glyph_instances, &[], atlas_r8, None, &[])
     }
 
-    /// Renders background, glyph, and optional Kitty graphics image quads when dirty.
-    /// Zero extra GPU work is performed when `images` is empty.
     pub fn render_if_dirty_with_images(
         &mut self,
         bg_instances: &[CellInstance],
@@ -1178,12 +1326,24 @@ impl VkRenderer {
         atlas_r8: Option<AtlasUpdate<'_>>,
         images: &[KittyDrawQuad<'_>],
     ) -> Result<bool, VkError> {
+        self.render_if_dirty_full(bg_instances, glyph_instances, &[], atlas_r8, None, images)
+    }
+
+    pub fn render_if_dirty_full(
+        &mut self,
+        bg_instances: &[CellInstance],
+        glyph_instances: &[CellInstance],
+        color_glyph_instances: &[CellInstance],
+        atlas_r8: Option<AtlasUpdate<'_>>,
+        atlas_rgba8: Option<AtlasUpdate<'_>>,
+        images: &[KittyDrawQuad<'_>],
+    ) -> Result<bool, VkError> {
         if !self.dirty {
             return Ok(false);
         }
 
         let active_ids: Vec<u32> = images.iter().map(|q| q.image_id).collect();
-        self.prune_inactive_kitty_images(&active_ids)?;
+        self.prune_inactive_kitty_images(&active_ids);
 
         let mut uploaded_staging: Vec<(usize, AllocatedBuffer)> = Vec::new();
         let mut draw_sets: Vec<(CellInstance, vk::DescriptorSet)> = Vec::new();
@@ -1229,18 +1389,23 @@ impl VkRenderer {
         let bg_count = bg_instances.len().min(MAX_INSTANCES_PER_FRAME / 2);
         let remaining = MAX_INSTANCES_PER_FRAME - bg_count;
         let glyph_count = glyph_instances.len().min(remaining);
-        let img_count = draw_sets.len().min(remaining - glyph_count);
+        let remaining_after_glyph = remaining - glyph_count;
+        let color_glyph_count = color_glyph_instances.len().min(remaining_after_glyph);
+        let img_count = draw_sets.len().min(remaining_after_glyph - color_glyph_count);
         let frame_offset_bytes = idx * MAX_INSTANCES_PER_FRAME * core::mem::size_of::<CellInstance>();
         let glyph_offset_bytes =
             frame_offset_bytes + bg_count * core::mem::size_of::<CellInstance>();
-        let img_offset_bytes =
+        let color_glyph_offset_bytes =
             glyph_offset_bytes + glyph_count * core::mem::size_of::<CellInstance>();
+        let img_offset_bytes =
+            color_glyph_offset_bytes + color_glyph_count * core::mem::size_of::<CellInstance>();
 
         unsafe {
             self.device.wait_for_fences(&[self.in_flight[idx]], true, u64::MAX)?;
             for stale in self.frame_staging[idx].drain(..) {
                 Self::destroy_buffer_with(&self.device, stale);
             }
+            self.flush_retired_kitty_images(idx);
 
             let acquire_res = self.swapchain_loader.acquire_next_image(
                 self.swapchain,
@@ -1277,6 +1442,12 @@ impl VkRenderer {
                 let src_bytes = bytemuck::cast_slice(&glyph_instances[..glyph_count]);
                 core::ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst, src_bytes.len());
             }
+            if color_glyph_count > 0 {
+                let dst = self.instance_buffer.mapped.add(color_glyph_offset_bytes);
+                let src_bytes = bytemuck::cast_slice(&color_glyph_instances[..color_glyph_count]);
+                core::ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst, src_bytes.len());
+            }
+
             if img_count > 0 {
                 let img_instances: Vec<CellInstance> =
                     draw_sets[..img_count].iter().map(|(inst, _)| *inst).collect();
@@ -1302,109 +1473,24 @@ impl VkRenderer {
             )?;
 
             if let Some((pixels, dirty_rect)) = atlas_r8 {
-                // Upload only the dirty bounding box: the atlas is reused across
-                // frames, so preserve the previously uploaded pixels.
-                let (rx, ry, rw, rh) = dirty_rect;
-                let rgb = (rw, rh);
-                let row_stride = (rw + 3) & !3;
-                let expected = (rgb.0 * rgb.1) as usize;
-                let staging_bytes = (row_stride * rh) as usize;
-                if pixels.len() < expected
-                    || staging_bytes > (self.atlas.size * self.atlas.size) as usize
-                {
-                    return Err(VkError::AtlasRegionTooLarge);
-                }
-                let dst = self.atlas.staging.mapped;
-                for row in 0..rh {
-                    let src_row = (row * rw) as usize;
-                    let dst_row = (row * row_stride) as usize;
-                    core::ptr::copy_nonoverlapping(
-                        pixels.as_ptr().add(src_row),
-                        dst.add(dst_row),
-                        rw as usize,
-                    );
-                }
-                self.device.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
-                    .memory(self.atlas.staging.memory)
-                    .offset(0)
-                    .size(staging_bytes as u64)])?;
-
-                let old_layout = if self.atlas_initialized {
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                } else {
-                    vk::ImageLayout::UNDEFINED
-                };
-                let to_transfer = [vk::ImageMemoryBarrier::default()
-                    .old_layout(old_layout)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .image(self.atlas.image)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
-                self.device.cmd_pipeline_barrier(
+                Self::upload_atlas_region(
+                    &self.device,
                     cb,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &to_transfer,
-                );
-                let region = [vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .buffer_offset(0)
-                    .buffer_row_length(row_stride)
-                    .buffer_image_height(0)
-                    .image_offset(vk::Offset3D {
-                        x: rx as i32,
-                        y: ry as i32,
-                        z: 0,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: rw,
-                        height: rh,
-                        depth: 1,
-                    })];
-                self.device.cmd_copy_buffer_to_image(
+                    &self.atlas,
+                    &mut self.atlas_initialized,
+                    pixels,
+                    dirty_rect,
+                )?;
+            }
+            if let Some((pixels, dirty_rect)) = atlas_rgba8 {
+                Self::upload_atlas_region(
+                    &self.device,
                     cb,
-                    self.atlas.staging.buffer,
-                    self.atlas.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &region,
-                );
-                let to_shader = [vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .image(self.atlas.image)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
-                self.device.cmd_pipeline_barrier(
-                    cb,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &to_shader,
-                );
-                self.atlas_initialized = true;
+                    &self.rgba_atlas,
+                    &mut self.rgba_atlas_initialized,
+                    pixels,
+                    dirty_rect,
+                )?;
             }
 
             for (gpu_idx, staging) in &uploaded_staging {
@@ -1527,6 +1613,23 @@ impl VkRenderer {
                 self.device.cmd_draw(cb, 6, glyph_count as u32, 0, 0);
             }
 
+            if color_glyph_count > 0 {
+                let bufs = [self.instance_buffer.buffer];
+                let offsets = [color_glyph_offset_bytes as u64];
+                self.device.cmd_bind_vertex_buffers(cb, 0, &bufs, &offsets);
+                self.device
+                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.image_pipeline);
+                self.device.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pipeline_layout,
+                    0,
+                    &[self.rgba_descriptor_set],
+                    &[],
+                );
+                self.device.cmd_draw(cb, 6, color_glyph_count as u32, 0, 0);
+            }
+
             if img_count > 0 {
                 let bufs = [self.instance_buffer.buffer];
                 let offsets = [img_offset_bytes as u64];
@@ -1622,6 +1725,11 @@ impl Drop for VkRenderer {
             for img in core::mem::take(&mut self.kitty_images) {
                 self.destroy_kitty_image(img);
             }
+            for slot in 0..FRAMES_IN_FLIGHT {
+                for img in core::mem::take(&mut self.retired_kitty_images[slot]) {
+                    self.destroy_kitty_image(img);
+                }
+            }
             if let Some(pool) = self.image_descriptor_pool.take() {
                 self.device.destroy_descriptor_pool(pool, None);
             }
@@ -1640,6 +1748,14 @@ impl Drop for VkRenderer {
             self.device.destroy_image_view(self.atlas.view, None);
             self.device.destroy_image(self.atlas.image, None);
             self.device.free_memory(self.atlas.memory, None);
+
+            self.device.unmap_memory(self.rgba_atlas.staging.memory);
+            self.device.destroy_buffer(self.rgba_atlas.staging.buffer, None);
+            self.device.free_memory(self.rgba_atlas.staging.memory, None);
+            self.device.destroy_sampler(self.rgba_atlas.sampler, None);
+            self.device.destroy_image_view(self.rgba_atlas.view, None);
+            self.device.destroy_image(self.rgba_atlas.image, None);
+            self.device.free_memory(self.rgba_atlas.memory, None);
 
             self.device.destroy_render_pass(self.render_pass, None);
             self.swapchain_loader.destroy_swapchain(self.swapchain, None);
