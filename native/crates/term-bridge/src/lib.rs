@@ -1624,12 +1624,33 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
     let rows = (((height as f32 - TOP_PAD_PX - 16.0) / metrics.cell_h).floor().clamp(8.0, 120.0)) as u16;
 
     let caps = unsafe { starshell_probe_caps() };
-    let route = if caps.can_jit_rwx { "elfloader(prctl-rwx)" } else { "qemu-user(TCI)" };
-    let shell_label = if caps.can_jit_rwx && rootfs_shell().is_some() {
+    let route = if caps.can_jit_rwx {
+        "elfloader(prctl-rwx)"
+    } else {
+        "unsupported(no prctl-rwx)"
+    };
+    let guest_arch = if cfg!(target_arch = "x86_64") { "amd64" } else { "arm64" };
+    let has_rootfs = rootfs_shell().is_some();
+    let shell_label = if caps.can_jit_rwx && has_rootfs {
         "ubuntu bash"
     } else {
         "recovery mksh"
     };
+    shell_log!(
+        LOG_INFO,
+        "guest runtime: {} (only supported rootfs: Ubuntu 24.04 / glibc 2.39)",
+        if has_rootfs {
+            format!("Ubuntu 24.04 {guest_arch} / glibc 2.39")
+        } else {
+            "none".to_string()
+        }
+    );
+    if !caps.can_jit_rwx {
+        shell_log!(
+            LOG_WARN,
+            "prctl-rwx unavailable: guest ELF execution is unsupported on this device, using the recovery shell"
+        );
+    }
     shell_log!(
         LOG_INFO,
         "caps: fork={} exec={} (errno={}) jit={} (errno={}) route={} shell={}",

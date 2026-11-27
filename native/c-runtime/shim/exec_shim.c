@@ -13,7 +13,6 @@
 
 extern char **environ;
 typedef int (*starshell_applet_fn)(int argc, char **argv);
-typedef int (*starshell_qemu_fn)(int argc, char **argv, char **envp);
 typedef int (*orig_execve_fn)(const char *, char *const *, char *const *);
 
 static const char *base_name(const char *path) {
@@ -72,7 +71,9 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
         }
     }
 
-    /* Route guest ELF binaries (e.g. Ubuntu arm64 binaries in sysroot) via qemu-user (TCI) */
+    /* Guest ELF binaries (Ubuntu arm64 binaries in the sysroot) always run through
+       the in-process ELF loader; it relies on prctl-rwx (JIT), which every
+       supported HarmonyOS target exposes. There is no interpreter fallback. */
     if (pathname) {
         int fd = (int)syscall(SYS_openat, AT_FDCWD, pathname, O_RDONLY | O_CLOEXEC, 0);
         if (fd >= 0) {
@@ -87,12 +88,20 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
                 int argc = 0;
                 while (argv && argv[argc]) argc++;
 
-                /* Route A (native speed): elfloader + patched glibc 2.39 when prctl-rwx/rx is available */
                 static int cached_jit = -1;
                 if (cached_jit < 0) {
                     cached_jit = starshell_probe_caps().can_jit_rwx ? 1 : 0;
                 }
-                if (cached_jit == 1) {
+                if (cached_jit != 1) {
+                    dprintf(STDERR_FILENO,
+                            "starshell: prctl-rwx unavailable, cannot exec %s\n",
+                            pathname);
+                    _exit(127);
+                }
+                if (getenv("STARSHELL_ELF_DBG")) {
+                    dprintf(STDERR_FILENO, "[exec_shim] exec %s jit=%d\n", pathname, cached_jit);
+                }
+                {
                     char ld_path[1024];
                     char ld_preload[512];
                     snprintf(ld_path, sizeof(ld_path),
@@ -125,37 +134,8 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
                         free(native_env);
                     }
                 }
-
-                /* Route B (fallback): qemu-user (TCI) */
-                void *handle = dlopen("libqemu_aarch64.so", RTLD_NOW | RTLD_LOCAL);
-                if (!handle) {
-                    dprintf(STDERR_FILENO, "starshell: dlopen(libqemu_aarch64.so): %s\n", dlerror());
-                    _exit(127);
-                }
-                starshell_qemu_fn qmain = (starshell_qemu_fn)dlsym(handle, "starshell_qemu_main");
-                if (!qmain) {
-                    dprintf(STDERR_FILENO, "starshell: dlsym(starshell_qemu_main): %s\n", dlerror());
-                    _exit(127);
-                }
-                /* qemu-aarch64 -L <sysroot> -E LD_LIBRARY_PATH=... <pathname> <args...> */
-                int qargc = 6 + (argc > 1 ? argc - 1 : 0);
-                char **qargv = (char **)calloc((size_t)qargc + 1, sizeof(char *));
-                if (!qargv) _exit(127);
-                qargv[0] = (char *)"qemu-aarch64";
-                qargv[1] = (char *)"-L";
-                qargv[2] = (char *)sysroot;
-                qargv[3] = (char *)"-E";
-                qargv[4] = (char *)"LD_LIBRARY_PATH=/lib:/lib/aarch64-linux-gnu:/usr/lib:/usr/lib/aarch64-linux-gnu";
-                qargv[5] = (char *)pathname;
-                for (int i = 1; i < argc; i++) {
-                    qargv[5 + i] = argv[i];
-                }
-                qargv[5 + (argc > 1 ? argc : 1)] = NULL;
-                int actual_argc = 0;
-                while (qargv[actual_argc]) actual_argc++;
-                int rc = qmain(actual_argc, qargv, (char *const *)(envp ? envp : environ));
-                fflush(NULL);
-                _exit(rc);
+                /* elfloader only returns when the exec failed. */
+                _exit(127);
             }
         }
     }

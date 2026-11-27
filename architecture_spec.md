@@ -141,3 +141,13 @@ StarShell/
   3. 接入 **OSC 52 / OSC 5522** 系统剪贴板同步与正则 Hints 触屏点击。
 - **验收门禁**：
   - 终端内可直接渲染高清 Kitty 图像；命令块交互与外接蓝牙键盘快捷键全链路通过真机测试。
+---
+
+## 2026-11-27 运行时边界更新
+
+- **仅支持 Ubuntu 24.04（glibc 2.39）rootfs**：arm64 真机使用补丁版 glibc，x86_64 模拟器
+  直接使用 rootfs 自带 glibc（模拟器允许文件映射可执行页）。
+- **QEMU-user 兜底已删除**：所有受支持设备均具备 `prctl-rwx`；无该能力的设备只能进入
+  recovery shell。包体因此减少约 7.6MB。
+- 启动日志打印 `guest runtime: Ubuntu 24.04 <arch> / glibc 2.39`，不可用时显示 `none` 并
+  回退 recovery mksh。

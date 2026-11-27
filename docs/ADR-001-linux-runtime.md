@@ -123,3 +123,16 @@ M1 验收按上述规格细化（不是"能跑 bash"就算过）：
 2. `ln -s/readlink/lstat/readdir/realpath/rename` 语义与真 Linux 一致（对照 BetterSH 的 errno 表）；
 3. 管道/重定向/退出码/信号/SIGWINCH 正确；
 4. 无 JIT 设备自动降级 qemu-user 并提示。
+---
+
+## 2026-11-27 更新：移除 qemu-user 兜底
+
+实现与真机验证后确认：
+
+- 目标设备（Pura X / API 26 模拟器）均提供 `prctl-rwx`（`route=elfloader(prctl-rwx)`），
+  guest ELF 由进程内 `elfloader` + 补丁/rootfs glibc 直接运行；
+- QEMU TCG 同样需要可执行内存（无 prctl-rwx 时也无法运行），保留 7.6MB 的
+  `libqemu_aarch64.so` 只增加包体、不提供真实兜底；
+- 因此删除 qemu 分支与库：无 `prctl-rwx` 的设备直接回退 recovery shell 并在日志中明确提示；
+- 运行时边界收敛为唯一一条：**Ubuntu 24.04 / glibc 2.39**（arm64 真机、x86_64 模拟器），
+  启动时日志打印 guest runtime 与 rootfs 状态。

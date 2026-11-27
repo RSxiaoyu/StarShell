@@ -317,6 +317,8 @@ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
 #include "../elfloader/elfloader.h"
 
 extern char **environ;
+static int env_has(const char *const envp[], const char *key);
+static char **augment_env(char *const envp[]);
 typedef int (*orig_execve_fn)(const char *, char *const *, char *const *);
 typedef int (*orig_open_fn)(const char *, int, ...);
 typedef int (*orig_openat_fn)(int, const char *, int, ...);
@@ -516,7 +518,8 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
     int argc = 0;
     while (argv && argv[argc]) argc++;
     if (is_elf_file(pathname, resolved, sizeof(resolved))) {
-        int rc = starshell_elf_load_and_exec(resolved, argc, argv, envp ? envp : environ);
+        char *const *use_env = augment_env(envp);
+        int rc = starshell_elf_load_and_exec(resolved, argc, argv, use_env);
         dprintf(2, "[shim] loader rc=%d errno=%d path=%s\n", rc, errno, resolved);
     } else {
         int src = exec_script(resolved, argc, argv, envp ? envp : environ);
@@ -795,6 +798,92 @@ static const char *guest_root(void) {
         ready = 1;
     }
     return cached;
+}
+
+#if defined(__aarch64__)
+#define GUEST_LIB_ARCH "aarch64-linux-gnu"
+#else
+#define GUEST_LIB_ARCH "x86_64-linux-gnu"
+#endif
+
+/* Every guest process gets the runtime environment it needs even when a package
+   maintainer script is started with a sanitized environment. */
+__attribute__((constructor))
+static void starshell_guest_env_init(void) {
+    const char *root = guest_root();
+    if (!getenv("STARSHELL_SYSROOT")) setenv("STARSHELL_SYSROOT", root, 0);
+    if (!getenv("PATH")) {
+        setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 0);
+    }
+    if (!getenv("LD_LIBRARY_PATH")) {
+        char libs[PATH_MAX * 4];
+        snprintf(libs, sizeof(libs),
+                 "%s/lib:%s/lib64:%s/lib/" GUEST_LIB_ARCH ":%s/usr/lib:%s/usr/lib/" GUEST_LIB_ARCH,
+                 root, root, root, root, root);
+        setenv("LD_LIBRARY_PATH", libs, 0);
+    }
+    if (!getenv("LD_PRELOAD")) {
+        char preload[PATH_MAX];
+        snprintf(preload, sizeof(preload), "%s/lib/libfs_shim_glibc.so", root);
+        setenv("LD_PRELOAD", preload, 0);
+    }
+}
+
+static int env_has(const char *const envp[], const char *key) {
+    if (!envp) return 0;
+    size_t key_len = strlen(key);
+    for (int i = 0; envp[i]; i++) {
+        if (strncmp(envp[i], key, key_len) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Some tools (dpkg maintainer scripts, sudo-style wrappers) exec with a
+   hand-built environment. Append the runtime variables the ELF loader needs so
+   the child can still resolve its interpreter and guest libraries. */
+static char **augment_env(char *const envp[]) {
+    int n = 0;
+    if (envp) {
+        while (envp[n]) n++;
+    }
+    int need_sysroot = !env_has(envp, "STARSHELL_SYSROOT=");
+    int need_libs = !env_has(envp, "LD_LIBRARY_PATH=");
+    int need_preload = !env_has(envp, "LD_PRELOAD=");
+    int extra = need_sysroot + need_libs + need_preload;
+    if (extra == 0) return (char **)envp;
+
+    char **out = (char **)calloc((size_t)n + (size_t)extra + 1, sizeof(char *));
+    if (!out) return (char **)envp;
+    for (int i = 0; i < n; i++) out[i] = envp[i];
+    const char *root = guest_root();
+    char *item;
+    int j = n;
+    if (need_sysroot) {
+        item = (char *)malloc(PATH_MAX + 32);
+        if (item) {
+            snprintf(item, PATH_MAX + 32, "STARSHELL_SYSROOT=%s", root);
+            out[j++] = item;
+        }
+    }
+    if (need_libs) {
+        item = (char *)malloc(PATH_MAX * 4 + 64);
+        if (item) {
+            snprintf(item, PATH_MAX * 4 + 64,
+                     "LD_LIBRARY_PATH=%s/lib:%s/lib64:%s/lib/" GUEST_LIB_ARCH
+                     ":%s/usr/lib:%s/usr/lib/" GUEST_LIB_ARCH,
+                     root, root, root, root, root);
+            out[j++] = item;
+        }
+    }
+    if (need_preload) {
+        item = (char *)malloc(PATH_MAX + 32);
+        if (item) {
+            snprintf(item, PATH_MAX + 32, "LD_PRELOAD=%s/lib/libfs_shim_glibc.so", root);
+            out[j++] = item;
+        }
+    }
+    out[j] = NULL;
+    return out;
 }
 
 static int is_passthrough_prefix(const char *path) {
@@ -2122,19 +2211,43 @@ static int crash_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
     return (cl->pc_mod && cl->lr_mod) ? 1 : 0;
 }
 
-static void starshell_segv_handler(int sig, siginfo_t *si, void *uctx) {
+static void starshell_crash_handler(int sig, siginfo_t *si, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
     uintptr_t pc = uc ? OHOS_UC_PC(uc) : 0;
     uintptr_t lr = uc ? OHOS_UC_LR(uc) : 0;
     struct crash_lookup cl = { .pc = pc, .lr = lr };
     dl_iterate_phdr(crash_phdr_cb, &cl);
-    dprintf(STDERR_FILENO,
-            "[SIGSEGV] addr=%p pc=0x%lx(%s+0x%lx) lr=0x%lx(%s+0x%lx)\n",
-            si ? si->si_addr : NULL,
+    char buf[640];
+    int len = snprintf(buf, sizeof(buf),
+            "[SIG%d] code=%d addr=%p pc=0x%lx(%s+0x%lx) lr=0x%lx(%s+0x%lx)\n",
+            sig, si ? si->si_code : -1, si ? si->si_addr : NULL,
             (unsigned long)pc, cl.pc_mod ? cl.pc_mod : "?", (unsigned long)cl.pc_off,
             (unsigned long)lr, cl.lr_mod ? cl.lr_mod : "?", (unsigned long)cl.lr_off);
+    if (len > 0) {
+        ssize_t ignored = write(STDERR_FILENO, buf, (size_t)len);
+        (void)ignored;
+    }
     signal(sig, SIG_DFL);
     raise(sig);
+}
+
+static char crash_alt_stack[64 * 1024];
+
+static void starshell_install_crash_handlers(void) {
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = crash_alt_stack;
+    ss.ss_size = sizeof(crash_alt_stack);
+    sigaltstack(&ss, NULL);
+    static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = starshell_crash_handler;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+        sigemptyset(&sa.sa_mask);
+        sigaction(sigs[i], &sa, NULL);
+    }
 }
 
 static void starshell_sigsys_handler(int sig, siginfo_t *si, void *uctx) {
@@ -2160,10 +2273,6 @@ static void starshell_crash_dbg_init(void) {
     sys_sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSYS, &sys_sa, NULL);
     if (!getenv("STARSHELL_CRASH_DBG")) return;
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_sigaction = starshell_segv_handler;
-    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
-    sigaction(SIGSEGV, &sa, NULL);
+    starshell_install_crash_handlers();
 }
 #endif

@@ -56,7 +56,9 @@ static int load_elf_image(const char *path,
                           size_t *mapped_span) {
     int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) {
-        return -errno;
+        int err = errno;
+        dprintf(STDERR_FILENO, "[elfloader] open %s failed errno=%d\n", path, err);
+        return -err;
     }
 
     Elf64_Ehdr ehdr;
@@ -171,8 +173,23 @@ static int load_elf_image(const char *path,
         }
     }
 
+    /* e_phoff is a file offset. Translate it to the virtual address of the
+       program headers through the PT_LOAD segment that contains them; for
+       ET_DYN the first segment usually maps offset 0 at vaddr 0, but ET_EXEC
+       binaries (e.g. Ubuntu's python3.12) map it at 0x400000, where a raw
+       e_phoff would point into unmapped memory and crash the guest ld.so. */
+    uintptr_t phdr_vaddr = ehdr.e_phoff;
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD) continue;
+        if (ehdr.e_phoff >= phdrs[i].p_offset &&
+            ehdr.e_phoff < phdrs[i].p_offset + phdrs[i].p_filesz) {
+            phdr_vaddr = phdrs[i].p_vaddr + (ehdr.e_phoff - phdrs[i].p_offset);
+            break;
+        }
+    }
+
     out->entry = load_bias + ehdr.e_entry;
-    out->phdr = load_bias + ehdr.e_phoff;
+    out->phdr = load_bias + phdr_vaddr;
     out->phent = ehdr.e_phentsize;
     out->phnum = ehdr.e_phnum;
     out->load_bias = load_bias;
@@ -209,6 +226,9 @@ int starshell_elf_load_and_exec(const char *elf_path,
         if (interp[0] == '/' && syscall(SYS_faccessat, AT_FDCWD, interp, R_OK, 0) != 0) {
             const char *sysroot = getenv("STARSHELL_SYSROOT");
             if (!sysroot || !*sysroot) {
+                dprintf(STDERR_FILENO,
+                        "[elfloader] interp %s missing and STARSHELL_SYSROOT unset for %s\n",
+                        interp, elf_path);
                 if (main_base && main_span) munmap(main_base, main_span);
                 return -ENOENT;
             }
@@ -218,6 +238,8 @@ int starshell_elf_load_and_exec(const char *elf_path,
         starshell_elf_info_t interp_info = {0};
         rc = load_elf_image(interp_to_load, &interp_info, NULL, 0, &ld_base, &ld_span);
         if (rc != 0) {
+            dprintf(STDERR_FILENO, "[elfloader] interp load %s rc=%d errno=%d\n",
+                    interp_to_load, rc, errno);
             if (main_base && main_span) munmap(main_base, main_span);
             return rc;
         }
