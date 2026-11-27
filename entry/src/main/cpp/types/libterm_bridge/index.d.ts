@@ -107,3 +107,6 @@ export declare function switchTab(tabId: number): boolean
 
 /** Writes UTF-8 input bytes (IME, virtual keys, commands) into the active session. */
 export declare function writeInput(data: string): boolean
+
+/** Encodes and dispatches a key event via libghostty-vt (including Kitty Keyboard Protocol). */
+export declare function handleKeyEvent(action: number, keyCode: number, mods: number, utf8: string): boolean

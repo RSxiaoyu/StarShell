@@ -49,6 +49,16 @@ pub mod cell_flags {
     pub const INVERSE: u32 = 1 << 9;
 }
 
+/// Modifier bitflags matching `GHOSTTY_MODS_*` in `ghostty/vt/key/event.h`.
+pub mod key_mods {
+    pub const SHIFT: u16 = 1 << 0;
+    pub const CTRL: u16 = 1 << 1;
+    pub const ALT: u16 = 1 << 2;
+    pub const SUPER: u16 = 1 << 3;
+    pub const CAPS_LOCK: u16 = 1 << 4;
+    pub const NUM_LOCK: u16 = 1 << 5;
+}
+
 /// Render-ready terminal cell snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VtCell {
@@ -110,6 +120,8 @@ pub mod ffi {
     pub type GhosttyRenderStateImageIterator = *mut c_void;
     pub type GhosttyKittyGraphics = *mut c_void;
     pub type GhosttyKittyGraphicsImage = *mut c_void;
+    pub type GhosttyKeyEncoder = *mut c_void;
+    pub type GhosttyKeyEvent = *mut c_void;
     pub type GhosttyCell = u64;
 
     pub const GHOSTTY_SUCCESS: GhosttyResult = 0;
@@ -161,6 +173,7 @@ pub mod ffi {
         pub ptr: *const u8,
         pub len: usize,
     }
+    pub const GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY: i32 = 1;
     pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: i32 = 3;
     pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW: i32 = 1;
     pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE: i32 = 2;
@@ -411,6 +424,43 @@ pub mod ffi {
             data: i32,
             out: *mut c_void,
         ) -> GhosttyResult;
+
+        pub fn ghostty_key_encoder_new(
+            allocator: *const c_void,
+            encoder: *mut GhosttyKeyEncoder,
+        ) -> GhosttyResult;
+        pub fn ghostty_key_encoder_free(encoder: GhosttyKeyEncoder);
+        pub fn ghostty_key_encoder_set_from_terminal(
+            encoder: GhosttyKeyEncoder,
+            terminal: GhosttyTerminal,
+        ) -> GhosttyResult;
+        pub fn ghostty_key_encoder_encode(
+            encoder: GhosttyKeyEncoder,
+            event: GhosttyKeyEvent,
+            buf: *mut u8,
+            buf_len: usize,
+            out_written: *mut usize,
+        ) -> GhosttyResult;
+
+        pub fn ghostty_key_event_new(
+            allocator: *const c_void,
+            event: *mut GhosttyKeyEvent,
+        ) -> GhosttyResult;
+        pub fn ghostty_key_event_free(event: GhosttyKeyEvent);
+        pub fn ghostty_key_event_set_action(
+            event: GhosttyKeyEvent,
+            action: i32,
+        ) -> GhosttyResult;
+        pub fn ghostty_key_event_set_key(event: GhosttyKeyEvent, key: i32) -> GhosttyResult;
+        pub fn ghostty_key_event_set_mods(event: GhosttyKeyEvent, mods: u16) -> GhosttyResult;
+        pub fn ghostty_key_event_set_utf8(
+            event: GhosttyKeyEvent,
+            utf8: GhosttyString,
+        ) -> GhosttyResult;
+        pub fn ghostty_key_event_set_unshifted_codepoint(
+            event: GhosttyKeyEvent,
+            codepoint: u32,
+        ) -> GhosttyResult;
     }
 }
 
@@ -435,6 +485,10 @@ pub struct VtTerminal {
     #[cfg(feature = "ghostty-ffi")]
     image_iter: ffi::GhosttyRenderStateImageIterator,
     #[cfg(feature = "ghostty-ffi")]
+    key_encoder: ffi::GhosttyKeyEncoder,
+    #[cfg(feature = "ghostty-ffi")]
+    key_event: ffi::GhosttyKeyEvent,
+    #[cfg(feature = "ghostty-ffi")]
     last_image_gen: u64,
     #[cfg(feature = "ghostty-ffi")]
     last_cursor: Option<(u16, u16)>,
@@ -455,7 +509,7 @@ impl VtTerminal {
         }
 
         #[cfg(feature = "ghostty-ffi")]
-        let (raw, render_state, row_iter, row_cells, image_iter) = {
+        let (raw, render_state, row_iter, row_cells, image_iter, key_encoder, key_event) = {
             let mut term: ffi::GhosttyTerminal = core::ptr::null_mut();
             let rc = unsafe { ffi::ghostty_terminal_new(core::ptr::null(), &mut term, cols, rows) };
             if rc != ffi::GHOSTTY_SUCCESS || term.is_null() {
@@ -500,7 +554,32 @@ impl VtTerminal {
                 }
                 return Err(VtError::NativeInit(rc5));
             }
-            (term, rs, ri, rcells, ii)
+            let mut ke: ffi::GhosttyKeyEncoder = core::ptr::null_mut();
+            let rc6 = unsafe { ffi::ghostty_key_encoder_new(core::ptr::null(), &mut ke) };
+            if rc6 != ffi::GHOSTTY_SUCCESS || ke.is_null() {
+                unsafe {
+                    ffi::ghostty_render_state_image_iterator_free(ii);
+                    ffi::ghostty_render_state_row_cells_free(rcells);
+                    ffi::ghostty_render_state_row_iterator_free(ri);
+                    ffi::ghostty_render_state_free(rs);
+                    ffi::ghostty_terminal_free(term);
+                }
+                return Err(VtError::NativeInit(rc6));
+            }
+            let mut kev: ffi::GhosttyKeyEvent = core::ptr::null_mut();
+            let rc7 = unsafe { ffi::ghostty_key_event_new(core::ptr::null(), &mut kev) };
+            if rc7 != ffi::GHOSTTY_SUCCESS || kev.is_null() {
+                unsafe {
+                    ffi::ghostty_key_encoder_free(ke);
+                    ffi::ghostty_render_state_image_iterator_free(ii);
+                    ffi::ghostty_render_state_row_cells_free(rcells);
+                    ffi::ghostty_render_state_row_iterator_free(ri);
+                    ffi::ghostty_render_state_free(rs);
+                    ffi::ghostty_terminal_free(term);
+                }
+                return Err(VtError::NativeInit(rc7));
+            }
+            (term, rs, ri, rcells, ii, ke, kev)
         };
 
         let len = (cols as usize) * (rows as usize);
@@ -523,6 +602,10 @@ impl VtTerminal {
             row_cells,
             #[cfg(feature = "ghostty-ffi")]
             image_iter,
+            #[cfg(feature = "ghostty-ffi")]
+            key_encoder,
+            #[cfg(feature = "ghostty-ffi")]
+            key_event,
             #[cfg(feature = "ghostty-ffi")]
             last_image_gen: 0,
             #[cfg(feature = "ghostty-ffi")]
@@ -901,7 +984,16 @@ impl VtTerminal {
                 }
                 return;
             }
+            let prev_cursor = self.last_cursor;
             self.last_cursor = cur_pos;
+            if prev_cursor != cur_pos
+                && let Some((ox, oy)) = prev_cursor
+                && (oy as usize) < self.rows as usize
+                && (ox as usize) < self.cols as usize
+            {
+                let oidx = (oy as usize) * (self.cols as usize) + (ox as usize);
+                self.cells[oidx].flags &= !(cell_flags::CURSOR | cell_flags::CURSOR_BAR);
+            }
 
             let mut iter = self.row_iter;
             if ffi::ghostty_render_state_get(
@@ -917,6 +1009,16 @@ impl VtTerminal {
             while ffi::ghostty_render_state_row_iterator_next(self.row_iter)
                 && row_idx < self.rows as usize
             {
+                let mut row_dirty = true;
+                let _ = ffi::ghostty_render_state_row_get(
+                    self.row_iter,
+                    ffi::GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+                    (&mut row_dirty as *mut bool).cast::<c_void>(),
+                );
+                if !row_dirty {
+                    row_idx += 1;
+                    continue;
+                }
                 let mut rcells = self.row_cells;
                 if ffi::ghostty_render_state_row_get(
                     self.row_iter,
@@ -1033,6 +1135,13 @@ impl VtTerminal {
                     col_idx += 1;
                 }
                 row_idx += 1;
+            }
+            if let Some((nx, ny)) = cur_pos
+                && (ny as usize) < self.rows as usize
+                && (nx as usize) < self.cols as usize
+            {
+                let nidx = (ny as usize) * (self.cols as usize) + (nx as usize);
+                self.cells[nidx].flags |= cell_flags::CURSOR | cell_flags::CURSOR_BAR;
             }
             let _ = ffi::ghostty_render_state_clean(self.render_state);
             self.dirty = true;
@@ -1378,6 +1487,53 @@ impl VtTerminal {
         s.trim_end().to_string()
     }
 
+    /// Encodes a physical key event via `libghostty-vt`'s `ghostty_key_encoder`
+    /// (automatically respecting DECCKM and Kitty Keyboard Protocol flags).
+    pub fn encode_key(&mut self, action: u8, key_code: i32, mods: u16, utf8: &str) -> Vec<u8> {
+        #[cfg(feature = "ghostty-ffi")]
+        unsafe {
+            let (gkey, unshifted) = map_ohos_keycode(key_code);
+            let _ = ffi::ghostty_key_encoder_set_from_terminal(self.key_encoder, self.raw);
+            let _ = ffi::ghostty_key_event_set_action(self.key_event, i32::from(action));
+            let _ = ffi::ghostty_key_event_set_key(self.key_event, gkey);
+            let _ = ffi::ghostty_key_event_set_mods(self.key_event, mods);
+            let _ = ffi::ghostty_key_event_set_unshifted_codepoint(self.key_event, unshifted);
+            let valid_utf8 = !utf8.is_empty()
+                && utf8.chars().next().is_some_and(|c| c >= ' ' && c != '\x7f');
+            let gs = if valid_utf8 {
+                ffi::GhosttyString {
+                    ptr: utf8.as_ptr(),
+                    len: utf8.len(),
+                }
+            } else {
+                ffi::GhosttyString::default()
+            };
+            let _ = ffi::ghostty_key_event_set_utf8(self.key_event, gs);
+
+            let mut buf = [0u8; 128];
+            let mut written: usize = 0;
+            let rc = ffi::ghostty_key_encoder_encode(
+                self.key_encoder,
+                self.key_event,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            );
+            if rc == ffi::GHOSTTY_SUCCESS && written > 0 {
+                return buf[..written.min(buf.len())].to_vec();
+            }
+            Vec::new()
+        }
+        #[cfg(not(feature = "ghostty-ffi"))]
+        {
+            let _ = (key_code, mods);
+            if action == 0 {
+                return Vec::new();
+            }
+            utf8.as_bytes().to_vec()
+        }
+    }
+
     /// Extracts the OSC 133 command block (or contiguous non-empty lines) around `row`.
     pub fn get_command_block_at(&self, row: u16) -> String {
         if row >= self.rows {
@@ -1415,9 +1571,57 @@ impl VtTerminal {
 }
 
 #[cfg(feature = "ghostty-ffi")]
+fn map_ohos_keycode(key_code: i32) -> (i32, u32) {
+    match key_code {
+        2000..=2009 => (6 + (key_code - 2000), b'0' as u32 + (key_code - 2000) as u32),
+        2017..=2042 => (20 + (key_code - 2017), b'a' as u32 + (key_code - 2017) as u32),
+        2012 => (78, 0), // DPAD_UP -> ARROW_UP
+        2013 => (75, 0), // DPAD_DOWN -> ARROW_DOWN
+        2014 => (76, 0), // DPAD_LEFT -> ARROW_LEFT
+        2015 => (77, 0), // DPAD_RIGHT -> ARROW_RIGHT
+        2043 => (5, b',' as u32),
+        2044 => (47, b'.' as u32),
+        2045 => (51, 0), // ALT_LEFT
+        2046 => (52, 0), // ALT_RIGHT
+        2047 => (61, 0), // SHIFT_LEFT
+        2048 => (62, 0), // SHIFT_RIGHT
+        2049 => (64, 0), // TAB
+        2050 => (63, b' ' as u32),
+        2054 => (58, 0), // ENTER
+        2055 => (53, 0), // DEL -> BACKSPACE
+        2056 => (1, b'`' as u32),
+        2057 => (46, b'-' as u32),
+        2058 => (16, b'=' as u32),
+        2059 => (3, b'[' as u32),
+        2060 => (4, b']' as u32),
+        2061 => (2, b'\\' as u32),
+        2062 => (49, b';' as u32),
+        2063 => (48, b'\'' as u32),
+        2064 => (50, b'/' as u32),
+        2068 => (74, 0), // PAGE_UP
+        2069 => (73, 0), // PAGE_DOWN
+        2070 => (120, 0), // ESCAPE
+        2071 => (68, 0), // FORWARD_DEL -> DELETE
+        2072 => (56, 0), // CTRL_LEFT
+        2073 => (57, 0), // CTRL_RIGHT
+        2074 => (54, 0), // CAPS_LOCK
+        2076 => (59, 0), // META_LEFT
+        2077 => (60, 0), // META_RIGHT
+        2081 => (71, 0), // MOVE_HOME -> HOME
+        2082 => (69, 0), // MOVE_END -> END
+        2083 => (72, 0), // INSERT
+        2090..=2101 => (121 + (key_code - 2090), 0), // F1..F12
+        2102 => (79, 0), // NUM_LOCK
+        _ => (0, 0),
+    }
+}
+
+#[cfg(feature = "ghostty-ffi")]
 impl Drop for VtTerminal {
     fn drop(&mut self) {
         unsafe {
+            ffi::ghostty_key_event_free(self.key_event);
+            ffi::ghostty_key_encoder_free(self.key_encoder);
             ffi::ghostty_render_state_image_iterator_free(self.image_iter);
             ffi::ghostty_render_state_row_cells_free(self.row_cells);
             ffi::ghostty_render_state_row_iterator_free(self.row_iter);
