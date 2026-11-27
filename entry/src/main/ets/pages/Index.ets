@@ -34,8 +34,6 @@ struct Index {
   private xcomponentController: XComponentController = new XComponentController();
   private panAccumY: number = 0;
   private lastPinchMs: number = 0;
-  private uiTimer: number = -1;
-  private uiTickCount: number = 0;
   private lastTabsSignature: string = '';
   @StorageLink('safeTop') safeTop: number = 0;
   @StorageLink('safeBottom') safeBottom: number = 0;
@@ -67,24 +65,33 @@ struct Index {
 
   aboutToAppear(): void {
     this.refreshTabs();
-    this.checkBridgeStatus();
-    this.uiTimer = setInterval(() => {
-      this.onUiTick();
-    }, 16);
-  }
-
-  aboutToDisappear(): void {
-    if (this.uiTimer >= 0) {
-      clearInterval(this.uiTimer);
-      this.uiTimer = -1;
-    }
-  }
-
-  private onUiTick(): void {
-    this.uiTickCount += 1;
-    if (this.uiTickCount % 50 === 0) {
-      this.refreshTabs();
+    this.registerEventSink();
+    // One-shot diagnostic for a renderer that fails after page load; steady-state
+    // errors arrive through the native event sink, never through a UI timer.
+    setTimeout(() => {
       this.checkBridgeStatus();
+    }, 1500);
+  }
+
+  onPageShow(): void {
+    this.refreshTabs();
+    this.checkBridgeStatus();
+  }
+
+  /** Native pushes session/renderer changes through a threadsafe callback, so the
+   *  shell keeps no polling timer of its own. */
+  private registerEventSink(): void {
+    try {
+      termBridge.setEventSink((kind: number, detail: string) => {
+        if (kind === 1) {
+          this.refreshTabs();
+        } else if (kind === 2 && !this.reportedRendererFailure) {
+          this.reportedRendererFailure = true;
+          this.toast('渲染错误：' + detail);
+        }
+      });
+    } catch (err) {
+      // Event sink is a diagnostics channel; never let it break terminal input.
     }
   }
 
@@ -421,7 +428,7 @@ struct Index {
             }
             .borderRadius(6)
             .backgroundColor(tab.active ? '#16202C' : '#0D1017')
-          }, (tab: TabInfo) => tab.id.toString())
+          }, (tab: TabInfo) => tab.id.toString() + ':' + (tab.active ? '1' : '0') + (tab.alive ? '1' : '0'))
         }
         .constraintSize({ minWidth: '100%' })
       }
@@ -450,40 +457,6 @@ struct Index {
   build() {
     Column() {
       Stack({ alignContent: Alignment.TopStart }) {
-        TextInput({ text: $$this.imeBuffer })
-          .id('ime_sink')
-          .width(1)
-          .height(1)
-          .position({ x: 0, y: 0 })
-          .opacity(0.01)
-          .fontColor('#00000000')
-          .backgroundColor('#00000000')
-          .caretColor('#00000000')
-          .hitTestBehavior(HitTestMode.None)
-          .enterKeyType(EnterKeyType.Send)
-          .onChange((value: string) => {
-            if (value === IME_SENTINEL) {
-              return;
-            }
-            if (value.length === 0) {
-              this.termWrite('\x7f');
-            } else {
-              const inserted = value.startsWith(IME_SENTINEL) ? value.substring(1) : value;
-              for (const ch of inserted) {
-                if (ch.length === 1 && ch.charCodeAt(0) < 128) {
-                  this.sendKey(ch);
-                } else {
-                  this.termWrite(ch);
-                }
-              }
-            }
-            this.imeBuffer = IME_SENTINEL;
-          })
-          .onSubmit((enterKey: EnterKeyType, event: SubmitEvent) => {
-            event.keepEditableState();
-            this.termWrite('\r');
-          })
-
         XComponent({
           id: 'starshell_surface',
           type: XComponentType.SURFACE,
@@ -541,6 +514,40 @@ struct Index {
                 })
             )
           )
+
+        TextInput({ text: $$this.imeBuffer })
+          .id('ime_sink')
+          .width(1)
+          .height(1)
+          .position({ x: 0, y: 0 })
+          .opacity(0.01)
+          .fontColor('#00000000')
+          .backgroundColor('#00000000')
+          .caretColor('#00000000')
+          .hitTestBehavior(HitTestMode.None)
+          .enterKeyType(EnterKeyType.Send)
+          .onChange((value: string) => {
+            if (value === IME_SENTINEL) {
+              return;
+            }
+            if (value.length === 0) {
+              this.termWrite('\x7f');
+            } else {
+              const inserted = value.startsWith(IME_SENTINEL) ? value.substring(1) : value;
+              for (const ch of inserted) {
+                if (ch.length === 1 && ch.charCodeAt(0) < 128) {
+                  this.sendKey(ch);
+                } else {
+                  this.termWrite(ch);
+                }
+              }
+            }
+            this.imeBuffer = IME_SENTINEL;
+          })
+          .onSubmit((enterKey: EnterKeyType, event: SubmitEvent) => {
+            event.keepEditableState();
+            this.termWrite('\r');
+          })
 
         if (this.showNativeSelect) {
           Column() {

@@ -12,17 +12,6 @@ extern "C" {
 typedef struct starshell_session starshell_session_t;
 
 /**
- * Minimal Milestone 2 verification:
- * Forks a child process, redirects stdout/stderr to a pipe,
- * dlopen()s `so_path`, resolves `symbol_name`, invokes `int fn(int argc, char **argv)`,
- * and captures its output into `out_buf`.
- */
-int starshell_probe_fork_dlopen(const char *so_path,
-                                const char *symbol_name,
-                                char *out_buf,
-                                size_t out_cap);
-
-/**
  * Spawns an interactive terminal session backed by a SoftPTY socketpair.
  * Child calls setsid(), attaches stdin/stdout/stderr to the slave fd,
  * sets TERM=xterm-256color, LINES/COLUMNS, and invokes `symbol_name(argc, argv)`.
@@ -32,6 +21,17 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
                                              const char *const *argv,
                                              uint16_t cols,
                                              uint16_t rows);
+
+/**
+ * Spawns an interactive terminal session that runs a real guest ELF binary
+ * (e.g. the staged Ubuntu `/usr/bin/bash`) through the STARShell elfloader
+ * with the patched glibc + `libfs_shim_glibc.so`. Same SoftPTY/env setup as
+ * `starshell_session_spawn`, minus the recovery-only applet dispatch.
+ */
+starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
+                                                 const char *const *argv,
+                                                 uint16_t cols,
+                                                 uint16_t rows);
 
 /** Non-blocking read from SoftPTY master fd. Returns >0 bytes, 0 on EAGAIN, -1 on EOF/error. */
 ssize_t starshell_session_read(starshell_session_t *sess, uint8_t *buf, size_t cap);

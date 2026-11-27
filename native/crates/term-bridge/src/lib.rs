@@ -1,15 +1,18 @@
 //! `ohos-rs` N-API bridge & XComponent surface lifecycle host for StarShell.
 
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
-use core::ffi::{CStr, c_char, c_int};
+use core::ffi::{c_char, c_int};
 use std::ffi::CString;
 use napi_derive_ohos::napi;
-use napi_ohos::{Env, Result, bindgen_prelude::Object};
+use napi_ohos::bindgen_prelude::{FnArgs, Function, Object};
+use napi_ohos::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
+use napi_ohos::{Env, Result};
 use ohos_xcomponent_binding::{NativeXComponent, WindowRaw, XComponent, XComponentRaw};
-use term_render_vk::{CellInstance, KittyDrawQuad, VkRenderer, probe_vulkan_1_1};
+use term_render_vk::{CellInstance, KittyDrawQuad, VkRenderer};
 use term_text::TextEngine;
 use term_transport::{SessionDriver, SoftPtyDriver};
 use term_vt::{KittyImagePixels, VtTerminal, cell_flags};
@@ -65,12 +68,81 @@ fn bridge_error(message: impl Into<String>) -> napi_ohos::Error {
     napi_ohos::Error::from_reason(message)
 }
 
+/// Default app-private rootfs location (same path the procmgr children use).
+const DEFAULT_SYSROOT: &str = "/data/storage/el2/base/haps/entry/files/sysroot";
+
+/// Event kinds pushed to ArkTS through `set_event_sink`.
+const EVENT_SESSION_CHANGED: u32 = 1;
+const EVENT_RENDER_ERROR: u32 = 2;
+
 static STATE: Mutex<Option<AppState>> = Mutex::new(None);
-/// Incremented after every successfully presented frame; ArkTS polls it to request an ArkUI
-/// frame so the compositor picks up the freshly presented XComponent buffer.
-static PRESENT_SEQ: AtomicU64 = AtomicU64::new(0);
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 static RENDER_THREAD_ONCE: Once = Once::new();
+
+/// ArkTS event sink. State changes (session exit, renderer failure) are pushed
+/// through a threadsafe function so the UI never has to poll.
+type SessionEventSink =
+    ThreadsafeFunction<(u32, String), (), FnArgs<(u32, String)>, napi_ohos::Status, false, false, 0>;
+static EVENT_SINK: Mutex<Option<SessionEventSink>> = Mutex::new(None);
+
+fn notify_event(kind: u32, detail: &str) {
+    match EVENT_SINK.lock() {
+        Ok(sink) => match sink.as_ref() {
+            Some(tsfn) => {
+                let status =
+                    tsfn.call((kind, detail.to_string()), ThreadsafeFunctionCallMode::NonBlocking);
+                if !matches!(status, napi_ohos::Status::Ok) {
+                    shell_log!(LOG_WARN, "event sink call failed (kind={kind}): {status:?}");
+                }
+            }
+            None => shell_log!(LOG_INFO, "event sink not registered yet: {detail}"),
+        },
+        Err(_) => shell_log!(LOG_WARN, "event sink lock poisoned"),
+    }
+}
+
+/// Rootfs location (env override kept for tests/dev).
+fn sysroot_path() -> PathBuf {
+    std::env::var_os("STARSHELL_SYSROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SYSROOT))
+}
+
+/// Returns the staged Ubuntu bash once the rootfs runtime is ready on this device.
+fn rootfs_shell() -> Option<PathBuf> {
+    let sysroot = sysroot_path();
+    let bash = sysroot.join("usr/bin/bash");
+    let shim = sysroot.join("lib/libfs_shim_glibc.so");
+    (bash.is_file() && shim.is_file()).then_some(bash)
+}
+
+/// Spawns the default session: the real rootfs bash when the runtime is staged,
+/// otherwise the bundled mksh recovery shell. The applet path is recovery-only, so
+/// daily use is byte-identical with the M2 acceptance environment.
+fn spawn_shell(cols: u16, rows: u16) -> (Option<SoftPtyDriver>, Option<String>) {
+    let caps = unsafe { starshell_probe_caps() };
+    if caps.can_jit_rwx
+        && let Some(bash) = rootfs_shell()
+        && let Some(path) = bash.to_str()
+    {
+        match SoftPtyDriver::spawn_elf(path, &["bash", "-i"], cols, rows) {
+            Ok(driver) => {
+                shell_log!(LOG_INFO, "session: rootfs bash ({path})");
+                return (Some(driver), None);
+            }
+            Err(err) => shell_log!(LOG_WARN, "rootfs bash spawn failed: {err}"),
+        }
+    }
+    shell_log!(LOG_WARN, "session: recovery mksh (rootfs bash unavailable)");
+    match SoftPtyDriver::spawn("libmksh.so", "starshell_mksh_main", &["mksh", "-i"], cols, rows) {
+        Ok(driver) => (Some(driver), None),
+        Err(err) => {
+            let message = format!("initial shell spawn failed: {err}");
+            shell_log!(LOG_ERROR, "{message}");
+            (None, Some(message))
+        }
+    }
+}
 
 fn wake_render_thread() {
     let fd = WAKE_FD.load(Ordering::Acquire);
@@ -184,12 +256,6 @@ struct StarshellCaps {
 }
 
 unsafe extern "C" {
-    fn starshell_probe_fork_dlopen(
-        so_path: *const c_char,
-        symbol_name: *const c_char,
-        out_buf: *mut c_char,
-        out_cap: usize,
-    ) -> c_int;
     fn starshell_probe_caps() -> StarshellCaps;
 }
 
@@ -216,7 +282,6 @@ struct AppState {
     cursor_blink: bool,
     cursor_style: u8,
     last_blink: Instant,
-    selection: Option<((u16, u16), (u16, u16))>,
     force_render: bool,
     last_error: Option<String>,
 }
@@ -286,9 +351,9 @@ impl AppState {
             }
             if exited {
                 self.tabs[idx].dead = true;
-                if idx == self.active_tab {
-                    shell_log!(LOG_WARN, "active session {} exited", self.tabs[idx].id);
-                }
+                let tab_id = self.tabs[idx].id;
+                shell_log!(LOG_WARN, "session {tab_id} exited");
+                notify_event(EVENT_SESSION_CHANGED, &format!("session {tab_id} exited"));
             }
         }
     }
@@ -301,7 +366,6 @@ impl AppState {
         }
     }
     fn render_frame(&mut self, force: bool) -> bool {
-        let sel_norm = self.normalized_selection();
         let tab = &mut self.tabs[self.active_tab];
         let Some(renderer) = self.renderer.as_mut() else {
             return false;
@@ -310,8 +374,10 @@ impl AppState {
             return match renderer.render_if_dirty(&[], &[], None) {
                 Ok(rendered) => rendered,
                 Err(err) => {
-                    shell_log!(LOG_ERROR, "renderer present failed: {err}");
-                    self.last_error = Some(format!("renderer present failed: {err}"));
+                    let message = format!("renderer present failed: {err}");
+                    shell_log!(LOG_ERROR, "{message}");
+                    notify_event(EVENT_RENDER_ERROR, &message);
+                    self.last_error = Some(message);
                     false
                 }
             };
@@ -350,20 +416,7 @@ impl AppState {
                         )
                     };
 
-                    let in_sel = sel_norm.is_some_and(|((sc, sr), (ec, er))| {
-                        let pos = (r as u16, c as u16);
-                        pos >= (sr, sc) && pos <= (er, ec)
-                    });
-                    if in_sel {
-                        bg_instances.push(CellInstance {
-                            rect: [ndc_x, ndc_y, ndc_w, ndc_h],
-                            uv: [0.0; 4],
-                            fg: fg_u32,
-                            bg: 0xFF7C4C33,
-                            flags: 0,
-                            _pad: 0,
-                        });
-                    } else if has_bg {
+                    if has_bg {
                         bg_instances.push(CellInstance {
                             rect: [ndc_x, ndc_y, ndc_w, ndc_h],
                             uv: [0.0; 4],
@@ -477,8 +530,10 @@ impl AppState {
             match renderer.render_if_dirty(&bg_instances, &glyph_instances, atlas) {
                 Ok(rendered) => rendered,
                 Err(err) => {
-                    shell_log!(LOG_ERROR, "renderer submit failed: {err}");
-                    self.last_error = Some(format!("renderer submit failed: {err}"));
+                    let message = format!("renderer submit failed: {err}");
+                    shell_log!(LOG_ERROR, "{message}");
+                    notify_event(EVENT_RENDER_ERROR, &message);
+                    self.last_error = Some(message);
                     false
                 }
             }
@@ -534,8 +589,10 @@ impl AppState {
             match renderer.render_if_dirty_with_images(&bg_instances, &glyph_instances, atlas, &quads) {
                 Ok(rendered) => rendered,
                 Err(err) => {
-                    shell_log!(LOG_ERROR, "renderer submit failed: {err}");
-                    self.last_error = Some(format!("renderer submit failed: {err}"));
+                    let message = format!("renderer submit failed: {err}");
+                    shell_log!(LOG_ERROR, "{message}");
+                    notify_event(EVENT_RENDER_ERROR, &message);
+                    self.last_error = Some(message);
                     false
                 }
             }
@@ -543,79 +600,11 @@ impl AppState {
         if ok {
             self.text.mark_atlas_uploaded();
             self.tabs[self.active_tab].vt.clear_dirty_rows();
-            PRESENT_SEQ.fetch_add(1, Ordering::Release);
             true
         } else {
             false
         }
     }
-}
-
-/// Result returned by the Milestone 1 `ohos-rs` N-API boundary smoke test.
-#[napi(object)]
-pub struct SmokeTestReport {
-    pub ok: bool,
-    pub echo: String,
-    pub vt_cols: u32,
-    pub vt_rows: u32,
-    pub vt_dirty: bool,
-    pub font_faces: u32,
-    pub vulkan_api_major: u32,
-    pub vulkan_api_minor: u32,
-    pub ohos_surface_supported: bool,
-}
-
-/// Milestone 1 `ohos-rs` N-API boundary smoke test.
-#[napi]
-pub fn smoke_test(payload: String) -> SmokeTestReport {
-    let mut vt = VtTerminal::new(80, 24).expect("80x24 VT init");
-    vt.write_bytes(payload.as_bytes());
-    let text = TextEngine::new(None, ATLAS_SIZE);
-
-    let (vk_major, vk_minor, ohos_surface) = match probe_vulkan_1_1() {
-        Ok((ver, has_surf)) => ((ver >> 22) & 0x7F, (ver >> 12) & 0x3FF, has_surf),
-        Err(_) => (0, 0, false),
-    };
-
-    SmokeTestReport {
-        ok: true,
-        echo: format!("StarShell-Native:{payload}"),
-        vt_cols: vt.cols() as u32,
-        vt_rows: vt.rows() as u32,
-        vt_dirty: vt.has_dirty_rows(),
-        font_faces: text.loaded_face_count() as u32,
-        vulkan_api_major: vk_major,
-        vulkan_api_minor: vk_minor,
-        ohos_surface_supported: ohos_surface,
-    }
-}
-
-/// Milestone 2 minimal verification: `fork() + dlopen()` on a bundled `.so`.
-#[napi]
-pub fn probe_fork_dlopen() -> String {
-    let mut buf = [0u8; 512];
-    let rc = unsafe {
-        starshell_probe_fork_dlopen(
-            c"libstarshell_hello.so".as_ptr(),
-            c"starshell_applet_main".as_ptr(),
-            buf.as_mut_ptr().cast::<c_char>(),
-            buf.len(),
-        )
-    };
-    let output = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) }
-        .to_string_lossy()
-        .into_owned();
-    format!("rc={rc} | {output}")
-}
-
-/// Milestone 3 capability probe (`fork` / `exec` / `prctl('jit')`).
-#[napi]
-pub fn probe_caps() -> String {
-    let caps = unsafe { starshell_probe_caps() };
-    format!(
-        "fork={} exec={}({}) jit={}({})",
-        caps.can_fork, caps.can_exec, caps.exec_errno, caps.can_jit_rwx, caps.jit_errno
-    )
 }
 
 /// Writes UTF-8 input bytes (IME, virtual keys, commands) into the active SoftPTY.
@@ -736,102 +725,6 @@ pub fn get_cell_height() -> f64 {
     guard.as_ref().map(|s| s.cell_h_px as f64).unwrap_or(45.0)
 }
 
-impl AppState {
-    fn normalized_selection(&self) -> Option<((u16, u16), (u16, u16))> {
-        let (a, b) = self.selection?;
-        if (a.1, a.0) <= (b.1, b.0) {
-            Some((a, b))
-        } else {
-            Some((b, a))
-        }
-    }
-
-    fn norm_to_cell(&self, nx: f64, ny: f64) -> (u16, u16) {
-        let vt = &self.tabs[self.active_tab].vt;
-        let px_x = (nx as f32).clamp(0.0, 1.0) * (self.width as f32);
-        let px_y = (ny as f32).clamp(0.0, 1.0) * (self.height as f32);
-        let col = ((px_x - SIDE_PAD_PX) / self.cell_w_px.max(1.0))
-            .floor()
-            .clamp(0.0, vt.cols().saturating_sub(1) as f32) as u16;
-        let row = ((px_y - TOP_PAD_PX) / self.cell_h_px.max(1.0))
-            .floor()
-            .clamp(0.0, vt.rows().saturating_sub(1) as f32) as u16;
-        (col, row)
-    }
-}
-
-/// Sets selection range from normalized surface coordinates `[0, 1]`.
-#[napi]
-pub fn set_selection(nx0: f64, ny0: f64, nx1: f64, ny1: f64) -> Result<bool> {
-    let mut guard = STATE
-        .lock()
-        .map_err(|_| bridge_error("terminal state lock poisoned"))?;
-    let state = guard
-        .as_mut()
-        .ok_or_else(|| bridge_error("terminal surface is not ready"))?;
-    let start = state.norm_to_cell(nx0, ny0);
-    let end = state.norm_to_cell(nx1, ny1);
-    state.selection = Some((start, end));
-    let rendered = finish_mutation(state, true);
-    drop(guard);
-    wake_render_thread();
-    Ok(rendered)
-}
-
-/// Clears the active text selection.
-#[napi]
-pub fn clear_selection() -> Result<bool> {
-    let mut guard = STATE
-        .lock()
-        .map_err(|_| bridge_error("terminal state lock poisoned"))?;
-    let state = guard
-        .as_mut()
-        .ok_or_else(|| bridge_error("terminal surface is not ready"))?;
-    let cleared = state.selection.take().is_some();
-    let _ = finish_mutation(state, true);
-    drop(guard);
-    wake_render_thread();
-    Ok(cleared)
-}
-
-/// Extracts selected text from the viewport cells.
-#[napi]
-pub fn get_selected_text() -> String {
-    let Ok(guard) = STATE.lock() else {
-        return String::new();
-    };
-    let Some(state) = guard.as_ref() else {
-        return String::new();
-    };
-    let Some(((sc, sr), (ec, er))) = state.normalized_selection() else {
-        return String::new();
-    };
-    let vt = &state.tabs[state.active_tab].vt;
-    let cols = vt.cols();
-    let rows = vt.rows();
-    let cells = vt.cells();
-    let mut lines = Vec::new();
-    for r in sr..=er.min(rows.saturating_sub(1)) {
-        let c_start = if r == sr { sc } else { 0 };
-        let c_end = if r == er { ec } else { cols.saturating_sub(1) };
-        let mut line = String::new();
-        for c in c_start..=c_end.min(cols.saturating_sub(1)) {
-            let cell = cells[(r as usize) * (cols as usize) + (c as usize)];
-            if (cell.flags & cell_flags::WIDE_CONTINUATION) != 0 {
-                continue;
-            }
-            let cp = cell.codepoint;
-            if cp >= 0x20 && let Some(ch) = char::from_u32(cp) {
-                line.push(ch);
-            } else {
-                line.push(' ');
-            }
-        }
-        lines.push(line.trim_end().to_string());
-    }
-    lines.join("\n").trim_end().to_string()
-}
-
 /// Sets cursor style (`0 = block`, `1 = beam`, `2 = underline`).
 #[napi]
 pub fn set_cursor_style(style: i32) -> Result<bool> {
@@ -842,23 +735,6 @@ pub fn set_cursor_style(style: i32) -> Result<bool> {
         .as_mut()
         .ok_or_else(|| bridge_error("terminal surface is not ready"))?;
     state.cursor_style = style.clamp(0, 2) as u8;
-    state.cursor_visible = true;
-    let rendered = finish_mutation(state, true);
-    drop(guard);
-    wake_render_thread();
-    Ok(rendered)
-}
-
-/// Enables or disables 530ms cursor blink (when disabled, static screens trigger 0 GPU wakeups).
-#[napi]
-pub fn set_cursor_blink(enabled: bool) -> Result<bool> {
-    let mut guard = STATE
-        .lock()
-        .map_err(|_| bridge_error("terminal state lock poisoned"))?;
-    let state = guard
-        .as_mut()
-        .ok_or_else(|| bridge_error("terminal surface is not ready"))?;
-    state.cursor_blink = enabled;
     state.cursor_visible = true;
     let rendered = finish_mutation(state, true);
     drop(guard);
@@ -878,19 +754,6 @@ pub fn get_viewport_text() -> String {
     state.tabs[state.active_tab].vt.viewport_text()
 }
 
-/// Extracts the command output block around normalized Y `[0, 1]`.
-#[napi]
-pub fn get_command_block_at(ny: f64) -> String {
-    let Ok(guard) = STATE.lock() else {
-        return String::new();
-    };
-    let Some(state) = guard.as_ref() else {
-        return String::new();
-    };
-    let (_, row) = state.norm_to_cell(0.0, ny);
-    state.tabs[state.active_tab].vt.get_command_block_at(row)
-}
-
 /// Resets terminal screen and sends a fresh prompt newline.
 #[napi]
 pub fn reset_terminal() -> Result<bool> {
@@ -900,7 +763,6 @@ pub fn reset_terminal() -> Result<bool> {
     let state = guard
         .as_mut()
         .ok_or_else(|| bridge_error("terminal surface is not ready"))?;
-    state.selection = None;
     let idx = state.active_tab;
     {
         let tab = state
@@ -938,8 +800,10 @@ pub fn create_tab() -> Result<u32> {
     let mut vt = VtTerminal::new(cols, rows)
         .map_err(|err| bridge_error(format!("vt init failed: {err}")))?;
     vt.write_bytes(format!("\x1b[38;2;125;207;255mStarShell Tab #{id}\x1b[0m\r\n").as_bytes());
-    let driver = SoftPtyDriver::spawn("libmksh.so", "starshell_mksh_main", &["mksh", "-i"], cols, rows)
-        .map_err(|err| bridge_error(format!("failed to spawn session: {err}")))?;
+    let (driver, spawn_error) = spawn_shell(cols, rows);
+    let driver = driver.ok_or_else(|| {
+        bridge_error(spawn_error.unwrap_or_else(|| "failed to spawn session".to_string()))
+    })?;
     shell_log!(LOG_INFO, "session spawned id={id} cols={cols} rows={rows}");
     state.next_tab_id += 1;
     state.tabs.push(TabSession {
@@ -949,7 +813,6 @@ pub fn create_tab() -> Result<u32> {
         dead: false,
     });
     state.active_tab = state.tabs.len() - 1;
-    state.selection = None;
     let _ = finish_mutation(state, true);
     drop(guard);
     wake_render_thread();
@@ -969,7 +832,6 @@ pub fn switch_tab(tab_id: u32) -> Result<bool> {
         return Err(bridge_error(format!("session {tab_id} not found")));
     };
     state.active_tab = idx;
-    state.selection = None;
     state.recompute_grid();
     let rendered = finish_mutation(state, true);
     drop(guard);
@@ -997,7 +859,6 @@ pub fn close_tab(tab_id: u32) -> Result<u32> {
     shell_log!(LOG_INFO, "closing session {} remaining={}", removed.id, state.tabs.len());
     drop(removed);
     state.active_tab = state.tabs.iter().position(|tab| tab.id == active_id).unwrap_or(0);
-    state.selection = None;
     state.recompute_grid();
     let _ = finish_mutation(state, true);
     let next_active = state.tabs[state.active_tab].id;
@@ -1022,211 +883,6 @@ pub fn set_font_scale(scale: f64) -> Result<bool> {
     drop(guard);
     wake_render_thread();
     Ok(rendered)
-}
-
-/// Kept for compatibility: requests one render pass without blocking the caller.
-#[napi]
-pub fn tick_render() -> Result<bool> {
-    let mut guard = STATE
-        .lock()
-        .map_err(|_| bridge_error("terminal state lock poisoned"))?;
-    let Some(state) = guard.as_mut() else {
-        return Ok(false);
-    };
-    state.force_render = true;
-    drop(guard);
-    wake_render_thread();
-    Ok(true)
-}
-
-/// Materialize sidecar symlinks whose target is a regular file: the dynamic loader
-/// opens libraries with raw syscalls and never sees `.starshell_sym` sidecars.
-fn materialize_sidecar_links(dest: &str) {
-    let root = std::path::Path::new(dest);
-    for _pass in 0..4 {
-        let mut sidecars = Vec::new();
-        collect_sidecars(root, &mut sidecars);
-        let mut changed = 0usize;
-        for sidecar in sidecars {
-            let Some(real) = sidecar.file_name().and_then(|n| n.to_str()).map(|n| n.trim_end_matches(".starshell_sym")) else { continue };
-            let real_path = sidecar.with_file_name(real);
-            let link_text = std::fs::read_to_string(&sidecar).unwrap_or_default();
-            let Some(target) = link_text.strip_prefix("STARSHELL_SYM:") else { continue };
-            let target = target.trim();
-            if target.is_empty() { continue; }
-            let resolved = if target.starts_with('/') {
-                root.join(target.trim_start_matches('/'))
-            } else {
-                sidecar.parent().unwrap_or(root).join(target)
-            };
-            let Some(resolved) = normalize_lexical(&resolved) else { continue };
-            if !resolved.is_file() { continue; }
-            let _ = std::fs::remove_file(&real_path);
-            let ok = std::fs::hard_link(&resolved, &real_path).is_ok()
-                || std::fs::copy(&resolved, &real_path).is_ok();
-            if ok {
-                let _ = std::fs::remove_file(&sidecar);
-                changed += 1;
-            }
-        }
-        if changed == 0 { break; }
-    }
-}
-
-fn collect_sidecars(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_sidecars(&path, out);
-        } else if path.file_name().and_then(|n| n.to_str()).map(|n| n.ends_with(".starshell_sym")).unwrap_or(false) {
-            out.push(path);
-        }
-    }
-}
-
-fn normalize_lexical(path: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut out = std::path::PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            std::path::Component::ParentDir => { out.pop(); }
-            std::path::Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    Some(out)
-}
-
-fn build_ca_bundle(dest: &str) {
-    let ca_root = std::path::Path::new(dest).join("usr/share/ca-certificates");
-    if !ca_root.is_dir() {
-        return;
-    }
-    let out = std::path::Path::new(dest).join("etc/ssl/certs/ca-certificates.crt");
-    let mut certs = Vec::new();
-    collect_certs(&ca_root, &mut certs);
-    certs.sort();
-    let mut bundle = String::new();
-    for path in certs {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if !text.contains("BEGIN CERTIFICATE") {
-            continue;
-        }
-        bundle.push_str(&text);
-        if !bundle.ends_with('\n') {
-            bundle.push('\n');
-        }
-    }
-    if bundle.is_empty() {
-        return;
-    }
-    if let Some(parent) = out.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(err) = std::fs::write(&out, bundle) {
-        log_message(LOG_INFO, &format!("ca bundle write failed: {err}"));
-    }
-}
-
-fn collect_certs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_certs(&path, out);
-        } else if path.extension().map(|ext| ext == "crt").unwrap_or(false) {
-            out.push(path);
-        }
-    }
-}
-
-fn ensure_etc_line(dest: &str, relative: &str, line: &str) {
-    let path = std::path::Path::new(dest).join(relative);
-    let current = std::fs::read_to_string(&path).unwrap_or_default();
-    let name = line.split(':').next().unwrap_or("");
-    if current.lines().any(|existing| existing.split(':').next() == Some(name)) {
-        return;
-    }
-    let mut updated = current;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    updated.push_str(line);
-    updated.push('\n');
-    if let Err(err) = std::fs::write(&path, updated) {
-        log_message(LOG_INFO, &format!("ensure_etc_line {relative}: {err}"));
-    }
-}
-
-/// Creates the writable runtime directories (apt/dpkg state, logs) inside the staged sysroot.
-/// Called on every launch so package management works even after a fresh install.
-#[napi]
-pub fn prepare_runtime(dest: String) -> bool {
-    let dirs = [
-        "var", "var/lib", "var/lib/apt", "var/lib/apt/lists", "var/lib/apt/lists/partial",
-        "var/cache", "var/cache/apt", "var/cache/apt/archives",
-        "var/cache/apt/archives/partial", "var/lib/dpkg", "var/lib/dpkg/updates",
-        "var/log", "var/log/apt", "var/tmp", "tmp",
-        "usr/share/man/man1", "usr/share/man/man2", "usr/share/man/man3", "usr/share/man/man4",
-        "usr/share/man/man5", "usr/share/man/man6", "usr/share/man/man7", "usr/share/man/man8",
-        "usr/share/man/man9", "usr/share/doc", "usr/share/info", "etc/alternatives",
-    ];
-    let mut ok = true;
-    for dir in dirs {
-        let path = std::path::Path::new(&dest).join(dir);
-        if let Err(err) = std::fs::create_dir_all(&path) {
-            log_message(LOG_INFO, &format!("prepare_runtime {path:?}: {err}"));
-            ok = false;
-        }
-    }
-    // dpkg-preconfigure (debconf hook) feeds package lists to dpkg over stdin, which is not
-    // reliable under the emulated tty; debconf is not needed for the CLI environment.
-    let debconf_hook = std::path::Path::new(&dest).join("etc/apt/apt.conf.d/70debconf");
-    if debconf_hook.exists() {
-        let _ = std::fs::remove_file(&debconf_hook);
-    }
-    // apt defaults for a phone terminal: no recommends/suggests (avoids X11 chains).
-    let apt_conf_dir = std::path::Path::new(&dest).join("etc/apt/apt.conf.d");
-    if apt_conf_dir.is_dir() {
-        let _ = std::fs::write(
-            apt_conf_dir.join("99starshell"),
-        "APT::Install-Recommends \"false\";\nAPT::Install-Suggests \"false\";\n",
-        );
-    }
-    // Pre-seed groups/users that maintainer scripts would create via audit-backed tools
-    // (groupadd/useradd abort in the sandbox because the audit netlink is unavailable).
-    materialize_sidecar_links(&dest);
-    build_ca_bundle(&dest);
-    ensure_etc_line(&dest, "etc/group", "_ssh:x:100:");
-    ensure_etc_line(&dest, "etc/group", "_apt:x:42:");
-    ensure_etc_line(
-        &dest,
-        "etc/passwd",
-        "_apt:x:42:42:apt sandbox:/nonexistent:/usr/sbin/nologin",
-    );
-    log_message(LOG_INFO, &format!("prepare_runtime {dest} ok={ok}"));
-    ok
-}
-
-/// DEV-ONLY: remove the staged sysroot so the next launch re-extracts it from the rawfile.
-#[napi]
-pub fn reset_sysroot(dest: String) -> bool {
-    let path = std::path::Path::new(&dest);
-    if !path.exists() {
-        return true;
-    }
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => {
-            log_message(LOG_INFO, &format!("reset_sysroot {dest}"));
-            true
-        }
-        Err(err) => {
-            log_message(LOG_ERROR, &format!("reset_sysroot {dest}: {err}"));
-            false
-        }
-    }
 }
 
 static ROOTFS_STAGE_STATE: AtomicU32 = AtomicU32::new(0);
@@ -1441,6 +1097,27 @@ pub struct TabInfo {
     pub alive: bool,
 }
 
+/// Registers the ArkTS event sink used to push session/renderer changes.
+/// Replaces any previously registered sink; pass the same callback shape as
+/// `(kind: number, detail: string) => void`.
+#[napi]
+pub fn set_event_sink(callback: Function<'_, (u32, String), ()>) -> Result<bool> {
+    let sink = callback
+        .build_threadsafe_function::<(u32, String)>()
+        .build_callback::<FnArgs<(u32, String)>, _>(|ctx| {
+            Ok(FnArgs { data: (ctx.value.0, ctx.value.1) })
+        })
+        .map_err(|err| bridge_error(format!("event sink registration failed: {err}")))?;
+    match EVENT_SINK.lock() {
+        Ok(mut slot) => {
+            *slot = Some(sink);
+            shell_log!(LOG_INFO, "event sink registered");
+            Ok(true)
+        }
+        Err(_) => Err(bridge_error("event sink lock poisoned")),
+    }
+}
+
 /// Returns a snapshot of all sessions so ArkTS never keeps a divergent tab list.
 #[napi]
 pub fn list_tabs() -> Vec<TabInfo> {
@@ -1497,15 +1174,15 @@ pub fn bridge_status() -> BridgeStatus {
     }
 }
 
+/// Applies a state mutation: drains pending PTY output and requests one frame.
+///
+/// Rendering and presentation belong exclusively to the `starshell-render` thread;
+/// callers only mark dirty and wake it. No N-API call ever blocks on a Vulkan
+/// fence/acquire/present (or on the compositor) from the ArkTS UI thread.
 fn finish_mutation(state: &mut AppState, force: bool) -> bool {
     state.pump_all_tabs();
-    let rendered = if state.renderer.is_some() {
-        state.render_frame(force)
-    } else {
-        false
-    };
-    state.force_render = false;
-    rendered
+    state.force_render |= force;
+    state.renderer.is_some()
 }
 
 fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Result<AppState> {
@@ -1516,37 +1193,34 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
 
     let caps = unsafe { starshell_probe_caps() };
     let route = if caps.can_jit_rwx { "elfloader(prctl-rwx)" } else { "qemu-user(TCI)" };
+    let shell_label = if caps.can_jit_rwx && rootfs_shell().is_some() {
+        "ubuntu bash"
+    } else {
+        "recovery mksh"
+    };
     shell_log!(
         LOG_INFO,
-        "caps: fork={} exec={} (errno={}) jit={} (errno={}) route={}",
+        "caps: fork={} exec={} (errno={}) jit={} (errno={}) route={} shell={}",
         caps.can_fork,
         caps.can_exec,
         caps.exec_errno,
         caps.can_jit_rwx,
         caps.jit_errno,
-        route
+        route,
+        shell_label
     );
 
     let mut vt = VtTerminal::new(cols, rows).map_err(|err| bridge_error(format!("vt init failed: {err}")))?;
     let banner = format!(
-        "\x1b[1;38;2;125;207;255mStarShell\x1b[0m \x1b[38;2;158;206;106mmksh\x1b[0m | caps: fork={} exec={} jit={} (err={}) -> {}\r\n",
+        "\x1b[1;38;2;125;207;255mStarShell\x1b[0m \x1b[38;2;158;206;106m{shell_label}\x1b[0m | caps: fork={} exec={} jit={} (err={}) -> {}\r\n",
         caps.can_fork, caps.can_exec, caps.can_jit_rwx, caps.jit_errno, route
     );
     vt.write_bytes(banner.as_bytes());
 
-    let mut last_error = None;
-    let driver = match SoftPtyDriver::spawn("libmksh.so", "starshell_mksh_main", &["mksh", "-i"], cols, rows) {
-        Ok(driver) => {
-            shell_log!(LOG_INFO, "initial session spawned cols={cols} rows={rows}");
-            Some(driver)
-        }
-        Err(err) => {
-            let message = format!("initial shell spawn failed: {err}");
-            shell_log!(LOG_ERROR, "{message}");
-            last_error = Some(message);
-            None
-        }
-    };
+    let (driver, last_error) = spawn_shell(cols, rows);
+    if driver.is_some() {
+        shell_log!(LOG_INFO, "initial session spawned cols={cols} rows={rows} shell={shell_label}");
+    }
 
     Ok(AppState {
         tabs: vec![TabSession {
@@ -1569,7 +1243,6 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         cursor_blink: true,
         cursor_style: 0,
         last_blink: Instant::now(),
-        selection: None,
         force_render: true,
         last_error,
     })
@@ -1591,6 +1264,7 @@ fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
         Err(err) => {
             let message = format!("vulkan renderer init failed: {err}");
             shell_log!(LOG_ERROR, "{message}");
+            notify_event(EVENT_RENDER_ERROR, &message);
             (None, Some(message))
         }
     };
@@ -1603,7 +1277,6 @@ fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
             state.renderer = renderer;
             state.width = width;
             state.height = height;
-            state.selection = None;
             state.cursor_visible = true;
             state.text.reset_atlas();
             state.recompute_grid();
@@ -1623,6 +1296,7 @@ fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
             let mut state = initial_state(width, height, renderer)?;
             let _ = finish_mutation(&mut state, true);
             *guard = Some(state);
+            notify_event(EVENT_SESSION_CHANGED, "initial session ready");
         }
     }
     drop(guard);
@@ -1654,6 +1328,7 @@ fn on_surface_changed(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
         }
         if let Some(message) = resize_error {
             shell_log!(LOG_ERROR, "{message}");
+            notify_event(EVENT_RENDER_ERROR, &message);
             state.last_error = Some(message);
             state.renderer = None;
         }
@@ -1682,7 +1357,15 @@ fn on_surface_destroyed(_xcomponent: XComponentRaw, _win: WindowRaw) -> Result<(
     Ok(())
 }
 
+/// True once ArkUI has loaded the library as the XComponent native library and the
+/// surface callbacks are registered.
+static XCOMPONENT_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Registers XComponent surface callbacks when loaded as an XComponent native library.
+///
+/// The same `.so` is also loaded through the ArkTS `import` path, where the
+/// `__NATIVE_XCOMPONENT_OBJ__` property does not exist yet. That first load is
+/// expected to fail and is only a warning; the XComponent load binds for real.
 #[napi(module_exports)]
 pub fn init_xcomponent(exports: Object<'_>, env: Env) -> Result<()> {
     match XComponent::init(env, exports) {
@@ -1692,10 +1375,17 @@ pub fn init_xcomponent(exports: Object<'_>, env: Env) -> Result<()> {
             xcomponent.on_surface_destroyed(on_surface_destroyed);
             if let Err(err) = xcomponent.register_callback() {
                 shell_log!(LOG_ERROR, "xcomponent callback registration failed: {err}");
+            } else {
+                XCOMPONENT_READY.store(true, Ordering::Release);
+                shell_log!(LOG_INFO, "xcomponent callbacks registered");
             }
         }
         Err(err) => {
-            shell_log!(LOG_ERROR, "xcomponent init failed: {err}");
+            if XCOMPONENT_READY.load(Ordering::Acquire) {
+                shell_log!(LOG_ERROR, "xcomponent init failed: {err}");
+            } else {
+                shell_log!(LOG_WARN, "xcomponent object unavailable on N-API import path: {err}");
+            }
         }
     }
     Ok(())

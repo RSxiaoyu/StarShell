@@ -60,14 +60,16 @@ static int is_toybox_cmd(const char *cmd) {
 __attribute__((visibility("default")))
 int execve(const char *pathname, char *const argv[], char *const envp[]) {
     const char *cmd = base_name(pathname);
-    if (strcmp(cmd, "apt") == 0 || strcmp(cmd, "apt-get") == 0) {
-        dispatch_so("libapt.so", "starshell_apt_main", argv);
-    }
-    if (strcmp(cmd, "ssh") == 0 || strcmp(cmd, "dbclient") == 0) {
-        dispatch_so("libsshcore.so", "starshell_ssh_main", argv);
-    }
-    if (is_toybox_cmd(cmd)) {
-        dispatch_so("libtoybox.so", "starshell_toybox_main", argv);
+    /* Recovery shell only: the bundled applets exist for the no-rootfs fallback.
+       The normal session runs the real rootfs bash, so nothing here may shadow
+       rootfs binaries (apt/ssh/ls/... all resolve to the guest rootfs). */
+    if (getenv("STARSHELL_RECOVERY")) {
+        if (strcmp(cmd, "ssh") == 0 || strcmp(cmd, "dbclient") == 0) {
+            dispatch_so("libsshcore.so", "starshell_ssh_main", argv);
+        }
+        if (is_toybox_cmd(cmd)) {
+            dispatch_so("libtoybox.so", "starshell_toybox_main", argv);
+        }
     }
 
     /* Route guest ELF binaries (e.g. Ubuntu arm64 binaries in sysroot) via qemu-user (TCI) */

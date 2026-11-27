@@ -39,6 +39,12 @@ unsafe extern "C" {
         cols: u16,
         rows: u16,
     ) -> *mut c_void;
+    fn starshell_session_spawn_elf(
+        elf_path: *const c_char,
+        argv: *const *const c_char,
+        cols: u16,
+        rows: u16,
+    ) -> *mut c_void;
     fn starshell_session_read(sess: *mut c_void, buf: *mut u8, cap: usize) -> isize;
     fn starshell_session_write(sess: *mut c_void, buf: *const u8, len: usize) -> isize;
     fn starshell_session_resize(sess: *mut c_void, cols: u16, rows: u16) -> c_int;
@@ -94,6 +100,43 @@ impl SoftPtyDriver {
         if raw.is_null() {
             return Err(TransportError::SpawnFailed(format!(
                 "fork/socketpair failed for {so_name}:{symbol_name}"
+            )));
+        }
+        Ok(Self { raw })
+    }
+
+    /// Spawns a staged guest ELF (e.g. the rootfs `/usr/bin/bash`) through the
+    /// elfloader + patched glibc, keeping the same SoftPTY / env setup.
+    pub fn spawn_elf(
+        elf_path: &str,
+        args: &[&str],
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, TransportError> {
+        let c_path =
+            CString::new(elf_path).map_err(|e| TransportError::SpawnFailed(e.to_string()))?;
+        let c_args: Vec<CString> = args
+            .iter()
+            .filter_map(|s| CString::new(*s).ok())
+            .collect();
+        let mut ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(core::ptr::null());
+
+        let raw = unsafe {
+            starshell_session_spawn_elf(
+                c_path.as_ptr(),
+                if args.is_empty() {
+                    core::ptr::null()
+                } else {
+                    ptrs.as_ptr()
+                },
+                cols,
+                rows,
+            )
+        };
+        if raw.is_null() {
+            return Err(TransportError::SpawnFailed(format!(
+                "fork/elfload failed for {elf_path}"
             )));
         }
         Ok(Self { raw })

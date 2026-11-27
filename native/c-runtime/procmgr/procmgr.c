@@ -15,6 +15,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../elfloader/elfloader.h"
+
+#define STARSHELL_FILES_DIR "/data/storage/el2/base/haps/entry/files"
+#define STARSHELL_SYSROOT_DIR STARSHELL_FILES_DIR "/sysroot"
+
 static void ensure_sysroot_applets(void) {
     const char *base = "/data/storage/el2/base/haps/entry/files/sysroot";
     const char *bin_dir = "/data/storage/el2/base/haps/entry/files/sysroot/bin";
@@ -102,84 +107,89 @@ struct starshell_session {
     char winsize_file[128];
 };
 
-int starshell_probe_fork_dlopen(const char *so_path,
-                                const char *symbol_name,
-                                char *out_buf,
-                                size_t out_cap) {
-    if (!so_path || !symbol_name || !out_buf || out_cap == 0) {
-        return -EINVAL;
+/* Shared child-process setup for every session backend: detach, wire stdio to
+   the SoftPTY socketpair, prepare the sysroot and export the guest environment.
+   `shell_path` is what `SHELL` points at (recovery mksh or the rootfs bash). */
+static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
+                                const char *ws_file, const char *shell_path) {
+    setsid();
+
+    if (dup2(master_fd, STDIN_FILENO) < 0 ||
+        dup2(master_fd, STDOUT_FILENO) < 0 ||
+        dup2(master_fd, STDERR_FILENO) < 0) {
+        _exit(120);
+    }
+    if (master_fd > STDERR_FILENO) {
+        close(master_fd);
     }
 
-    int pipefd[2];
-    if (pipe(pipefd) != 0) {
-        return -errno;
+    ensure_sysroot_applets();
+    (void)chdir(STARSHELL_FILES_DIR "/home");
+
+    setenv("TERM", "xterm-256color", 1);
+    setenv("COLORTERM", "truecolor", 1);
+    setenv("TERMINFO_DIRS", STARSHELL_SYSROOT_DIR "/lib/terminfo:" STARSHELL_SYSROOT_DIR "/usr/share/terminfo", 1);
+    setenv("STARSHELL_SYSROOT", STARSHELL_SYSROOT_DIR, 1);
+    setenv("SHELL", shell_path, 1);
+    setenv("HOME", STARSHELL_FILES_DIR "/home", 1);
+    setenv("PWD", STARSHELL_FILES_DIR "/home", 1);
+    setenv("TMPDIR", STARSHELL_FILES_DIR "/tmp", 1);
+    setenv("TMUX_TMPDIR", STARSHELL_FILES_DIR "/tmp", 1);
+    setenv("LOCPATH", STARSHELL_SYSROOT_DIR "/usr/lib/locale", 1);
+    setenv("LANG", "C.UTF-8", 1);
+    setenv("GIT_EXEC_PATH", STARSHELL_SYSROOT_DIR "/usr/lib/git-core", 1);
+    setenv("GIT_TEMPLATE_DIR", STARSHELL_SYSROOT_DIR "/usr/share/git-core/templates", 1);
+    setenv("GIT_SSL_CAINFO", STARSHELL_SYSROOT_DIR "/etc/ssl/certs/ca-certificates.crt", 1);
+    setenv("CURL_CA_BUNDLE", STARSHELL_SYSROOT_DIR "/etc/ssl/certs/ca-certificates.crt", 1);
+    setenv("DPKG_PAGER", "cat", 1);
+    setenv("STARSHELL_FAKE_ROOT", "1", 1);
+    setenv("PATH",
+           STARSHELL_SYSROOT_DIR "/usr/bin:"
+           STARSHELL_SYSROOT_DIR "/bin:"
+           STARSHELL_SYSROOT_DIR "/usr/sbin:"
+           STARSHELL_SYSROOT_DIR "/sbin",
+           1);
+    char cols_buf[16], rows_buf[16];
+    snprintf(cols_buf, sizeof(cols_buf), "%u", (unsigned)cols);
+    snprintf(rows_buf, sizeof(rows_buf), "%u", (unsigned)rows);
+    setenv("COLUMNS", cols_buf, 1);
+    setenv("LINES", rows_buf, 1);
+    setenv("STARSHELL_WINSIZE_FILE", ws_file, 1);
+}
+
+/* Creates the shared winsize side-channel file consumed by the TTY shim's TIOCGWINSZ. */
+static void make_winsize_file(char *out, size_t cap, uint16_t cols, uint16_t rows) {
+    static unsigned int ws_seq = 0;
+    snprintf(out, cap, STARSHELL_FILES_DIR "/tmp/starshell_ws_%d_%u", (int)getpid(), ++ws_seq);
+    int wfd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (wfd >= 0) {
+        uint16_t dims[2] = {cols, rows};
+        (void)write(wfd, dims, sizeof(dims));
+        close(wfd);
+    }
+}
+
+/* Parent side: make the master fd pollable and wrap it in a session handle. */
+static starshell_session_t *session_parent_adopt(int master_fd, pid_t pid, uint16_t cols,
+                                                 uint16_t rows, const char *ws_file) {
+    int flags = fcntl(master_fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
     }
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        int err = errno;
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return -err;
+    starshell_session_t *sess = calloc(1, sizeof(*sess));
+    if (!sess) {
+        close(master_fd);
+        kill(-pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return NULL;
     }
-
-    if (pid == 0) {
-        close(pipefd[0]);
-        if (dup2(pipefd[1], STDOUT_FILENO) < 0 || dup2(pipefd[1], STDERR_FILENO) < 0) {
-            _exit(120);
-        }
-        close(pipefd[1]);
-
-        void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
-        if (!handle) {
-            const char *dl_err = dlerror();
-            dprintf(STDOUT_FILENO, "dlopen_err:%s", dl_err ? dl_err : "unknown");
-            _exit(121);
-        }
-
-        dlerror();
-        starshell_entry_fn entry = (starshell_entry_fn)dlsym(handle, symbol_name);
-        if (!entry) {
-            const char *dl_err = dlerror();
-            dprintf(STDOUT_FILENO, "dlsym_err:%s", dl_err ? dl_err : "unknown");
-            dlclose(handle);
-            _exit(122);
-        }
-
-        char arg0[] = "starshell_hello";
-        char arg1[] = "fork-dlopen-ok";
-        char *argv[] = {arg0, arg1, NULL};
-        int rc = entry(2, argv);
-        fflush(NULL);
-        _exit(rc);
-    }
-
-    close(pipefd[1]);
-    size_t total = 0;
-    while (total + 1 < out_cap) {
-        ssize_t n = read(pipefd[0], out_buf + total, out_cap - 1 - total);
-        if (n > 0) {
-            total += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-    out_buf[total] = '\0';
-    close(pipefd[0]);
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            return -errno;
-        }
-    }
-
-    if (WIFEXITED(status)) {
-        return WEXITSTATUS(status);
-    }
-    return -ECHILD;
+    sess->master_fd = master_fd;
+    sess->child_pid = pid;
+    sess->cols = cols;
+    sess->rows = rows;
+    snprintf(sess->winsize_file, sizeof(sess->winsize_file), "%s", ws_file);
+    return sess;
 }
 
 starshell_session_t *starshell_session_spawn(const char *so_path,
@@ -197,18 +207,7 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
     }
 
     char ws_file[128];
-    static unsigned int ws_seq = 0;
-    snprintf(ws_file, sizeof(ws_file),
-             "/data/storage/el2/base/haps/entry/files/tmp/starshell_ws_%d_%u",
-             (int)getpid(), ++ws_seq);
-    {
-        int wfd = open(ws_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (wfd >= 0) {
-            uint16_t dims[2] = {cols, rows};
-            (void)write(wfd, dims, sizeof(dims));
-            close(wfd);
-        }
-    }
+    make_winsize_file(ws_file, sizeof(ws_file), cols, rows);
 
     int argc = 0;
     if (argv) {
@@ -226,52 +225,9 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
 
     if (pid == 0) {
         close(sv[0]);
-        setsid();
-
-        if (dup2(sv[1], STDIN_FILENO) < 0 ||
-            dup2(sv[1], STDOUT_FILENO) < 0 ||
-            dup2(sv[1], STDERR_FILENO) < 0) {
-            _exit(120);
-        }
-        if (sv[1] > STDERR_FILENO) {
-            close(sv[1]);
-        }
-
-        ensure_sysroot_applets();
-        (void)chdir("/data/storage/el2/base/haps/entry/files/home");
-
-        setenv("TERM", "xterm-256color", 1);
-        setenv("COLORTERM", "truecolor", 1);
-        setenv("TERMINFO_DIRS",
-               "/data/storage/el2/base/haps/entry/files/sysroot/lib/terminfo:/data/storage/el2/base/haps/entry/files/sysroot/usr/share/terminfo",
-               1);
-        setenv("STARSHELL_SYSROOT", "/data/storage/el2/base/haps/entry/files/sysroot", 1);
-        setenv("SHELL", "/data/storage/el2/base/haps/entry/files/sysroot/bin/sh", 1);
-        chmod("/data/storage/el2/base/haps/entry/files/sysroot/bin/sh", 0755);
-        setenv("HOME", "/data/storage/el2/base/haps/entry/files/home", 1);
-        setenv("PWD", "/data/storage/el2/base/haps/entry/files/home", 1);
-        setenv("TMPDIR", "/data/storage/el2/base/haps/entry/files/tmp", 1);
-        setenv("TMUX_TMPDIR", "/data/storage/el2/base/haps/entry/files/tmp", 1);
-        setenv("LOCPATH", "/data/storage/el2/base/haps/entry/files/sysroot/usr/lib/locale", 1);
-        setenv("LANG", "C.UTF-8", 1);
-        setenv("GIT_EXEC_PATH", "/data/storage/el2/base/haps/entry/files/sysroot/usr/lib/git-core", 1);
-        setenv("GIT_TEMPLATE_DIR", "/data/storage/el2/base/haps/entry/files/sysroot/usr/share/git-core/templates", 1);
-        setenv("GIT_SSL_CAINFO", "/data/storage/el2/base/haps/entry/files/sysroot/etc/ssl/certs/ca-certificates.crt", 1);
-        setenv("CURL_CA_BUNDLE", "/data/storage/el2/base/haps/entry/files/sysroot/etc/ssl/certs/ca-certificates.crt", 1);
-        setenv("DPKG_PAGER", "cat", 1);
-        setenv("STARSHELL_FAKE_ROOT", "1", 1);
-        setenv("PATH",
-               "/data/storage/el2/base/haps/entry/files/sysroot/usr/bin:"
-               "/data/storage/el2/base/haps/entry/files/sysroot/bin:"
-               "/data/storage/el2/base/haps/entry/files/sysroot/usr/sbin:"
-               "/data/storage/el2/base/haps/entry/files/sysroot/sbin",
-               1);
-        char cols_buf[16], rows_buf[16];
-        snprintf(cols_buf, sizeof(cols_buf), "%u", (unsigned)cols);
-        snprintf(rows_buf, sizeof(rows_buf), "%u", (unsigned)rows);
-        setenv("COLUMNS", cols_buf, 1);
-        setenv("LINES", rows_buf, 1);
-        setenv("STARSHELL_WINSIZE_FILE", ws_file, 1);
+        session_child_setup(sv[1], cols, rows, ws_file, STARSHELL_SYSROOT_DIR "/bin/sh");
+        chmod(STARSHELL_SYSROOT_DIR "/bin/sh", 0755);
+        setenv("STARSHELL_RECOVERY", "1", 1);
 
         void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
@@ -293,24 +249,61 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
     }
 
     close(sv[1]);
-    int flags = fcntl(sv[0], F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(sv[0], F_SETFL, flags | O_NONBLOCK);
-    }
+    return session_parent_adopt(sv[0], pid, cols, rows, ws_file);
+}
 
-    starshell_session_t *sess = calloc(1, sizeof(*sess));
-    if (!sess) {
-        close(sv[0]);
-        kill(-pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
+                                                 const char *const *argv,
+                                                 uint16_t cols,
+                                                 uint16_t rows) {
+    if (!elf_path || !*elf_path) {
         return NULL;
     }
-    sess->master_fd = sv[0];
-    sess->child_pid = pid;
-    sess->cols = cols;
-    sess->rows = rows;
-    snprintf(sess->winsize_file, sizeof(sess->winsize_file), "%s", ws_file);
-    return sess;
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        return NULL;
+    }
+
+    char ws_file[128];
+    make_winsize_file(ws_file, sizeof(ws_file), cols, rows);
+
+    int argc = 0;
+    if (argv) {
+        while (argv[argc]) {
+            argc++;
+        }
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return NULL;
+    }
+
+    if (pid == 0) {
+        close(sv[0]);
+        session_child_setup(sv[1], cols, rows, ws_file, elf_path);
+        /* Guest rootfs binaries load through the patched glibc + fs shim. */
+        setenv("LD_LIBRARY_PATH",
+               STARSHELL_SYSROOT_DIR "/lib:"
+               STARSHELL_SYSROOT_DIR "/lib/aarch64-linux-gnu:"
+               STARSHELL_SYSROOT_DIR "/usr/lib:"
+               STARSHELL_SYSROOT_DIR "/usr/lib/aarch64-linux-gnu",
+               1);
+        setenv("LD_PRELOAD", STARSHELL_SYSROOT_DIR "/lib/libfs_shim_glibc.so", 1);
+
+        extern char **environ;
+        char *default_argv[] = {(char *)elf_path, NULL};
+        int rc = starshell_elf_load_and_exec(
+            elf_path, argc > 0 ? argc : 1, argc > 0 ? (char *const *)argv : default_argv, environ);
+        dprintf(STDERR_FILENO, "starshell: elfloader(%s) failed: rc=%d\r\n", elf_path, rc);
+        _exit(126);
+    }
+
+    close(sv[1]);
+    return session_parent_adopt(sv[0], pid, cols, rows, ws_file);
 }
 
 ssize_t starshell_session_read(starshell_session_t *sess, uint8_t *buf, size_t cap) {

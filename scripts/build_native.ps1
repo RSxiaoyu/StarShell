@@ -74,10 +74,10 @@ $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER = $clang
 $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_RUSTFLAGS = '-C link-arg=--target=aarch64-linux-ohos'
 Push-Location (Join-Path $root 'native')
 try {
-    cargo build --target aarch64-unknown-linux-ohos -p term-bridge
+    cargo build --release --locked --target aarch64-unknown-linux-ohos -p term-bridge
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 } finally { Pop-Location }
-$builtSo = Join-Path $root 'native\target\aarch64-unknown-linux-ohos\debug\libterm_bridge.so'
+$builtSo = Join-Path $root 'native\target\aarch64-unknown-linux-ohos\release\libterm_bridge.so'
 Copy-Item $builtSo (Join-Path $root 'entry\libs\arm64-v8a\libterm_bridge.so') -Force
 Copy-Item $builtSo (Join-Path $root 'native\crates\term-bridge\dist\arm64-v8a\libterm_bridge.so') -Force
 Show-Hash $builtSo

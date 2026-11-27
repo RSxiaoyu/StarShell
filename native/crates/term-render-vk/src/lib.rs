@@ -16,7 +16,10 @@ use thiserror::Error;
 const VK_OHOS_SURFACE_EXTENSION_NAME: &CStr = c"VK_OHOS_surface";
 const VK_STRUCTURE_TYPE_OHOS_SURFACE_CREATE_INFO: i32 = 1000685000;
 const FRAMES_IN_FLIGHT: usize = 3;
-const MAX_INSTANCES_PER_FRAME: usize = 16_384;
+/// Instance budget per frame. Must exceed the largest possible cell count
+/// (240 cols x 120 rows = 28_800) plus decorations, split between the bg and
+/// glyph passes, so large tablet/2in1 grids are never silently truncated.
+const MAX_INSTANCES_PER_FRAME: usize = 65_536;
 
 #[repr(C)]
 struct VkSurfaceCreateInfoOhos {
