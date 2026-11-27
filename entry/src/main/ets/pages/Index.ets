@@ -54,6 +54,7 @@ struct Index {
   @State previewHeight: number = 16;
   private panAccumY: number = 0;
   private lastPinchMs: number = 0;
+  private pinchStartScale: number = 1.0;
   private lastTabsSignature: string = '';
   @StorageLink('safeTop') safeTop: number = 0;
   @StorageLink('safeBottom') safeBottom: number = 0;
@@ -881,16 +882,30 @@ struct Index {
           .gesture(
             GestureGroup(GestureMode.Exclusive,
               PinchGesture({ fingers: 2 })
+                .onActionStart(() => {
+                  this.pinchStartScale = this.fontScale;
+                  this.lastPinchMs = 0;
+                })
                 .onActionUpdate((event: GestureEvent) => {
                   const now = Date.now();
-                  if (now - this.lastPinchMs < 32) {
+                  if (now - this.lastPinchMs < 100) {
                     return;
                   }
                   this.lastPinchMs = now;
-                  this.applyFontScale(this.fontScale * event.scale);
+                  // Pinch scale is cumulative from the gesture start, so derive the
+                  // target from the scale captured onActionStart. The square root
+                  // damps the raw pinch (a 4x finger spread becomes 2x font size)
+                  // and the dead zone keeps small jitter from resizing at all.
+                  const damped = Math.pow(Math.max(0.2, event.scale), 0.5);
+                  const target = this.pinchStartScale * damped;
+                  if (Math.abs(target - this.fontScale) < 0.05) {
+                    return;
+                  }
+                  this.applyFontScale(target);
                 })
                 .onActionEnd((event: GestureEvent) => {
-                  this.applyFontScale(this.fontScale * event.scale);
+                  const damped = Math.pow(Math.max(0.2, event.scale), 0.5);
+                  this.applyFontScale(this.pinchStartScale * damped);
                 }),
               LongPressGesture({ repeat: false, duration: 380 })
                 .onAction((event: GestureEvent) => {
