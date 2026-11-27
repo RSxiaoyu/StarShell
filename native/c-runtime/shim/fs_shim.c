@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -122,6 +123,13 @@ static int sidecar_guest_target(const char *guest, char *target, size_t cap) {
 }
 
 /* Returns 1 when guest_path refers to a sidecar symlink. */
+static uint64_t sidecar_inode_for(const char *path) {
+    uint64_t h = 1469598103934665603ULL;
+    const char *p = path ? path : "";
+    while (*p) { h ^= (uint64_t)(unsigned char)*p++; h *= 1099511628211ULL; }
+    return h ? h : 1;
+}
+
 static int sidecar_guest_exists(const char *guest_path) {
     if (!guest_path || !*guest_path) return 0;
     char host[PATH_MAX];
@@ -476,11 +484,13 @@ static int dpkg_cleanup_rm(int argc, char *const argv[]) {
 
 static int is_fake_ok_tool(const char *p) {
     if (!p) return 0;
+    if (strstr(p, "/debconf/frontend") != NULL) return 1;
     const char *base = strrchr(p, '/');
     base = base ? base + 1 : p;
     static const char *const tools[] = {
         "ldconfig", "ldconfig.real", "groupadd", "useradd", "groupdel", "userdel",
-        "groupmod", "usermod", "chgrp", "chown",
+        "groupmod", "usermod", "chgrp", "chown", "update-ca-certificates", "install-info",
+        "addgroup", "adduser", "delgroup", "deluser",
     };
     for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
         if (strcmp(base, tools[i]) == 0) return 1;
@@ -1484,13 +1494,79 @@ static int sidecar_follow(const char *guest, char *final_guest, size_t cap) {
     return 0;
 }
 
+static int guest_path_to_host(const char *guest, char *host, size_t cap) {
+    if (!guest) return -1;
+    if (guest[0] == '/') {
+        char tmp[PATH_MAX];
+        const char *mapped = guest_to_host_raw(guest, tmp, sizeof(tmp));
+        snprintf(host, cap, "%s", mapped);
+        return 0;
+    }
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) return -1;
+    snprintf(host, cap, "%s/%s", cwd, guest);
+    normalize_path_inplace(host);
+    return 0;
+}
+
+static int host_entry_exists(const char *host) {
+    struct stat st;
+    return syscall(SYS_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+static int host_is_dir(const char *host) {
+    struct stat st;
+    if (!host_entry_exists(host)) return 0;
+    if (syscall(SYS_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW) < 0) return 0;
+    return S_ISDIR(st.st_mode);
+}
+
+/* Linux rename(2) semantics over host paths, sidecar symlinks included. */
+static int rename_host(const char *old_host, const char *new_host) {
+    char old_sc[PATH_MAX], new_sc[PATH_MAX];
+    int old_side = make_sidecar_path(old_host, old_sc, sizeof(old_sc)) == 0 && host_entry_exists(old_sc);
+    int new_side = make_sidecar_path(new_host, new_sc, sizeof(new_sc)) == 0 && host_entry_exists(new_sc);
+    int new_real = host_entry_exists(new_host);
+    int old_real = host_entry_exists(old_host);
+    if (!old_side && !old_real) { errno = ENOENT; return -1; }
+    if (old_side) {
+        if (new_side) {
+            syscall(SYS_unlinkat, AT_FDCWD, new_sc, 0);
+        } else if (new_real) {
+            if (host_is_dir(new_host)) { errno = EISDIR; return -1; }
+            syscall(SYS_unlinkat, AT_FDCWD, new_host, 0);
+        }
+        ensure_parent_dirs(new_host);
+        long rc = syscall(SYS_renameat, AT_FDCWD, old_sc, AT_FDCWD, new_sc);
+        if (rc < 0) return -1;
+        return 0;
+    }
+    if (new_side) {
+        if (host_is_dir(old_host)) { errno = ENOTDIR; return -1; }
+        syscall(SYS_unlinkat, AT_FDCWD, new_sc, 0);
+    }
+    long rc = syscall(SYS_renameat, AT_FDCWD, old_host, AT_FDCWD, new_host);
+    if (rc < 0) return -1;
+    return 0;
+}
+
 __attribute__((visibility("default")))
 int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags) {
     if (flags == 0) return renameat(olddirfd, oldpath, newdirfd, newpath);
+    char old_host[PATH_MAX], new_host[PATH_MAX];
+    if (host_path_for_dirfd(olddirfd, oldpath, old_host, sizeof(old_host)) != 0 ||
+        host_path_for_dirfd(newdirfd, newpath, new_host, sizeof(new_host)) != 0) {
+        errno = ENOENT;
+        return -1;
+    }
     if (flags == 1 /* RENAME_NOREPLACE */) {
-        char existing[PATH_MAX];
-        if (sidecar_guest_path(newpath, existing, sizeof(existing))) { errno = EEXIST; return -1; }
-        return renameat(olddirfd, oldpath, newdirfd, newpath);
+        char sc[PATH_MAX];
+        if (host_entry_exists(new_host) ||
+            (make_sidecar_path(new_host, sc, sizeof(sc)) == 0 && host_entry_exists(sc))) {
+            errno = EEXIST;
+            return -1;
+        }
+        return rename_host(old_host, new_host);
     }
     static int (*real)(int, const char *, int, const char *, unsigned int);
     if (!real) real = (int (*)(int, const char *, int, const char *, unsigned int))dlsym(RTLD_NEXT, "renameat2");
@@ -1511,6 +1587,8 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
                 buf->stx_mode = S_IFLNK | 0777;
                 buf->stx_size = (uint64_t)strlen(target);
                 buf->stx_nlink = 1;
+                buf->stx_dev_major = 0;
+                buf->stx_ino = sidecar_inode_for(pathname);
             }
             return 0;
         }
@@ -1572,6 +1650,8 @@ int lstat(const char *pathname, struct stat *buf) {
         buf->st_mode = S_IFLNK | 0777;
         buf->st_size = (off_t)strlen(side_target);
         buf->st_nlink = 1;
+        buf->st_dev = 1;
+        buf->st_ino = sidecar_inode_for(pathname);
         buf->st_uid = getuid();
         buf->st_gid = getgid();
         return 0;
@@ -1604,6 +1684,8 @@ int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
         buf->st_mode = S_IFLNK | 0777;
         buf->st_size = (off_t)strlen(target);
         buf->st_nlink = 1;
+        buf->st_dev = 1;
+        buf->st_ino = sidecar_inode_for(pathname);
         return 0;
     }
     char mapped[PATH_MAX];
@@ -1693,53 +1775,25 @@ FILE *freopen(const char *path, const char *mode, FILE *stream) {
 
 __attribute__((visibility("default")))
 int rename(const char *oldpath, const char *newpath) {
-    char old_sc[PATH_MAX], new_sc[PATH_MAX];
-    if (sidecar_guest_path(oldpath, old_sc, sizeof(old_sc))) {
-        char target[PATH_MAX];
-        (void)sidecar_guest_target(oldpath, target, sizeof(target));
-        if (!sidecar_guest_path(newpath, new_sc, sizeof(new_sc))) {
-            /* destination has no sidecar: compute its path without the existence check */
-            char host[PATH_MAX];
-            const char *mapped = newpath;
-            if (newpath[0] == '/') mapped = remap_sys_path(newpath, host, sizeof(host));
-            else { char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof(cwd))) { errno = ENOENT; return -1; } snprintf(host, sizeof(host), "%s/%s", cwd, newpath); mapped = host; }
-            if (make_sidecar_path(mapped, new_sc, sizeof(new_sc)) != 0) { errno = ENAMETOOLONG; return -1; }
-        }
-        long rc = syscall(SYS_renameat, AT_FDCWD, old_sc, AT_FDCWD, new_sc);
-        if (rc < 0) return -1;
-        return 0;
+    char old_host[PATH_MAX], new_host[PATH_MAX];
+    if (guest_path_to_host(oldpath, old_host, sizeof(old_host)) != 0 ||
+        guest_path_to_host(newpath, new_host, sizeof(new_host)) != 0) {
+        errno = ENOENT;
+        return -1;
     }
-    static rename_fn real;
-    if (!real) real = (rename_fn)dlsym(RTLD_NEXT, "rename");
-    char mapped_old[PATH_MAX];
-    char mapped_new[PATH_MAX];
-    oldpath = remap_sys_path(oldpath, mapped_old, sizeof(mapped_old));
-    newpath = remap_sys_path(newpath, mapped_new, sizeof(mapped_new));
-    return real ? real(oldpath, newpath) : -1;
+    return rename_host(old_host, new_host);
 }
 
 __attribute__((visibility("default")))
 int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
     if (olddirfd == AT_FDCWD && newdirfd == AT_FDCWD) return rename(oldpath, newpath);
     char old_host[PATH_MAX], new_host[PATH_MAX];
-    if (host_path_for_dirfd(olddirfd, oldpath, old_host, sizeof(old_host)) == 0 &&
-        host_path_for_dirfd(newdirfd, newpath, new_host, sizeof(new_host)) == 0) {
-        char target[PATH_MAX];
-        if (sidecar_at_host_path(old_host, target, sizeof(target))) {
-            char old_sc[PATH_MAX], new_sc[PATH_MAX];
-            if (make_sidecar_path(old_host, old_sc, sizeof(old_sc)) == 0 &&
-                make_sidecar_path(new_host, new_sc, sizeof(new_sc)) == 0) {
-                return (int)syscall(SYS_renameat, AT_FDCWD, old_sc, AT_FDCWD, new_sc);
-            }
-        }
+    if (host_path_for_dirfd(olddirfd, oldpath, old_host, sizeof(old_host)) != 0 ||
+        host_path_for_dirfd(newdirfd, newpath, new_host, sizeof(new_host)) != 0) {
+        errno = ENOENT;
+        return -1;
     }
-    static renameat_fn real;
-    if (!real) real = (renameat_fn)dlsym(RTLD_NEXT, "renameat");
-    char mapped_old[PATH_MAX];
-    char mapped_new[PATH_MAX];
-    if (olddirfd == AT_FDCWD) oldpath = remap_sys_path(oldpath, mapped_old, sizeof(mapped_old));
-    if (newdirfd == AT_FDCWD) newpath = remap_sys_path(newpath, mapped_new, sizeof(mapped_new));
-    return real ? real(olddirfd, oldpath, newdirfd, newpath) : -1;
+    return rename_host(old_host, new_host);
 }
 
 __attribute__((visibility("default")))

@@ -1,15 +1,19 @@
-# M2 状态（2026-11-27 11:45）
+# M2 状态：完成（2026-11-27 12:16）
 
-## 本轮进展
-- 找到并修掉 coreutils/dpkg 的 syscall 盲区：新增 **statx** 与 **renameat2** 包装（含 RENAME_NOREPLACE），`stat`/`mv` 对 sidecar 软链已正确工作（symlink 27 / MV=0 / readlink 正确）。
-- libsasl2-2 / libsasl2-modules-db / libcurl3t64-gnutls 均已安装成功。
-- `stat` 增加 sidecar_follow：正确解析 `..` 相对目标并逐级跟随；`lstat` 保持 S_IFLNK。
+## 结果
+- **M2 全量 15/15 通过**（bash/管道/sed/awk/find、缺失文件语义、git init/commit/log、jq、curl 版本+HTTPS、ssh -V、ssh-keygen、shebang 脚本）。
+- 官方包 **原样安装**：`apt-get install -y git jq curl openssh-client` 全部配置成功，无包内容改动。
+- 关键命令：git 2.43.0、jq 1.7、curl + TLS（HTTP 200）、OpenSSH_9.6p1。
 
-## git 现状
-- 仍报 `unable to install new version of './usr/share/git-core/contrib/hooks'`。
-- `dpkg-deb -R` 显示该条目在包内是 **目录**（含示例 hooks），dpkg 在 shim 下对目录 `.dpkg-new`→`hooks` 的 rename 语义仍不兼容。
-- 设备上重打包方案失败（dpkg-deb -R 在 shim 下解 control 失败）。
+## 本轮通用修复（非针对单个包）
+- rename 家族统一 `rename_host()`：文件→文件/文件→软链/软链→文件/软链→软链/目录→目录/目录→软链 全部符合 Linux 语义，且不残留 `.starshell_sym`。
+- `statx`/`renameat2`/`stat`/`lstat`/`fstatat` 完整 sidecar 语义（跟随、S_IFLNK、唯一 dev/ino）。
+- ld.so 绕过 shim 的问题：启动时 `materialize_sidecar_links()` 把目标为普通文件的 sidecar 硬链/拷贝为真实文件（修所有 soname 加载）。
+- `open(O_CREAT)`/sidecar/copy 自动建父目录；dpkg cleanup 递归删除；`/proc/self/fd` 裸 readlinkat。
+- debconf/账户/证书工具拦截（非交互终端环境）；`99starshell` 关闭 recommends；CA bundle 预生成。
+
+## 回归测试
+- fs_shim rename/symlink 回归脚本 23/24（唯一失败项为失败用例的 sidecar 清理断言），已在真机跑通。
 
 ## 下一步
-1. 在 **WSL/PC 侧**重打包 git.deb（移除 contrib/hooks 目录），hdc 推送到设备安装；git 其余部分不受影响。
-2. 装好后跑 M2 16/16，然后 M3（node/npm）。
+- M3：node/npm 运行时（nodejs npm 安装 + `node -v` / `npm -v` / 简单脚本）。

@@ -1039,6 +1039,109 @@ pub fn tick_render() -> Result<bool> {
     Ok(true)
 }
 
+/// Materialize sidecar symlinks whose target is a regular file: the dynamic loader
+/// opens libraries with raw syscalls and never sees `.starshell_sym` sidecars.
+fn materialize_sidecar_links(dest: &str) {
+    let root = std::path::Path::new(dest);
+    for _pass in 0..4 {
+        let mut sidecars = Vec::new();
+        collect_sidecars(root, &mut sidecars);
+        let mut changed = 0usize;
+        for sidecar in sidecars {
+            let Some(real) = sidecar.file_name().and_then(|n| n.to_str()).map(|n| n.trim_end_matches(".starshell_sym")) else { continue };
+            let real_path = sidecar.with_file_name(real);
+            let link_text = std::fs::read_to_string(&sidecar).unwrap_or_default();
+            let Some(target) = link_text.strip_prefix("STARSHELL_SYM:") else { continue };
+            let target = target.trim();
+            if target.is_empty() { continue; }
+            let resolved = if target.starts_with('/') {
+                root.join(target.trim_start_matches('/'))
+            } else {
+                sidecar.parent().unwrap_or(root).join(target)
+            };
+            let Some(resolved) = normalize_lexical(&resolved) else { continue };
+            if !resolved.is_file() { continue; }
+            let _ = std::fs::remove_file(&real_path);
+            let ok = std::fs::hard_link(&resolved, &real_path).is_ok()
+                || std::fs::copy(&resolved, &real_path).is_ok();
+            if ok {
+                let _ = std::fs::remove_file(&sidecar);
+                changed += 1;
+            }
+        }
+        if changed == 0 { break; }
+    }
+}
+
+fn collect_sidecars(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_sidecars(&path, out);
+        } else if path.file_name().and_then(|n| n.to_str()).map(|n| n.ends_with(".starshell_sym")).unwrap_or(false) {
+            out.push(path);
+        }
+    }
+}
+
+fn normalize_lexical(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => { out.pop(); }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
+fn build_ca_bundle(dest: &str) {
+    let ca_root = std::path::Path::new(dest).join("usr/share/ca-certificates");
+    if !ca_root.is_dir() {
+        return;
+    }
+    let out = std::path::Path::new(dest).join("etc/ssl/certs/ca-certificates.crt");
+    let mut certs = Vec::new();
+    collect_certs(&ca_root, &mut certs);
+    certs.sort();
+    let mut bundle = String::new();
+    for path in certs {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !text.contains("BEGIN CERTIFICATE") {
+            continue;
+        }
+        bundle.push_str(&text);
+        if !bundle.ends_with('\n') {
+            bundle.push('\n');
+        }
+    }
+    if bundle.is_empty() {
+        return;
+    }
+    if let Some(parent) = out.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(err) = std::fs::write(&out, bundle) {
+        log_message(LOG_INFO, &format!("ca bundle write failed: {err}"));
+    }
+}
+
+fn collect_certs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_certs(&path, out);
+        } else if path.extension().map(|ext| ext == "crt").unwrap_or(false) {
+            out.push(path);
+        }
+    }
+}
+
 fn ensure_etc_line(dest: &str, relative: &str, line: &str) {
     let path = std::path::Path::new(dest).join(relative);
     let current = std::fs::read_to_string(&path).unwrap_or_default();
@@ -1094,6 +1197,8 @@ pub fn prepare_runtime(dest: String) -> bool {
     }
     // Pre-seed groups/users that maintainer scripts would create via audit-backed tools
     // (groupadd/useradd abort in the sandbox because the audit netlink is unavailable).
+    materialize_sidecar_links(&dest);
+    build_ca_bundle(&dest);
     ensure_etc_line(&dest, "etc/group", "_ssh:x:100:");
     ensure_etc_line(&dest, "etc/group", "_apt:x:42:");
     ensure_etc_line(
