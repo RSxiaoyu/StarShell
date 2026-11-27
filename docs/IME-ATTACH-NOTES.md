@@ -37,7 +37,7 @@
    `GHOSTTY_MODE_CURSOR_KEYS` / `key_encoder` so IME moveCursor and key-bar arrows follow
    application cursor mode.
 3. Attach lifecycle: detach on background / re-attach on foreground, keep event subscriptions.
-4. Multi-IME matrix on the phone: 小艺 / 百度 / 搜狗 (Chinese commit, cursor slide, delete).
+4. (dropped by product decision) multi-IME matrix — 小艺 is the only target IME.
 ## Settings sheet / lifecycle (2026-11-27)
 
 - Opening the settings `bindSheet` steals window focus; the IME client is detached while the
