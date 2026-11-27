@@ -881,37 +881,41 @@ struct Index {
           .backgroundColor('#000000')
           .gesture(
             GestureGroup(GestureMode.Exclusive,
-              PinchGesture({ fingers: 2 })
+              PinchGesture({ fingers: 2, distance: 1 })
                 .onActionStart(() => {
                   this.pinchStartScale = this.fontScale;
                   this.lastPinchMs = 0;
                 })
                 .onActionUpdate((event: GestureEvent) => {
                   const now = Date.now();
-                  if (now - this.lastPinchMs < 100) {
+                  if (now - this.lastPinchMs < 33) {
                     return;
                   }
                   this.lastPinchMs = now;
-                  // Pinch scale is cumulative from the gesture start, so derive the
-                  // target from the scale captured onActionStart. The square root
-                  // damps the raw pinch (a 4x finger spread becomes 2x font size)
-                  // and the dead zone keeps small jitter from resizing at all.
-                  const damped = Math.pow(Math.max(0.2, event.scale), 0.5);
+                  // event.scale is cumulative from the gesture start, so derive the
+                  // target from the scale captured onActionStart instead of
+                  // multiplying the current font every frame (that ran away). A 0.85
+                  // exponent only slightly damps the raw pinch (kept close to 1:1 so
+                  // the gesture feels responsive) and the tiny dead zone filters
+                  // jitter without making the gesture hard to trigger.
+                  const damped = Math.pow(Math.max(0.2, event.scale), 0.85);
                   const target = this.pinchStartScale * damped;
-                  if (Math.abs(target - this.fontScale) < 0.05) {
+                  if (Math.abs(target - this.fontScale) < 0.008) {
                     return;
                   }
                   this.applyFontScale(target);
                 })
                 .onActionEnd((event: GestureEvent) => {
-                  const damped = Math.pow(Math.max(0.2, event.scale), 0.5);
+                  const damped = Math.pow(Math.max(0.2, event.scale), 0.85);
                   this.applyFontScale(this.pinchStartScale * damped);
                 }),
               LongPressGesture({ repeat: false, duration: 380 })
                 .onAction((event: GestureEvent) => {
                   this.beginSelection(event, 1);
                 }),
-              PanGesture({ direction: PanDirection.All, distance: 4 })
+              // Single-finger pan only: a two-finger gesture is a pinch, and a
+              // multi-finger pan would steal it before PinchGesture recognises.
+              PanGesture({ direction: PanDirection.All, distance: 4, fingers: 1 })
                 .onActionStart(() => {
                   this.panAccumY = 0;
                 })
