@@ -1,16 +1,11 @@
-# M2 状态（2026-11-27 11:27）
+# M2 状态（2026-11-27 11:38）
 
-## 本轮新增修复
-- link_create_host_path 里 /proc/self/fd 改用裸 readlinkat（之前被 shim 的 readlink strip 成 guest 路径）。
-- write_sidecar/copy/物化前调用 ensure_parent_dirs（裸 mkdirat）自动建父目录。
-- open(O_CREAT) 路径统一 ensure_parent_dirs，修复 dpkg 在不存在父目录下创建 .dpkg-new。
-- dpkg cleanup rm 拦截改为递归删除 remove_tree_host（getdents64），修 Directory not empty。
+## 本轮进展
+- libsasl2-2、libsasl2-modules-db、libcurl3t64-gnutls 均已安装成功（Setting up）。
+- git 仍卡在同一处：`unable to install new version of './usr/share/git-core/contrib/hooks': No such file or directory`。
+- 已定位：dpkg 把钩子 symlink 的 `.dpkg-new` 重命名成功后，**后续 stat/lstat 校验**通过 shim 的最终组件解析，把 sidecar 解析成其目标（`../../doc/git/contrib/hooks`），目标不存在 → ENOENT → dpkg 判定安装失败。
+- 新增修复合入：link/sidecar 路径归一化（`./`）、`sidecar_guest_path/target` 归一化、`rename` 相对路径、`open(O_CREAT)` 父目录、递归 cleanup、裸 readlinkat。
 
-## 当前进度
-- libsasl2-modules-db：安装成功（RC=0）。
-- libsasl2-2 / libcurl3t64-gnutls / git：仍 RC=1（具体首条错误需在最新构建下再抓）。
-- 已稳定可用：bash/coreutils/jq/curl/ssh。
-
-## 下一步
-1. 用最新构建抓 libsasl2-2 与 git 的首条 dpkg 错误（head -8），逐个修。
-2. 完成后跑 M2 全量，目标 16/16 → M3。
+## 下一步（明确）
+1. 修 stat/lstat 的 **最终 symlink 语义**：stat 应跟随 sidecar 目标（但 `..` 相对目标要正确解析），lstat 应返回 S_IFLNK 而不是解析后的 target；避免 dpkg 校验误判。
+2. 重装 git → 跑 M2 16/16 → M3（node/npm）。

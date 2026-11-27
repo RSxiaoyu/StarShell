@@ -20,6 +20,7 @@
 #define SYM_MAGIC  "STARSHELL_SYM:"
 
 static void ensure_parent_dirs(const char *host_path);
+static void normalize_path_inplace(char *path);
 
 static const char *guest_root(void);
 static const char *remap_sys_path(const char *path, char *buf, size_t cap);
@@ -46,15 +47,18 @@ static int link_create_host_path(int dirfd, const char *linkpath, char *out, siz
         if (n > 0) {
             dir[n] = '\0';
             snprintf(out, cap, "%s/%s", dir, linkpath);
+            normalize_path_inplace(out);
             return 0;
         }
     }
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof(cwd))) {
         snprintf(out, cap, "%s/%s", cwd, linkpath);
+        normalize_path_inplace(out);
         return 0;
     }
     snprintf(out, cap, "%s/%s", guest_root(), linkpath);
+    normalize_path_inplace(out);
     return 0;
 }
 
@@ -91,6 +95,7 @@ static int sidecar_guest_path(const char *guest, char *out, size_t cap) {
         char cwd[PATH_MAX];
         if (!getcwd(cwd, sizeof(cwd))) return 0;
         snprintf(host, sizeof(host), "%s/%s", cwd, guest);
+        normalize_path_inplace(host);
         mapped = host;
     }
     if (make_sidecar_path(mapped, out, cap) != 0) return 0;
@@ -127,6 +132,7 @@ static int sidecar_guest_exists(const char *guest_path) {
         char cwd[PATH_MAX];
         if (!getcwd(cwd, sizeof(cwd))) return 0;
         snprintf(host, sizeof(host), "%s/%s", cwd, guest_path);
+        normalize_path_inplace(host);
         mapped = host;
     }
     char sidecar[PATH_MAX];
