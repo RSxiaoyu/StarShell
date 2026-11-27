@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { inputMethod } from '@kit.IMEKit';
 import termBridge from 'libterm_bridge.so';
@@ -90,6 +91,7 @@ struct Index {
     if (!this.useImeAttach) {
       this.useSentinel = true;
     }
+    this.bindWindowFocus();
     // One-shot diagnostic for a renderer that fails after page load; steady-state
     // errors arrive through the native event sink, never through a UI timer.
     setTimeout(() => {
@@ -100,6 +102,12 @@ struct Index {
   onPageShow(): void {
     this.refreshTabs();
     this.checkBridgeStatus();
+    // The first WINDOW_ACTIVE event can fire before the listener is bound.
+    try {
+      termBridge.setWindowActive(true);
+    } catch (err) {
+      // Focus tracking is best effort.
+    }
   }
 
   onPageHide(): void {
@@ -203,6 +211,34 @@ struct Index {
       termBridge.setFontScale(clamped);
     } catch (err) {
       this.reportError('调整字号', err as BusinessError);
+    }
+  }
+
+  /** Window focus drives cursor blinking: the render thread stops waking on a
+   *  timer while the app is inactive. */
+  private async bindWindowFocus(): Promise<void> {
+    try {
+      const host = this.getUIContext().getHostContext();
+      if (host === undefined) {
+        return;
+      }
+      const win: window.Window = await window.getLastWindow(host);
+      win.on('windowEvent', (event: window.WindowEventType) => {
+        // SHOWN/ACTIVE mean foreground; only INACTIVE/HIDDEN mean background.
+        const active = event !== window.WindowEventType.WINDOW_INACTIVE
+          && event !== window.WindowEventType.WINDOW_HIDDEN;
+        console.info('[window] focus event ' + event + ' active=' + active);
+        try {
+          termBridge.setWindowActive(active);
+        } catch (err) {
+          console.error('[window] setWindowActive failed: ' + JSON.stringify(err));
+        }
+        if (!active) {
+          this.hideImeKeyboard();
+        }
+      });
+    } catch (err) {
+      console.error('[window] focus binding failed: ' + JSON.stringify(err));
     }
   }
 

@@ -199,7 +199,7 @@ fn render_thread_main() {
                     });
                 }
             }
-            let timeout = if state.cursor_blink {
+            let timeout = if state.cursor_blink && state.window_active {
                 let elapsed = state.last_blink.elapsed().as_millis() as i32;
                 (530 - elapsed).max(1)
             } else {
@@ -233,7 +233,7 @@ fn render_thread_main() {
         };
         state.pump_all_tabs();
         let mut force = std::mem::take(&mut state.force_render);
-        if state.cursor_blink && state.last_blink.elapsed().as_millis() >= 530 {
+        if state.cursor_blink && state.window_active && state.last_blink.elapsed().as_millis() >= 530 {
             state.cursor_visible = !state.cursor_visible;
             state.last_blink = Instant::now();
             force = true;
@@ -280,6 +280,9 @@ struct AppState {
     baseline_y_px: f32,
     cursor_visible: bool,
     cursor_blink: bool,
+    /// Whether the app window is focused; when false the cursor stops blinking
+    /// and the render thread blocks without a timer.
+    window_active: bool,
     cursor_style: u8,
     last_blink: Instant,
     force_render: bool,
@@ -1268,6 +1271,28 @@ pub struct CursorRect {
     pub height: f64,
 }
 
+/// Tracks window focus so the cursor stops blinking (and the render thread stops
+/// waking on a timer) while the app is in the background.
+#[napi]
+pub fn set_window_active(active: bool) -> bool {
+    let Ok(mut guard) = STATE.lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    state.window_active = active;
+    if !active {
+        state.cursor_visible = true;
+        state.last_blink = Instant::now();
+    }
+    state.force_render = true;
+    shell_log!(LOG_INFO, "window active={active}");
+    drop(guard);
+    wake_render_thread();
+    true
+}
+
 /// Whether the active terminal enabled DECCKM (application cursor keys).
 #[napi]
 pub fn get_cursor_keys_mode() -> bool {
@@ -1582,6 +1607,7 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         baseline_y_px: metrics.baseline_y,
         cursor_visible: true,
         cursor_blink: true,
+        window_active: true,
         cursor_style: 0,
         last_blink: Instant::now(),
         force_render: true,

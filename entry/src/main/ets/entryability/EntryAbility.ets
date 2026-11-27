@@ -143,40 +143,61 @@ export default class EntryAbility extends UIAbility {
       }
       if (needsCopy) {
         const rawPath = this.isX86(abi) ? 'rootfs-x86_64/ubuntu-base.tar.gz' : 'rootfs/ubuntu-base.tar.gz';
-        const bytes = this.context.resourceManager.getRawFileContentSync(rawPath);
-        const fd = fileIo.openSync(archive, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-        fileIo.writeSync(fd.fd, bytes.buffer);
-        fileIo.closeSync(fd);
-        hilog.info(DOMAIN, 'testTag', 'rootfs archive copied: %{public}d bytes', bytes.byteLength);
-      }
-      if (!termBridge.startRootfsStage(archive, sysroot)) {
-        hilog.warn(DOMAIN, 'testTag', 'rootfs staging already running');
+        // 28 MB copied asynchronously: a synchronous rawfile read + write stalled
+        // the first frame on cold start.
+        this.copyRootfsAsync(rawPath, archive)
+          .then(() => {
+            hilog.info(DOMAIN, 'testTag', 'rootfs archive copied');
+            this.startRootfsStage(archive, sysroot);
+          })
+          .catch((err: Error) => {
+            hilog.error(DOMAIN, 'testTag', 'rootfs copy failed: %{public}s', JSON.stringify(err));
+          });
         return;
       }
-      let attempts = 0;
-      const timer = setInterval(() => {
-        attempts += 1;
-        try {
-          const status = termBridge.rootfsStageStatus();
-          if (status.state === 2) {
-            clearInterval(timer);
-            hilog.info(DOMAIN, 'testTag', 'rootfs staged: %{public}s', status.detail);
-            AppStorage.setOrCreate('rootfsStaged', true);
-          } else if (status.state === 3) {
-            clearInterval(timer);
-            hilog.error(DOMAIN, 'testTag', 'rootfs staging failed: %{public}s', status.detail);
-          } else if (attempts > 600) {
-            clearInterval(timer);
-            hilog.error(DOMAIN, 'testTag', 'rootfs staging timed out');
-          }
-        } catch (err) {
-          clearInterval(timer);
-          hilog.error(DOMAIN, 'testTag', 'rootfs status failed: %{public}s', JSON.stringify(err));
-        }
-      }, 500);
+      this.startRootfsStage(archive, sysroot);
     } catch (err) {
       hilog.error(DOMAIN, 'testTag', 'ensureRootfs failed: %{public}s', JSON.stringify(err));
     }
+  }
+
+  private async copyRootfsAsync(rawPath: string, archive: string): Promise<void> {
+    const bytes = await this.context.resourceManager.getRawFileContent(rawPath);
+    const fd = fileIo.openSync(archive, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+    try {
+      await fileIo.write(fd.fd, bytes.buffer);
+    } finally {
+      fileIo.closeSync(fd);
+    }
+  }
+
+  /** Starts the background extraction and polls its state. */
+  private startRootfsStage(archive: string, sysroot: string): void {
+    if (!termBridge.startRootfsStage(archive, sysroot)) {
+      hilog.warn(DOMAIN, 'testTag', 'rootfs staging already running');
+      return;
+    }
+    let attempts = 0;
+    const timer = setInterval(() => {
+      attempts += 1;
+      try {
+        const status = termBridge.rootfsStageStatus();
+        if (status.state === 2) {
+          clearInterval(timer);
+          hilog.info(DOMAIN, 'testTag', 'rootfs staged: %{public}s', status.detail);
+          AppStorage.setOrCreate('rootfsStaged', true);
+        } else if (status.state === 3) {
+          clearInterval(timer);
+          hilog.error(DOMAIN, 'testTag', 'rootfs staging failed: %{public}s', status.detail);
+        } else if (attempts > 600) {
+          clearInterval(timer);
+          hilog.error(DOMAIN, 'testTag', 'rootfs staging timed out');
+        }
+      } catch (err) {
+        clearInterval(timer);
+        hilog.error(DOMAIN, 'testTag', 'rootfs status failed: %{public}s', JSON.stringify(err));
+      }
+    }, 500);
   }
 
   /** Full-screen window: hand status/navigation bar insets to the page so the terminal grid
@@ -226,6 +247,7 @@ export default class EntryAbility extends UIAbility {
         win.on('keyboardHeightChange', (height: number) => {
           AppStorage.setOrCreate('keyboardVisible', height > 0);
         });
+
       });
       hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
     });

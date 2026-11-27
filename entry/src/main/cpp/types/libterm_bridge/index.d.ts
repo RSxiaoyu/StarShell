@@ -39,6 +39,9 @@ export declare function closeTab(tabId: number): number
 /** Spawns a new session: real rootfs bash when the runtime is staged, otherwise the recovery mksh. */
 export declare function createTab(): number
 
+/** Tracks window focus (stops cursor blinking in the background). */
+export declare function setWindowActive(active: boolean): boolean
+
 /** Whether the active terminal enabled DECCKM (application cursor keys). */
 export declare function getCursorKeysMode(): boolean
 
