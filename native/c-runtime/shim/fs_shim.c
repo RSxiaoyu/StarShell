@@ -19,6 +19,8 @@
 #define SYM_SUFFIX ".starshell_sym"
 #define SYM_MAGIC  "STARSHELL_SYM:"
 
+static void ensure_parent_dirs(const char *host_path);
+
 static const char *guest_root(void);
 static const char *remap_sys_path(const char *path, char *buf, size_t cap);
 static void strip_guest_root(char *path);
@@ -40,7 +42,7 @@ static int link_create_host_path(int dirfd, const char *linkpath, char *out, siz
         char proc[64];
         snprintf(proc, sizeof(proc), "/proc/self/fd/%d", dirfd);
         char dir[PATH_MAX];
-        ssize_t n = readlink(proc, dir, sizeof(dir) - 1);
+        ssize_t n = syscall(SYS_readlinkat, AT_FDCWD, proc, dir, sizeof(dir) - 1);
         if (n > 0) {
             dir[n] = '\0';
             snprintf(out, cap, "%s/%s", dir, linkpath);
@@ -59,6 +61,7 @@ static int link_create_host_path(int dirfd, const char *linkpath, char *out, siz
 static int write_sidecar_host(const char *target, const char *host_link) {
     char sidecar[PATH_MAX];
     if (make_sidecar_path(host_link, sidecar, sizeof(sidecar)) != 0) return -1;
+    ensure_parent_dirs(sidecar);
     int fd = (int)syscall(SYS_openat, AT_FDCWD, sidecar,
                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return -1;
@@ -175,6 +178,7 @@ static ssize_t read_sidecar(const char *pathname, char *buf, size_t bufsiz) {
     return (ssize_t)copy_len;
 }
 
+static void ensure_parent_dirs(const char *host_path);
 static int copy_file_host(const char *src, const char *dst);
 static void normalize_path_inplace(char *path);
 
@@ -400,6 +404,45 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
     return rc;
 }
 
+struct shim_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[];
+};
+
+static void remove_tree_host(const char *path) {
+    struct stat st;
+    if (syscall(SYS_newfstatat, AT_FDCWD, path, &st, AT_SYMLINK_NOFOLLOW) < 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if (fd >= 0) {
+            char buf[8192];
+            for (;;) {
+                long n = syscall(SYS_getdents64, fd, buf, sizeof(buf));
+                if (n <= 0) break;
+                for (long off = 0; off < n;) {
+                    struct shim_dirent64 *d = (struct shim_dirent64 *)(buf + off);
+                    off += d->d_reclen;
+                    if (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0) continue;
+                    char child[PATH_MAX];
+                    snprintf(child, sizeof(child), "%s/%s", path, d->d_name);
+                    remove_tree_host(child);
+                }
+            }
+            close(fd);
+        }
+        syscall(SYS_unlinkat, AT_FDCWD, path, AT_REMOVEDIR);
+    } else {
+        syscall(SYS_unlinkat, AT_FDCWD, path, 0);
+    }
+    char sidecar[PATH_MAX];
+    if (make_sidecar_path(path, sidecar, sizeof(sidecar)) == 0) {
+        syscall(SYS_unlinkat, AT_FDCWD, sidecar, 0);
+    }
+}
+
 /* dpkg cleanup shells out to rm for .dpkg-new leftovers; directories that are really
    symlink sidecars confuse rm. Best-effort remove them and report success. */
 static int dpkg_cleanup_rm(int argc, char *const argv[]) {
@@ -419,11 +462,8 @@ static int dpkg_cleanup_rm(int argc, char *const argv[]) {
         char host[PATH_MAX];
         const char *mapped = guest_to_host_raw(arg, host, sizeof(host));
         char sidecar[PATH_MAX];
-        if (make_sidecar_path(mapped, sidecar, sizeof(sidecar)) == 0) {
-            syscall(SYS_unlinkat, AT_FDCWD, sidecar, 0);
-        }
-        syscall(SYS_unlinkat, AT_FDCWD, mapped, 0);
-        syscall(SYS_unlinkat, AT_FDCWD, mapped, AT_REMOVEDIR);
+        (void)sidecar;
+        remove_tree_host(mapped);
     }
     return 1;
 }
@@ -920,6 +960,9 @@ static int shim_openat_impl(int dirfd, const char *pathname, int flags, mode_t m
     }
     char mapped[PATH_MAX];
     pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    if ((flags & O_CREAT) && pathname && pathname[0] == '/') {
+        ensure_parent_dirs(pathname);
+    }
     long rc = syscall(SYS_openat, dirfd, pathname, flags, mode);
     if (rc < 0) return -1;
     return (int)rc;
@@ -1308,9 +1351,23 @@ static int link_operand_host(const char *path, char *out, size_t cap) {
     return 0;
 }
 
+/* Create missing parent directories for a host path (raw syscalls). */
+static void ensure_parent_dirs(const char *host_path) {
+    if (!host_path || host_path[0] != '/') return;
+    char buf[PATH_MAX];
+    snprintf(buf, sizeof(buf), "%s", host_path);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        syscall(SYS_mkdirat, AT_FDCWD, buf, 0755);
+        *p = '/';
+    }
+}
+
 static int copy_file_host(const char *src, const char *dst) {
     int in = (int)syscall(SYS_openat, AT_FDCWD, src, O_RDONLY | O_CLOEXEC, 0);
     if (in < 0) return -1;
+    ensure_parent_dirs(dst);
     int out = (int)syscall(SYS_openat, AT_FDCWD, dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (out < 0) { close(in); return -1; }
     char buf[65536];

@@ -1,14 +1,16 @@
-# M2 状态（2026-11-27 11:19）
+# M2 状态（2026-11-27 11:27）
 
-## 已打通
-- 干净重置 sysroot + 干净重装流程可用（native resetSysroot + rawfile restage）。
-- 已可用命令：bash、coreutils、jq、curl、ssh（OpenSSH_9.6p1）。
-- apt update / install / dpkg unpack+configure 主链路可用；perl、perl-modules、libgdbm 全部设置成功。
-- 已修 shim：errno、假 root stat 归属、dirfd sidecar、raw 映射守卫、unlinkat(AT_REMOVEDIR)、symlink 物化、link sidecar 备份、账户工具拦截、ldconfig 拦截、apt no-recommends 配置。
+## 本轮新增修复
+- link_create_host_path 里 /proc/self/fd 改用裸 readlinkat（之前被 shim 的 readlink strip 成 guest 路径）。
+- write_sidecar/copy/物化前调用 ensure_parent_dirs（裸 mkdirat）自动建父目录。
+- open(O_CREAT) 路径统一 ensure_parent_dirs，修复 dpkg 在不存在父目录下创建 .dpkg-new。
+- dpkg cleanup rm 拦截改为递归删除 remove_tree_host（getdents64），修 Directory not empty。
 
-## 剩余（M2 收口最后两项）
-1. libsasl2-2 unpack：创建 './usr/share/doc/libsasl2-2/changelog.Debian.gz' 符号链接时父目录问题（即使预建 doc 目录仍失败，需看 transform 后的实际路径并补父目录创建逻辑）。
-2. git 安装：dpkg cleanup 报 'unable to remove newly-extracted version of /usr/share/doc/git/contrib/hooks: Directory not empty'，需修复目录型 .dpkg-new 的 rename/递归清理（当前 execve 层 rm 拦截只做非递归删除）。
+## 当前进度
+- libsasl2-modules-db：安装成功（RC=0）。
+- libsasl2-2 / libcurl3t64-gnutls / git：仍 RC=1（具体首条错误需在最新构建下再抓）。
+- 已稳定可用：bash/coreutils/jq/curl/ssh。
 
 ## 下一步
-- 修上述两点后重跑 M2 目标 16/16，然后进入 M3（node/npm）。
+1. 用最新构建抓 libsasl2-2 与 git 的首条 dpkg 错误（head -8），逐个修。
+2. 完成后跑 M2 全量，目标 16/16 → M3。
