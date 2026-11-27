@@ -24,69 +24,157 @@
 
 #include "../elfloader/elfloader.h"
 
-#define STARSHELL_FILES_DIR "/data/storage/el2/base/haps/entry/files"
-#define STARSHELL_SYSROOT_DIR STARSHELL_FILES_DIR "/sysroot"
+#include <limits.h>
 
-static void ensure_sysroot_applets(void) {
-    const char *base = "/data/storage/el2/base/haps/entry/files/sysroot";
-    const char *bin_dir = "/data/storage/el2/base/haps/entry/files/sysroot/bin";
-    const char *usr_bin = "/data/storage/el2/base/haps/entry/files/sysroot/usr/bin";
-    const char *home_dir = "/data/storage/el2/base/haps/entry/files/home";
-    const char *tmp_dir = "/data/storage/el2/base/haps/entry/files/tmp";
+static char g_files_dir[PATH_MAX] = {0};
+static char g_sysroot_dir[PATH_MAX] = {0};
+
+void starshell_set_files_dir(const char *files_dir) {
+    if (!files_dir || !*files_dir) {
+        return;
+    }
+    snprintf(g_files_dir, sizeof(g_files_dir), "%s", files_dir);
+    snprintf(g_sysroot_dir, sizeof(g_sysroot_dir), "%s/sysroot", files_dir);
+}
+
+static const char *starshell_files_dir(void) {
+    if (g_files_dir[0]) {
+        return g_files_dir;
+    }
+    const char *env = getenv("STARSHELL_FILES_DIR");
+    if (env && *env) {
+        starshell_set_files_dir(env);
+        return g_files_dir;
+    }
+    dprintf(STDERR_FILENO, "[procmgr] error: filesDir not injected by ArkTS\r\n");
+    return NULL;
+}
+
+static const char *starshell_sysroot_dir(void) {
+    if (g_sysroot_dir[0]) {
+        return g_sysroot_dir;
+    }
+    const char *env = getenv("STARSHELL_SYSROOT");
+    if (env && *env) {
+        snprintf(g_sysroot_dir, sizeof(g_sysroot_dir), "%s", env);
+        return g_sysroot_dir;
+    }
+    if (starshell_files_dir()) {
+        return g_sysroot_dir;
+    }
+    return NULL;
+}
+
+static void ensure_sysroot_applets(const char *files_dir, const char *sysroot_dir) {
+    char home_dir[PATH_MAX];
+    char tmp_dir[PATH_MAX];
+    char bin_dir[PATH_MAX];
+    char usr_dir[PATH_MAX];
+    char usr_bin[PATH_MAX];
+    char sys_tmp[PATH_MAX];
+    char etc_dir[PATH_MAX];
+    snprintf(home_dir, sizeof(home_dir), "%s/home", files_dir);
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/tmp", files_dir);
+    snprintf(bin_dir, sizeof(bin_dir), "%s/bin", sysroot_dir);
+    snprintf(usr_dir, sizeof(usr_dir), "%s/usr", sysroot_dir);
+    snprintf(usr_bin, sizeof(usr_bin), "%s/usr/bin", sysroot_dir);
+    snprintf(sys_tmp, sizeof(sys_tmp), "%s/tmp", sysroot_dir);
+    snprintf(etc_dir, sizeof(etc_dir), "%s/etc", sysroot_dir);
+
     mkdir(home_dir, 0700);
     chmod(home_dir, 0700);
     mkdir(tmp_dir, 0700);
     chmod(tmp_dir, 0700);
-    mkdir(base, 0755);
+    mkdir(sysroot_dir, 0755);
     mkdir(bin_dir, 0755);
-    mkdir("/data/storage/el2/base/haps/entry/files/sysroot/usr", 0755);
+    mkdir(usr_dir, 0755);
     mkdir(usr_bin, 0755);
-    mkdir("/data/storage/el2/base/haps/entry/files/sysroot/tmp", 0777);
-    mkdir("/data/storage/el2/base/haps/entry/files/sysroot/etc", 0755);
+    mkdir(sys_tmp, 0777);
+    mkdir(etc_dir, 0755);
     {
         /* apt/dpkg expect these state directories to exist (normally created by postinst). */
-        static const char *const dirs[] = {
-            "/data/storage/el2/base/haps/entry/files/sysroot/var",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/apt",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/apt/lists",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/apt/lists/partial",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/cache",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/cache/apt",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/cache/apt/archives",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/cache/apt/archives/partial",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/dpkg",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/lib/dpkg/updates",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/log",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/log/apt",
-            "/data/storage/el2/base/haps/entry/files/sysroot/var/tmp",
+        static const char *const subdirs[] = {
+            "var",
+            "var/lib",
+            "var/lib/apt",
+            "var/lib/apt/lists",
+            "var/lib/apt/lists/partial",
+            "var/cache",
+            "var/cache/apt",
+            "var/cache/apt/archives",
+            "var/cache/apt/archives/partial",
+            "var/lib/dpkg",
+            "var/lib/dpkg/updates",
+            "var/log",
+            "var/log/apt",
+            "var/tmp",
             NULL,
         };
-        for (int i = 0; dirs[i]; i++) mkdir(dirs[i], 0755);
+        char dir_buf[PATH_MAX];
+        for (int i = 0; subdirs[i]; i++) {
+            snprintf(dir_buf, sizeof(dir_buf), "%s/%s", sysroot_dir, subdirs[i]);
+            mkdir(dir_buf, 0755);
+        }
     }
     {
-        const char *resolv = "/data/storage/el2/base/haps/entry/files/sysroot/etc/resolv.conf";
-        if (access(resolv, R_OK) != 0) {
-            int rfd = open(resolv, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        char cfg_path[PATH_MAX];
+        snprintf(cfg_path, sizeof(cfg_path), "%s/etc/resolv.conf", sysroot_dir);
+        if (access(cfg_path, R_OK) != 0) {
+            int rfd = open(cfg_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             if (rfd >= 0) {
                 dprintf(rfd, "nameserver 223.5.5.5\nnameserver 8.8.8.8\n");
                 close(rfd);
             }
         }
-        const char *hosts = "/data/storage/el2/base/haps/entry/files/sysroot/etc/hosts";
-        if (access(hosts, R_OK) != 0) {
-            int hfd = open(hosts, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        snprintf(cfg_path, sizeof(cfg_path), "%s/etc/hosts", sysroot_dir);
+        if (access(cfg_path, R_OK) != 0) {
+            int hfd = open(cfg_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             if (hfd >= 0) {
                 dprintf(hfd, "127.0.0.1 localhost\n::1 localhost\n");
                 close(hfd);
             }
         }
-        const char *npmrc = "/data/storage/el2/base/haps/entry/files/sysroot/etc/npmrc";
-        if (access(npmrc, R_OK) != 0) {
-            int nfd = open(npmrc, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        snprintf(cfg_path, sizeof(cfg_path), "%s/etc/npmrc", sysroot_dir);
+        if (access(cfg_path, R_OK) != 0) {
+            int nfd = open(cfg_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             if (nfd >= 0) {
                 dprintf(nfd, "foreground-scripts=true\n");
                 close(nfd);
+            }
+        }
+        char bashrc_path[PATH_MAX];
+        snprintf(bashrc_path, sizeof(bashrc_path), "%s/home/.bashrc", files_dir);
+        int need_osc133 = 1;
+        int bfd_r = open(bashrc_path, O_RDONLY | O_CLOEXEC);
+        if (bfd_r >= 0) {
+            char rbuf[4096];
+            ssize_t rn = read(bfd_r, rbuf, sizeof(rbuf) - 1);
+            close(bfd_r);
+            if (rn > 0) {
+                rbuf[rn] = '\0';
+                if (strstr(rbuf, "133;A") != NULL) {
+                    need_osc133 = 0;
+                }
+            }
+        }
+        if (need_osc133) {
+            int bfd_w = open(bashrc_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            if (bfd_w >= 0) {
+                dprintf(bfd_w,
+                        "\n# StarShell OSC 133 semantic prompt integration\n"
+                        "__starshell_osc133_precmd() {\n"
+                        "  printf '\\033]133;D;%%d\\007\\033]133;A\\007' \"$?\"\n"
+                        "}\n"
+                        "if [[ \"${PROMPT_COMMAND:-}\" != *\"__starshell_osc133_precmd\"* ]]; then\n"
+                        "  PROMPT_COMMAND=\"__starshell_osc133_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}\"\n"
+                        "fi\n"
+                        "if [[ \"${PS1:-}\" != *\"133;B\"* ]]; then\n"
+                        "  PS1=\"${PS1:-}\\[\\033]133;B\\007\\]\"\n"
+                        "fi\n"
+                        "if [[ \"${PS0:-}\" != *\"133;C\"* ]]; then\n"
+                        "  PS0=\"${PS0:-}\\[\\033]133;C\\007\\]\"\n"
+                        "fi\n");
+                close(bfd_w);
             }
         }
     }
@@ -102,7 +190,7 @@ static void ensure_sysroot_applets(void) {
     /* P0-6: stale zero-byte applet stubs shadowed the real rootfs binaries and broke PATH
        lookups inside the guest (e.g. cat/dpkg). Remove them; toybox dispatch happens by
        basename in exec_shim and does not need placeholder files. */
-    char path[256];
+    char path[PATH_MAX];
     struct stat st;
     for (int i = 0; applets[i]; i++) {
         snprintf(path, sizeof(path), "%s/%s", bin_dir, applets[i]);
@@ -145,7 +233,8 @@ static void install_guest_seccomp(void) {
    the SoftPTY socketpair, prepare the sysroot and export the guest environment.
    `shell_path` is what `SHELL` points at (recovery mksh or the rootfs bash). */
 static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
-                                const char *ws_file, const char *shell_path) {
+                                const char *ws_file, const char *shell_path,
+                                const char *files_dir, const char *sysroot_dir) {
     setsid();
 
     if (dup2(master_fd, STDIN_FILENO) < 0 ||
@@ -157,32 +246,39 @@ static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
         close(master_fd);
     }
 
-    ensure_sysroot_applets();
-    (void)chdir(STARSHELL_FILES_DIR "/home");
+    ensure_sysroot_applets(files_dir, sysroot_dir);
+    char home_buf[PATH_MAX];
+    char tmp_buf[PATH_MAX];
+    char buf[PATH_MAX * 2];
+    snprintf(home_buf, sizeof(home_buf), "%s/home", files_dir);
+    snprintf(tmp_buf, sizeof(tmp_buf), "%s/tmp", files_dir);
+    (void)chdir(home_buf);
 
     setenv("TERM", "xterm-256color", 1);
     setenv("COLORTERM", "truecolor", 1);
-    setenv("TERMINFO_DIRS", STARSHELL_SYSROOT_DIR "/lib/terminfo:" STARSHELL_SYSROOT_DIR "/usr/share/terminfo", 1);
-    setenv("STARSHELL_SYSROOT", STARSHELL_SYSROOT_DIR, 1);
+    snprintf(buf, sizeof(buf), "%s/lib/terminfo:%s/usr/share/terminfo", sysroot_dir, sysroot_dir);
+    setenv("TERMINFO_DIRS", buf, 1);
+    setenv("STARSHELL_SYSROOT", sysroot_dir, 1);
     setenv("SHELL", shell_path, 1);
-    setenv("HOME", STARSHELL_FILES_DIR "/home", 1);
-    setenv("PWD", STARSHELL_FILES_DIR "/home", 1);
-    setenv("TMPDIR", STARSHELL_FILES_DIR "/tmp", 1);
-    setenv("TMUX_TMPDIR", STARSHELL_FILES_DIR "/tmp", 1);
-    setenv("LOCPATH", STARSHELL_SYSROOT_DIR "/usr/lib/locale", 1);
+    setenv("HOME", home_buf, 1);
+    setenv("PWD", home_buf, 1);
+    setenv("TMPDIR", tmp_buf, 1);
+    setenv("TMUX_TMPDIR", tmp_buf, 1);
+    snprintf(buf, sizeof(buf), "%s/usr/lib/locale", sysroot_dir);
+    setenv("LOCPATH", buf, 1);
     setenv("LANG", "C.UTF-8", 1);
-    setenv("GIT_EXEC_PATH", STARSHELL_SYSROOT_DIR "/usr/lib/git-core", 1);
-    setenv("GIT_TEMPLATE_DIR", STARSHELL_SYSROOT_DIR "/usr/share/git-core/templates", 1);
-    setenv("GIT_SSL_CAINFO", STARSHELL_SYSROOT_DIR "/etc/ssl/certs/ca-certificates.crt", 1);
-    setenv("CURL_CA_BUNDLE", STARSHELL_SYSROOT_DIR "/etc/ssl/certs/ca-certificates.crt", 1);
+    snprintf(buf, sizeof(buf), "%s/usr/lib/git-core", sysroot_dir);
+    setenv("GIT_EXEC_PATH", buf, 1);
+    snprintf(buf, sizeof(buf), "%s/usr/share/git-core/templates", sysroot_dir);
+    setenv("GIT_TEMPLATE_DIR", buf, 1);
+    snprintf(buf, sizeof(buf), "%s/etc/ssl/certs/ca-certificates.crt", sysroot_dir);
+    setenv("GIT_SSL_CAINFO", buf, 1);
+    setenv("CURL_CA_BUNDLE", buf, 1);
     setenv("DPKG_PAGER", "cat", 1);
     setenv("STARSHELL_FAKE_ROOT", "1", 1);
-    setenv("PATH",
-           STARSHELL_SYSROOT_DIR "/usr/bin:"
-           STARSHELL_SYSROOT_DIR "/bin:"
-           STARSHELL_SYSROOT_DIR "/usr/sbin:"
-           STARSHELL_SYSROOT_DIR "/sbin",
-           1);
+    snprintf(buf, sizeof(buf), "%s/usr/bin:%s/bin:%s/usr/sbin:%s/sbin",
+             sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir);
+    setenv("PATH", buf, 1);
     char cols_buf[16], rows_buf[16];
     snprintf(cols_buf, sizeof(cols_buf), "%u", (unsigned)cols);
     snprintf(rows_buf, sizeof(rows_buf), "%u", (unsigned)rows);
@@ -196,9 +292,9 @@ static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
 }
 
 /* Creates the shared winsize side-channel file consumed by the TTY shim's TIOCGWINSZ. */
-static void make_winsize_file(char *out, size_t cap, uint16_t cols, uint16_t rows) {
+static void make_winsize_file(const char *files_dir, char *out, size_t cap, uint16_t cols, uint16_t rows) {
     static unsigned int ws_seq = 0;
-    snprintf(out, cap, STARSHELL_FILES_DIR "/tmp/starshell_ws_%d_%u", (int)getpid(), ++ws_seq);
+    snprintf(out, cap, "%s/tmp/starshell_ws_%d_%u", files_dir, (int)getpid(), ++ws_seq);
     int wfd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (wfd >= 0) {
         uint16_t dims[2] = {cols, rows};
@@ -235,7 +331,9 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
                                              const char *const *argv,
                                              uint16_t cols,
                                              uint16_t rows) {
-    if (!so_path || !symbol_name) {
+    const char *files_dir = starshell_files_dir();
+    const char *sysroot_dir = starshell_sysroot_dir();
+    if (!so_path || !symbol_name || !files_dir || !sysroot_dir) {
         return NULL;
     }
 
@@ -244,8 +342,8 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
         return NULL;
     }
 
-    char ws_file[128];
-    make_winsize_file(ws_file, sizeof(ws_file), cols, rows);
+    char ws_file[PATH_MAX];
+    make_winsize_file(files_dir, ws_file, sizeof(ws_file), cols, rows);
 
     int argc = 0;
     if (argv) {
@@ -263,8 +361,10 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
 
     if (pid == 0) {
         close(sv[0]);
-        session_child_setup(sv[1], cols, rows, ws_file, STARSHELL_SYSROOT_DIR "/bin/sh");
-        chmod(STARSHELL_SYSROOT_DIR "/bin/sh", 0755);
+        char sh_path[PATH_MAX];
+        snprintf(sh_path, sizeof(sh_path), "%s/bin/sh", sysroot_dir);
+        session_child_setup(sv[1], cols, rows, ws_file, sh_path, files_dir, sysroot_dir);
+        chmod(sh_path, 0755);
         setenv("STARSHELL_RECOVERY", "1", 1);
 
         void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
@@ -294,7 +394,9 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
                                                  const char *const *argv,
                                                  uint16_t cols,
                                                  uint16_t rows) {
-    if (!elf_path || !*elf_path) {
+    const char *files_dir = starshell_files_dir();
+    const char *sysroot_dir = starshell_sysroot_dir();
+    if (!elf_path || !*elf_path || !files_dir || !sysroot_dir) {
         return NULL;
     }
 
@@ -303,8 +405,8 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         return NULL;
     }
 
-    char ws_file[128];
-    make_winsize_file(ws_file, sizeof(ws_file), cols, rows);
+    char ws_file[PATH_MAX];
+    make_winsize_file(files_dir, ws_file, sizeof(ws_file), cols, rows);
 
     int argc = 0;
     if (argv) {
@@ -322,18 +424,18 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
 
     if (pid == 0) {
         close(sv[0]);
-        session_child_setup(sv[1], cols, rows, ws_file, elf_path);
+        session_child_setup(sv[1], cols, rows, ws_file, elf_path, files_dir, sysroot_dir);
         /* Guest rootfs binaries load through the patched glibc + fs shim. */
-        setenv("LD_LIBRARY_PATH",
-               STARSHELL_SYSROOT_DIR "/lib:"
-               STARSHELL_SYSROOT_DIR "/lib64:"
-               STARSHELL_SYSROOT_DIR "/lib/aarch64-linux-gnu:"
-               STARSHELL_SYSROOT_DIR "/lib/x86_64-linux-gnu:"
-               STARSHELL_SYSROOT_DIR "/usr/lib:"
-               STARSHELL_SYSROOT_DIR "/usr/lib/aarch64-linux-gnu:"
-               STARSHELL_SYSROOT_DIR "/usr/lib/x86_64-linux-gnu",
-               1);
-        setenv("LD_PRELOAD", STARSHELL_SYSROOT_DIR "/lib/libfs_shim_glibc.so", 1);
+        char ld_path[PATH_MAX * 4];
+        char ld_preload[PATH_MAX];
+        snprintf(ld_path, sizeof(ld_path),
+                 "%s/lib:%s/lib64:%s/lib/aarch64-linux-gnu:%s/lib/x86_64-linux-gnu:"
+                 "%s/usr/lib:%s/usr/lib/aarch64-linux-gnu:%s/usr/lib/x86_64-linux-gnu",
+                 sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir,
+                 sysroot_dir, sysroot_dir, sysroot_dir);
+        setenv("LD_LIBRARY_PATH", ld_path, 1);
+        snprintf(ld_preload, sizeof(ld_preload), "%s/lib/libfs_shim_glibc.so", sysroot_dir);
+        setenv("LD_PRELOAD", ld_preload, 1);
 
         extern char **environ;
         char *default_argv[] = {(char *)elf_path, NULL};

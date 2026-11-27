@@ -123,6 +123,7 @@ pub mod ffi {
     pub type GhosttyKeyEncoder = *mut c_void;
     pub type GhosttyKeyEvent = *mut c_void;
     pub type GhosttyCell = u64;
+    pub type GhosttyRow = u64;
 
     pub const GHOSTTY_SUCCESS: GhosttyResult = 0;
     pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: i32 = 6;
@@ -174,7 +175,10 @@ pub mod ffi {
         pub len: usize,
     }
     pub const GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY: i32 = 1;
+    pub const GHOSTTY_RENDER_STATE_ROW_DATA_RAW: i32 = 2;
     pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: i32 = 3;
+    pub const GHOSTTY_ROW_DATA_SEMANTIC_PROMPT: i32 = 6;
+    pub const GHOSTTY_ROW_SEMANTIC_NONE: i32 = 0;
     pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW: i32 = 1;
     pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE: i32 = 2;
     pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR: i32 = 5;
@@ -400,6 +404,7 @@ pub mod ffi {
             out: *mut c_void,
         ) -> GhosttyResult;
         pub fn ghostty_cell_get(cell: GhosttyCell, data: i32, out: *mut c_void) -> GhosttyResult;
+        pub fn ghostty_row_get(row: GhosttyRow, data: i32, out: *mut c_void) -> GhosttyResult;
 
         pub fn ghostty_render_state_image_iterator_new(
             allocator: *const c_void,
@@ -473,6 +478,7 @@ pub struct VtTerminal {
     #[cfg(not(feature = "ghostty-ffi"))]
     cursor_row: u16,
     cells: Vec<VtCell>,
+    row_semantic: Vec<u8>,
     dirty: bool,
     #[cfg(feature = "ghostty-ffi")]
     raw: ffi::GhosttyTerminal,
@@ -591,6 +597,7 @@ impl VtTerminal {
             #[cfg(not(feature = "ghostty-ffi"))]
             cursor_row: 0,
             cells: vec![VtCell::default(); len],
+            row_semantic: vec![0; rows as usize],
             dirty: true,
             #[cfg(feature = "ghostty-ffi")]
             raw,
@@ -1009,6 +1016,23 @@ impl VtTerminal {
             while ffi::ghostty_render_state_row_iterator_next(self.row_iter)
                 && row_idx < self.rows as usize
             {
+                let mut raw_row: ffi::GhosttyRow = 0;
+                if ffi::ghostty_render_state_row_get(
+                    self.row_iter,
+                    ffi::GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                    (&mut raw_row as *mut ffi::GhosttyRow).cast::<c_void>(),
+                ) == ffi::GHOSTTY_SUCCESS
+                {
+                    let mut sem: i32 = ffi::GHOSTTY_ROW_SEMANTIC_NONE;
+                    let _ = ffi::ghostty_row_get(
+                        raw_row,
+                        ffi::GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
+                        (&mut sem as *mut i32).cast::<c_void>(),
+                    );
+                    if row_idx < self.row_semantic.len() {
+                        self.row_semantic[row_idx] = sem as u8;
+                    }
+                }
                 let mut row_dirty = true;
                 let _ = ffi::ghostty_render_state_row_get(
                     self.row_iter,
@@ -1181,6 +1205,7 @@ impl VtTerminal {
         }
         self.cells
             .resize((cols as usize) * (rows as usize), VtCell::default());
+        self.row_semantic.resize(rows as usize, 0);
         #[cfg(feature = "ghostty-ffi")]
         self.sync_render_state();
         self.dirty = true;
@@ -1534,27 +1559,30 @@ impl VtTerminal {
         }
     }
 
-    /// Extracts the OSC 133 command block (or contiguous non-empty lines) around `row`.
+    /// Extracts the OSC 133 semantic command block (or contiguous non-empty lines if
+    /// no semantic prompt markers are present) around `row`.
     pub fn get_command_block_at(&self, row: u16) -> String {
         if row >= self.rows {
             return String::new();
         }
-        let is_prompt = |text: &str| {
-            let t = text.trim_start();
-            t.starts_with("$ ") || t.starts_with("# ") || t == "$" || t == "#"
+        let has_osc133 = self.row_semantic.iter().any(|&s| s != 0);
+        let is_boundary = |r: u16| -> bool {
+            if has_osc133 {
+                self.row_semantic.get(r as usize).copied().unwrap_or(0) != 0
+            } else {
+                self.row_text(r).is_empty()
+            }
         };
         let mut start = row;
         while start > 0 {
-            let prev = self.row_text(start - 1);
-            if prev.is_empty() || is_prompt(&prev) {
+            if is_boundary(start - 1) {
                 break;
             }
             start -= 1;
         }
         let mut end = row;
         while end + 1 < self.rows {
-            let next = self.row_text(end + 1);
-            if next.is_empty() || is_prompt(&next) {
+            if is_boundary(end + 1) {
                 break;
             }
             end += 1;
