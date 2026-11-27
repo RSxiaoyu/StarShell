@@ -400,6 +400,34 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
     return rc;
 }
 
+/* dpkg cleanup shells out to rm for .dpkg-new leftovers; directories that are really
+   symlink sidecars confuse rm. Best-effort remove them and report success. */
+static int dpkg_cleanup_rm(int argc, char *const argv[]) {
+    if (argc < 2) return 0;
+    const char *base = strrchr(argv[0] ? argv[0] : "", '/');
+    base = base ? base + 1 : (argv[0] ? argv[0] : "");
+    if (strcmp(base, "rm") != 0) return 0;
+    int has_dpkg_new = 0;
+    for (int i = 1; i < argc; i++) {
+        if (argv[i] && strstr(argv[i], ".dpkg-new")) { has_dpkg_new = 1; break; }
+    }
+    if (!has_dpkg_new) return 0;
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!arg || arg[0] == '-') continue;
+        if (!strstr(arg, ".dpkg-new")) continue;
+        char host[PATH_MAX];
+        const char *mapped = guest_to_host_raw(arg, host, sizeof(host));
+        char sidecar[PATH_MAX];
+        if (make_sidecar_path(mapped, sidecar, sizeof(sidecar)) == 0) {
+            syscall(SYS_unlinkat, AT_FDCWD, sidecar, 0);
+        }
+        syscall(SYS_unlinkat, AT_FDCWD, mapped, 0);
+        syscall(SYS_unlinkat, AT_FDCWD, mapped, AT_REMOVEDIR);
+    }
+    return 1;
+}
+
 static int is_fake_ok_tool(const char *p) {
     if (!p) return 0;
     const char *base = strrchr(p, '/');
@@ -419,6 +447,11 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
     /* ldconfig is killed by the sandbox seccomp policy; the runtime uses LD_LIBRARY_PATH,
        so treat it as a successful no-op no matter which package (re)installed it. */
     if (is_fake_ok_tool(pathname)) _exit(0);
+    {
+        int argc0 = 0;
+        while (argv && argv[argc0]) argc0++;
+        if (dpkg_cleanup_rm(argc0, argv)) _exit(0);
+    }
     pathname = remap_shell_path(pathname);
     char mapped[PATH_MAX];
     pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
