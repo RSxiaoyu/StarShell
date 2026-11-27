@@ -24,6 +24,7 @@ import { RuntimeShellState } from '../state/AppShellState';
 
 const DOMAIN = 0x0000;
 const GLIBC_BUILD_TAG = 'ohos-2.43-r1';
+const ROOTFS_VERSION = 'ubuntu-26.04-r1';
 const ABI_ARM64 = 'arm64-v8a';
 const ABI_X86_64 = 'x86_64';
 
@@ -48,6 +49,36 @@ export default class EntryAbility extends UIAbility {
   }
 
   private async initRuntimeAsync(abi: string): Promise<void> {
+    const filesDir = this.context.filesDir;
+    const sysroot = `${filesDir}/sysroot`;
+    const versionPath = `${sysroot}/.starshell-rootfs-version`;
+    let versionMatch = false;
+    try {
+      if (fileIo.accessSync(versionPath)) {
+        versionMatch = fileIo.readTextSync(versionPath).trim() === ROOTFS_VERSION;
+      }
+    } catch (_e) {
+      versionMatch = false;
+    }
+    if (!versionMatch) {
+      try {
+        if (fileIo.accessSync(sysroot)) {
+          fileIo.rmdirSync(sysroot);
+          hilog.info(DOMAIN, 'testTag', 'cleared old sysroot for rootfs upgrade -> %{public}s', ROOTFS_VERSION);
+        }
+      } catch (err) {
+        hilog.warn(DOMAIN, 'testTag', 'clear old sysroot failed: %{public}s', JSON.stringify(err));
+      }
+      const archive = `${filesDir}/rootfs-${abi}.tar.gz`;
+      try {
+        if (fileIo.accessSync(archive)) {
+          fileIo.unlinkSync(archive);
+        }
+      } catch (_e) {
+        // Ignore if archive does not exist.
+      }
+      termBridge.prepareRuntimeAbi(sysroot, abi);
+    }
     await this.stageRuntimeAsync(abi);
     await this.ensureRootfsAsync(abi);
   }
@@ -155,21 +186,36 @@ export default class EntryAbility extends UIAbility {
       const filesDir = this.context.filesDir;
       const sysroot = `${filesDir}/sysroot`;
       const marker = `${sysroot}/.starshell-rootfs`;
-      if (fileIo.accessSync(marker)) {
-        hilog.info(DOMAIN, 'testTag', 'rootfs already staged');
+      const versionPath = `${sysroot}/.starshell-rootfs-version`;
+      let versionMatch = false;
+      try {
+        if (fileIo.accessSync(versionPath)) {
+          versionMatch = fileIo.readTextSync(versionPath).trim() === ROOTFS_VERSION;
+        }
+      } catch (_e) {
+        versionMatch = false;
+      }
+      if (fileIo.accessSync(marker) && versionMatch) {
+        hilog.info(DOMAIN, 'testTag', 'rootfs already staged (%{public}s)', ROOTFS_VERSION);
         this.runtimeState().rootfsStaged = true;
         return;
       }
       const archive = `${filesDir}/rootfs-${abi}.tar.gz`;
       let needsCopy = true;
       try {
-        needsCopy = fileIo.statSync(archive).size < 28000000;
+        needsCopy = !versionMatch || fileIo.statSync(archive).size < 28000000;
       } catch (err) {
         needsCopy = true;
       }
       if (needsCopy) {
         await this.copyRootfsAsync('rootfs/ubuntu-base.tar.gz', archive);
         hilog.info(DOMAIN, 'testTag', 'rootfs archive copied');
+      }
+      const verFd = fileIo.openSync(versionPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      try {
+        await fileIo.write(verFd.fd, new util.TextEncoder().encodeInto(`${ROOTFS_VERSION}\n`).buffer);
+      } finally {
+        fileIo.closeSync(verFd);
       }
       this.startRootfsStage(archive, sysroot);
     } catch (err) {

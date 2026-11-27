@@ -199,25 +199,13 @@ fn rootfs_normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn rootfs_skip_entry(relative: &Path, dest: &Path) -> bool {
+fn rootfs_skip_entry(relative: &Path, _dest: &Path) -> bool {
     let text = relative.to_string_lossy();
-    if text == "etc/resolv.conf"
+    text == "etc/resolv.conf"
         || text == "etc/hosts"
         || text.starts_with("etc/ssl/")
         || text == "etc/ld.so.cache"
         || text.starts_with("dev/")
-    {
-        return true;
-    }
-    // Preserve patched glibc / ld.so / shim already staged before extraction.
-    if (text == "lib/ld-linux-aarch64.so.1"
-        || text == "lib/libfs_shim_glibc.so"
-        || text.starts_with("lib/aarch64-linux-gnu/"))
-        && dest.join(relative).is_file()
-    {
-        return true;
-    }
-    false
 }
 
 #[cfg(unix)]
