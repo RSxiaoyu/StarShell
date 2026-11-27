@@ -80,6 +80,38 @@ first segment maps offset 0 at vaddr 0.
 - `npm` (which pulls python3) is blocked behind this nodejs step; the env fixes make python3 itself
   work on a clean runtime.
 
+## 2026-11-27 late: sidecar-following ld.so (terminal fix)
+
+- Rebuilt patched glibc 2.39 with a `dl-load.c` patch (`_dl_ohos_open_sidecar`): when
+  `open_verify` cannot open a shared object, it follows `<path>.starshell_sym` up to 8 hops
+  (relative targets supported) and loads the real file. `.starshell_sym` is now the single
+  truth for symlinks: the shim no longer materializes/copies, has no pending queue and no
+  sweep mode.
+- `link()`/`linkat()`: native hardlink first; on EACCES/EPERM/EXDEV the shim copies the
+  sidecar for symlink-to-symlink hardlinks and byte-copies real files preserving mode.
+- Two additional fixes were required and verified:
+  1. `exec_script` handed the interpreter a **host staging path** as argv[1]; it now strips
+     the sysroot prefix (npm/npx scripts could not find their own .js payload before).
+  2. The rootfs extractor overwrites `sysroot/lib/ld-linux-aarch64.so.1` with the merged-usr
+     rootfs copy; `EntryAbility` now re-runs `stageRuntime()` after extraction completes
+     (tag `ohos-2.39-r5`).
+- apt is pinned away from libc6 (`/etc/apt/preferences.d/99starshell-hold`, verified candidate
+  `(none)`); `update-alternatives` is treated as a no-op because the compiled C tool cannot see
+  sidecar symlinks and package real paths already exist.
+- Clean runtime: `apt-get install -y --no-install-recommends nodejs npm` now **configures
+  completely** (`dpkg --configure -a` passes) and `node -v` prints `v18.19.1`.
+
+## New blocker: V8 JavaScript heap
+
+- Running any JS (`node -e "console.log(1)"`, npm/npx scripts) fails with
+  `Fatal javascript OOM in MemoryChunk allocation failed during deserialization` / `Trace/breakpoint
+  trap`. The engine's large virtual reservation/memory-chunk mmap appears to be rejected by the
+  sandbox (plain `node -v` works because it does not initialize V8).
+- Next: measure `ulimit -v`/`/proc/self/limits` inside the guest, probe large `mmap(PROT_NONE)`
+  reservations, then either raise the limit in procmgr or run node with a build/flag set that
+  avoids the reservation (e.g. pointer-compression disabled). `.bin`/postinstall acceptance is
+  blocked on this step.
+
 ## Remaining blocker for `npm`
 
 - `apt-get install nodejs npm` unpacks the node-* tree but configuration fails because

@@ -117,6 +117,98 @@ SPAWNI_BLOCK = re.compile(
     r"\s*&args\);.*?\n#endif\n", re.S)
 SPAWNI_BLOCK_NEW = "  /* OHOS_PATCHED: skip clone3 (sandbox SIGSYS). */\n  args.use_clone3 = false;\n"
 
+OPEN_VERIFY_OPEN = re.compile(
+    r"  if \(fd == -1\)\n"
+    r"    /\* Open the file\.  We always open files read-only\.  \*/\n"
+    r"    fd = __open64_nocancel \(name, O_RDONLY \| O_CLOEXEC\);")
+OPEN_VERIFY_OPEN_NEW = "\n".join([
+    "  if (fd == -1)",
+    "    {",
+    "      /* Open the file.  We always open files read-only.  */",
+    "      fd = __open64_nocancel (name, O_RDONLY | O_CLOEXEC);",
+    "      if (fd == -1)",
+    "        /* OHOS_PATCHED: follow .starshell_sym sidecar symlinks. */",
+    "        fd = _dl_ohos_open_sidecar (name);",
+    "    }",
+    "",
+])
+
+SIDECAR_HELPER = """
+/* OHOS_PATCHED: the HarmonyOS app sandbox denies symlink(2); guest symlinks live in
+   "<path>.starshell_sym" sidecars ("STARSHELL_SYM:<target>").  Follow them here so
+   shared-object symlinks resolve during loading (8 hops, relative targets supported). */
+static int
+_dl_ohos_open_sidecar (const char *name)
+{
+  char cur[PATH_MAX];
+  if (name == NULL)
+    return -1;
+  size_t len = strlen (name);
+  if (len == 0 || len >= sizeof (cur))
+    return -1;
+  memcpy (cur, name, len + 1);
+  for (int hop = 0; hop < 8; ++hop)
+    {
+      static const char suffix[] = ".starshell_sym";
+      char side[PATH_MAX + sizeof suffix];
+      if (len + sizeof suffix > sizeof side)
+        return -1;
+      memcpy (side, cur, len);
+      memcpy (side + len, suffix, sizeof suffix);
+      int sfd = __open64_nocancel (side, O_RDONLY | O_CLOEXEC);
+      if (sfd < 0)
+        return -1;
+      char buf[PATH_MAX + 32];
+      ssize_t n = __read_nocancel (sfd, buf, sizeof (buf) - 1);
+      __close_nocancel (sfd);
+      static const char magic[] = "STARSHELL_SYM:";
+      if (n <= (ssize_t) (sizeof (magic) - 1))
+        {
+          __set_errno (ENOENT);
+          return -1;
+        }
+      buf[n] = '\\0';
+      if (memcmp (buf, magic, sizeof (magic) - 1) != 0)
+        {
+          __set_errno (ENOENT);
+          return -1;
+        }
+      const char *target = buf + sizeof (magic) - 1;
+      if (target[0] == '/')
+        {
+          len = strlen (target);
+          if (len >= sizeof (cur))
+            {
+              __set_errno (ENAMETOOLONG);
+              return -1;
+            }
+          memcpy (cur, target, len + 1);
+        }
+      else
+        {
+          const char *slash = strrchr (cur, '/');
+          size_t dlen = slash ? (size_t) (slash - cur) : 0;
+          size_t tlen = strlen (target);
+          if (dlen + 1 + tlen >= sizeof (cur))
+            {
+              __set_errno (ENAMETOOLONG);
+              return -1;
+            }
+          cur[dlen] = '/';
+          memcpy (cur + dlen + 1, target, tlen + 1);
+          len = dlen + 1 + tlen;
+        }
+      int rfd = __open64_nocancel (cur, O_RDONLY | O_CLOEXEC);
+      if (rfd >= 0)
+        return rfd;
+    }
+  __set_errno (ENOENT);
+  return -1;
+}
+
+"""
+
+
 
 def patch(path, pattern, repl, what):
     text = pathlib.Path(path).read_text()
@@ -140,6 +232,17 @@ def main():
         p.write_text(text)
     patch(root / "sysdeps/unix/sysv/linux/clone-internal.c", CLONE3_FN, lambda m: CLONE3_FN_NEW, "clone-internal")
     patch(root / "sysdeps/unix/sysv/linux/spawni.c", SPAWNI_BLOCK, lambda m: SPAWNI_BLOCK_NEW, "spawni")
+    dl_load = root / "elf/dl-load.c"
+    text = dl_load.read_text()
+    if MARK not in text:
+        marker = "static int\nopen_verify (const char *name, int fd,"
+        if marker not in text:
+            sys.exit("open_verify definition not found")
+        text = text.replace(marker, SIDECAR_HELPER + marker, 1)
+        text, n = OPEN_VERIFY_OPEN.subn(lambda m: OPEN_VERIFY_OPEN_NEW, text, count=1)
+        if n != 1:
+            sys.exit("open_verify open site not found")
+        dl_load.write_text(text)
     p = root / "sysdeps/unix/sysv/linux/rseq-internal.h"
     text = p.read_text()
     if MARK not in text:

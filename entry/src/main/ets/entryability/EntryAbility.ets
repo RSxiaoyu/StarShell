@@ -22,7 +22,7 @@ import { util } from '@kit.ArkTS';
 import termBridge from 'libterm_bridge.so';
 
 const DOMAIN = 0x0000;
-const GLIBC_BUILD_TAG = 'ohos-2.39-r3';
+const GLIBC_BUILD_TAG = 'ohos-2.39-r5';
 const ABI_ARM64 = 'arm64-v8a';
 const ABI_X86_64 = 'x86_64';
 
@@ -70,7 +70,7 @@ export default class EntryAbility extends UIAbility {
       const libDir = `${sysroot}/lib`;
       const gnuDir = this.isX86(abi) ? `${libDir}/x86_64-linux-gnu` : `${libDir}/aarch64-linux-gnu`;
       const localeDir = `${sysroot}/usr/lib/locale/C.utf8`;
-      for (const dir of [`${filesDir}/home`, `${filesDir}/tmp`, sysroot, `${sysroot}/bin`, libDir, gnuDir, `${sysroot}/usr`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`, localeDir, `${sysroot}/tmp`, `${sysroot}/etc`, `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
+      for (const dir of [`${filesDir}/home`, `${filesDir}/tmp`, sysroot, `${sysroot}/bin`, libDir, gnuDir, `${sysroot}/usr`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`, localeDir, `${sysroot}/tmp`, `${sysroot}/etc`, `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`, `${sysroot}/etc/apt`, `${sysroot}/etc/apt/preferences.d`]) {
         if (!fileIo.accessSync(dir)) {
           fileIo.mkdirSync(dir, true);
         }
@@ -112,6 +112,15 @@ export default class EntryAbility extends UIAbility {
         fileIo.writeSync(tagFd.fd, tagBytes.buffer);
         fileIo.closeSync(tagFd);
         hilog.info(DOMAIN, 'testTag', 'runtime build refreshed: %{public}s:%{public}s', GLIBC_BUILD_TAG, abi);
+      }
+      if (!this.isX86(abi)) {
+        // Keep apt from replacing the rootfs libc: the runtime links against the
+        // patched glibc staged above, and an apt libc6 upgrade would mix versions.
+        const hold = 'Package: libc6 libc-bin libc6-dev libc-dev-bin\nPin: version *\nPin-Priority: -1\n';
+        const holdBytes = new util.TextEncoder().encodeInto(hold);
+        const holdFd = fileIo.openSync(`${sysroot}/etc/apt/preferences.d/99starshell-hold`, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        fileIo.writeSync(holdFd.fd, holdBytes.buffer);
+        fileIo.closeSync(holdFd);
       }
       for (const lc of ['LC_ADDRESS', 'LC_COLLATE', 'LC_CTYPE', 'LC_IDENTIFICATION', 'LC_MEASUREMENT', 'LC_MONETARY', 'LC_NAME', 'LC_NUMERIC', 'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME']) {
         installRaw(`locale/C.utf8/${lc}`, `${localeDir}/${lc}`);
@@ -185,6 +194,10 @@ export default class EntryAbility extends UIAbility {
         if (status.state === 2) {
           clearInterval(timer);
           hilog.info(DOMAIN, 'testTag', 'rootfs staged: %{public}s', status.detail);
+          // The rootfs extractor writes merged-usr /lib entries (including
+          // ld-linux-aarch64.so.1) over the staging area; re-install the patched
+          // runtime afterwards so new processes load the sandbox-compatible ld.so.
+          this.stageRuntime(this.runtimeAbi());
           AppStorage.setOrCreate('rootfsStaged', true);
         } else if (status.state === 3) {
           clearInterval(timer);
