@@ -38,3 +38,14 @@
    application cursor mode.
 3. Attach lifecycle: detach on background / re-attach on foreground, keep event subscriptions.
 4. Multi-IME matrix on the phone: 小艺 / 百度 / 搜狗 (Chinese commit, cursor slide, delete).
+## Settings sheet / lifecycle (2026-11-27)
+
+- Opening the settings `bindSheet` steals window focus; the IME client is detached while the
+  page keeps running. The page therefore hides the keyboard and detaches **before** the sheet
+  opens, and resets its attach flag when the sheet closes so the next terminal tap performs a
+  fresh `attachWithUIContext`. `showIme` retries once (detach + re-attach) before falling back
+  to the sentinel TextInput.
+- Event subscriptions are cleared with `controller.off(...)` before re-subscribing, so a
+  detach/re-attach cycle cannot double-deliver input.
+- Session exit semantics: the native side marks the tab dead and emits the session event; the
+  page closes that tab immediately and terminates the ability when it was the last session.

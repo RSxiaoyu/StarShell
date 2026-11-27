@@ -1,3 +1,4 @@
+import { common } from '@kit.AbilityKit';
 import { BusinessError, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { inputMethod } from '@kit.IMEKit';
 import termBridge from 'libterm_bridge.so';
@@ -20,9 +21,9 @@ const IME_SENTINEL: string = ' ';
 // keyboard, so the sentinel path stays the default. Flip to true for B1 device
 // validation (falls back automatically if attach fails).
 const USE_IME_ATTACH: boolean = true;
-const KEY_HEIGHT: number = 34;
+const KEY_HEIGHT: number = 32;
 const KEY_GAP: number = 1;
-const KEY_BAR_COLUMNS: number = 8;
+const KEY_BAR_COLUMNS: number = 12;
 
 @Entry
 @Component
@@ -33,7 +34,7 @@ struct Index {
   @State showNativeSelect: boolean = false;
   @State viewportText: string = '';
   @State imeBuffer: string = IME_SENTINEL;
-  @State showSettings: boolean = false;
+  @State @Watch('onSettingsChanged') showSettings: boolean = false;
   @State fontScale: number = 1.0;
   @State cursorStyle: number = 0;
   @State tabs: TabInfo[] = [];
@@ -51,29 +52,26 @@ struct Index {
   private lastTabsSignature: string = '';
   @StorageLink('safeTop') safeTop: number = 0;
   @StorageLink('safeBottom') safeBottom: number = 0;
+  @StorageLink('keyboardVisible') keyboardVisible: boolean = false;
   private reportedRendererFailure: boolean = false;
+  // Termux-style compact extra-keys row: one row by default, FN toggles the
+  // secondary row (function keys / navigation / paste / settings).
   private mainKeys: KeyDef[] = [
-    { id: 'esc', label: 'ESC' }, { id: 'tab', label: 'TAB' },
-    { id: 'ctrl', label: 'CTRL' }, { id: 'alt', label: 'ALT' },
-    { id: 'left', label: '←' }, { id: 'up', label: '↑' },
-    { id: 'down', label: '↓' }, { id: 'right', label: '→' }
+    { id: 'esc', label: 'ESC' }, { id: 'ctrl', label: 'CTRL' },
+    { id: 'alt', label: 'ALT' }, { id: 'tab', label: 'TAB' },
+    { id: 'slash', label: '/' }, { id: 'dash', label: '-' },
+    { id: 'pipe', label: '|' }, { id: 'left', label: '←' },
+    { id: 'down', label: '↓' }, { id: 'up', label: '↑' },
+    { id: 'right', label: '→' }, { id: 'fn', label: '⋯' }
   ];
   private fnKeys: KeyDef[] = [
     { id: 'f1', label: 'F1' }, { id: 'f2', label: 'F2' },
     { id: 'f3', label: 'F3' }, { id: 'f4', label: 'F4' },
     { id: 'f5', label: 'F5' }, { id: 'f6', label: 'F6' },
-    { id: 'f7', label: 'F7' }, { id: 'f8', label: 'F8' }
-  ];
-  private mainUtilKeys: KeyDef[] = [
-    { id: 'slash', label: '/' }, { id: 'dash', label: '-' },
-    { id: 'pipe', label: '|' }, { id: 'tilde', label: '~' },
-    { id: 'fn', label: 'FN' }, { id: 'paste', label: '' },
-    { id: 'settings', label: '⚙' }
-  ];
-  private fnUtilKeys: KeyDef[] = [
+    { id: 'f7', label: 'F7' }, { id: 'f8', label: 'F8' },
     { id: 'home', label: 'HOME' }, { id: 'end', label: 'END' },
     { id: 'pgup', label: 'PGUP' }, { id: 'pgdn', label: 'PGDN' },
-    { id: 'fn', label: 'FN' }, { id: 'paste', label: '' },
+    { id: 'tilde', label: '~' }, { id: 'paste', label: '' },
     { id: 'settings', label: '⚙' }
   ];
 
@@ -108,7 +106,7 @@ struct Index {
     try {
       termBridge.setEventSink((kind: number, detail: string) => {
         if (kind === 1) {
-          this.refreshTabs();
+          this.handleSessionEvent();
         } else if (kind === 2 && !this.reportedRendererFailure) {
           this.reportedRendererFailure = true;
           this.toast('渲染错误：' + detail);
@@ -225,34 +223,56 @@ struct Index {
 
   /** Attach to the system input method (real editor client) and show the keyboard. */
   private async showIme(showKeyboard: boolean): Promise<void> {
-    try {
-      if (!this.imeAttached) {
-        const cursor = this.cursorInfoForIme();
-        const config: inputMethod.TextConfig = {
-          inputAttribute: {
-            textInputType: inputMethod.TextInputType.NONE,
-            enterKeyType: inputMethod.EnterKeyType.NONE
-          },
-          cursorInfo: cursor
-        };
-        // B1: attach on demand while the window is focused, and let the attach
-        // itself show the keyboard (an immediate showTextInput right after attach
-        // made the emulator's IME app foreground itself and get killed).
-        const options: inputMethod.AttachOptions = { showKeyboard: showKeyboard };
-        await this.imeController.attachWithUIContext(this.getUIContext(), config, options);
-        this.imeAttached = true;
-        this.bindImeEvents();
-        console.info('[ime] attached showKeyboard=' + showKeyboard);
-      } else if (showKeyboard) {
-        await this.imeController.showTextInput();
+    let failure: BusinessError | undefined = undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (!this.imeAttached) {
+          const config: inputMethod.TextConfig = {
+            inputAttribute: {
+              textInputType: inputMethod.TextInputType.NONE,
+              enterKeyType: inputMethod.EnterKeyType.NONE
+            },
+            cursorInfo: this.cursorInfoForIme()
+          };
+          const options: inputMethod.AttachOptions = { showKeyboard: showKeyboard };
+          await this.imeController.attachWithUIContext(this.getUIContext(), config, options);
+          this.imeAttached = true;
+          this.bindImeEvents();
+          console.info('[ime] attached showKeyboard=' + showKeyboard);
+        } else if (showKeyboard) {
+          await this.imeController.showTextInput();
+        }
+        this.updateImeCursor();
+        return;
+      } catch (err) {
+        // A focus change (e.g. closing the settings sheet) can invalidate the
+        // client while the flag still says attached; detach and retry once.
+        console.warn('[ime] attach attempt ' + attempt + ' failed: ' + JSON.stringify(err));
+        failure = err as BusinessError;
+        this.imeAttached = false;
+        this.imeEventsBound = false;
+        await this.detachIme();
       }
-      this.updateImeCursor();
-    } catch (err) {
-      // Fall back to the sentinel TextInput if the platform rejects the attach.
-      this.imeAttached = false;
-      this.useSentinel = true;
-      this.reportError('绑定输入法', err as BusinessError);
     }
+    this.useSentinel = true;
+    if (failure !== undefined) {
+      this.reportError('绑定输入法', failure);
+    }
+  }
+
+  private async detachIme(): Promise<void> {
+    try {
+      await this.imeController.hideTextInput();
+    } catch (err) {
+      // Keyboard may already be hidden.
+    }
+    try {
+      await this.imeController.detach();
+    } catch (err) {
+      // Already detached or no client.
+    }
+    this.imeAttached = false;
+    this.imeEventsBound = false;
   }
 
   private async hideImeKeyboard(): Promise<void> {
@@ -263,6 +283,51 @@ struct Index {
       await this.imeController.hideTextInput();
     } catch (err) {
       // Keyboard may already be hidden.
+    }
+  }
+
+  /** Opening the settings sheet steals window focus from the IME client; detach
+   *  before showing it and force a fresh attach when it closes. */
+  private onSettingsChanged(): void {
+    if (this.showSettings) {
+      this.hideImeKeyboard();
+      this.detachIme();
+    } else {
+      this.imeAttached = false;
+      this.imeEventsBound = false;
+    }
+  }
+
+  /** A session exited: Termux-like behaviour is to close that tab immediately and
+   *  leave the app when the last session is gone. */
+  private handleSessionEvent(): void {
+    this.refreshTabs();
+    const dead = this.tabs.filter((tab: TabInfo) => !tab.alive);
+    if (dead.length === 0) {
+      return;
+    }
+    if (this.tabs.length <= 1) {
+      this.quitApp();
+      return;
+    }
+    for (const tab of dead) {
+      try {
+        termBridge.closeTab(tab.id);
+      } catch (err) {
+        console.error('[session] close exited tab failed: ' + JSON.stringify(err));
+      }
+    }
+    this.refreshTabs();
+  }
+
+  private quitApp(): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      context.terminateSelf().catch((err: BusinessError) => {
+        console.error('[session] terminateSelf failed: ' + JSON.stringify(err));
+      });
+    } catch (err) {
+      console.error('[session] terminateSelf failed: ' + JSON.stringify(err));
     }
   }
 
@@ -322,6 +387,15 @@ struct Index {
 
   private bindImeEventsInner(): void {
     const controller = this.imeController;
+    // A detach/re-attach cycle must not leave duplicate listeners behind.
+    controller.off('insertText');
+    controller.off('deleteLeft');
+    controller.off('deleteRight');
+    controller.off('moveCursor');
+    controller.off('sendFunctionKey');
+    controller.off('selectByRange');
+    controller.off('selectByMovement');
+    controller.off('handleExtendAction');
     controller.on('insertText', (text: string) => {
       console.info('[ime] insertText ' + JSON.stringify(text));
       this.termWrite(text);
@@ -505,9 +579,9 @@ struct Index {
   PasteKey() {
     Column() {
       PasteButton({ icon: PasteIconStyle.LINES, buttonType: ButtonType.Normal })
-        .width(this.unitWidth * 2 - KEY_GAP * 2)
-        .height(30)
-        .iconSize(16)
+        .width(this.cellWidth())
+        .height(KEY_HEIGHT - 4)
+        .iconSize(14)
         .iconColor('#D8DEE9')
         .backgroundColor('#05070A')
         .borderRadius(4)
@@ -522,7 +596,7 @@ struct Index {
           }
         })
     }
-    .width(this.unitWidth * 2)
+    .width(this.unitWidth)
     .height(KEY_HEIGHT)
     .justifyContent(FlexAlign.Center)
   }
@@ -787,56 +861,65 @@ struct Index {
 
       Column({ space: 2 }) {
         Row() {
-          ForEach(this.fnActive ? this.fnKeys : this.mainKeys, (key: KeyDef) => {
-            if (key.id === 'paste') {
-              this.PasteKey()
-            } else {
-              Text(key.label)
-                .width(this.cellWidth())
-                .height(KEY_HEIGHT)
-                .margin({ left: KEY_GAP, right: KEY_GAP })
-                .fontSize(12)
-                .fontWeight(this.isKeyActive(key.id) ? FontWeight.Bold : FontWeight.Medium)
-                .fontColor(this.isKeyActive(key.id) ? '#7DCFFF' : '#D8DEE9')
-                .textAlign(TextAlign.Center)
-                .backgroundColor(this.isKeyActive(key.id) ? '#16202C' : '#000000')
-                .borderRadius(4)
-                .focusable(false)
-                .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
-                .onClick(() => {
-                  this.onKeyTap(key.id);
-                })
-            }
+          ForEach(this.mainKeys, (key: KeyDef) => {
+            Text(key.label)
+              .width(this.cellWidth())
+              .height(KEY_HEIGHT)
+              .margin({ left: KEY_GAP, right: KEY_GAP })
+              .fontSize(12)
+              .fontWeight(this.isKeyActive(key.id) ? FontWeight.Bold : FontWeight.Medium)
+              .fontColor(this.isKeyActive(key.id) ? '#7DCFFF' : '#D8DEE9')
+              .textAlign(TextAlign.Center)
+              .backgroundColor(this.isKeyActive(key.id) ? '#16202C' : '#000000')
+              .borderRadius(4)
+              .focusable(false)
+              .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
+              .onClick(() => {
+                this.onKeyTap(key.id);
+              })
           }, (key: KeyDef) => key.id)
         }
         .width('100%')
-        Row() {
-          ForEach(this.fnActive ? this.fnUtilKeys : this.mainUtilKeys, (key: KeyDef) => {
-            if (key.id === 'paste') {
-              this.PasteKey()
-            } else {
-              Text(key.label)
-                .width(this.cellWidth())
-                .height(KEY_HEIGHT)
-                .margin({ left: KEY_GAP, right: KEY_GAP })
-                .fontSize(12)
-                .fontWeight(this.isKeyActive(key.id) ? FontWeight.Bold : FontWeight.Medium)
-                .fontColor(this.isKeyActive(key.id) ? '#7DCFFF' : '#D8DEE9')
-                .textAlign(TextAlign.Center)
-                .backgroundColor(this.isKeyActive(key.id) ? '#16202C' : '#000000')
-                .borderRadius(4)
-                .focusable(false)
-                .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
-                .onClick(() => {
-                  this.onKeyTap(key.id);
-                })
+
+        if (this.fnActive) {
+          Scroll() {
+            Row({ space: 2 }) {
+              ForEach(this.fnKeys, (key: KeyDef) => {
+                if (key.id === 'paste') {
+                  this.PasteKey()
+                } else {
+                  Text(key.label)
+                    .width(this.cellWidth())
+                    .height(KEY_HEIGHT)
+                    .fontSize(12)
+                    .fontWeight(this.isKeyActive(key.id) ? FontWeight.Bold : FontWeight.Medium)
+                    .fontColor(this.isKeyActive(key.id) ? '#7DCFFF' : '#D8DEE9')
+                    .textAlign(TextAlign.Center)
+                    .backgroundColor(this.isKeyActive(key.id) ? '#16202C' : '#000000')
+                    .borderRadius(4)
+                    .focusable(false)
+                    .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
+                    .onClick(() => {
+                      this.onKeyTap(key.id);
+                    })
+                }
+              }, (key: KeyDef) => key.id)
             }
-          }, (key: KeyDef) => key.id)
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
         }
-        .width('100%')
       }
       .width('100%')
-      .padding({ left: 6, right: 6, top: 4, bottom: 8 + this.safeBottom })
+      .padding({
+        left: 6,
+        right: 6,
+        top: 2,
+        // The soft keyboard already shrinks the window (RESIZE); the navigation
+        // inset must not be added on top of the keys in that state.
+        bottom: this.keyboardVisible ? 2 : 6 + this.safeBottom
+      })
       .backgroundColor('#000000')
       .onAreaChange((oldValue: Area, newValue: Area) => {
         const width = newValue.width as number;

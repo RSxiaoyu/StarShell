@@ -223,6 +223,9 @@ export default class EntryAbility extends UIAbility {
         win.on('avoidAreaChange', () => {
           this.applySafeArea(win);
         });
+        win.on('keyboardHeightChange', (height: number) => {
+          AppStorage.setOrCreate('keyboardVisible', height > 0);
+        });
       });
       hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
     });
