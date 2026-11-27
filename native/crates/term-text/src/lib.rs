@@ -165,6 +165,11 @@ impl TextEngine {
         self.atlas_reset_happened = true;
     }
 
+    /// Side length of the square R8 atlas.
+    pub fn atlas_size(&self) -> u32 {
+        self.atlas_size
+    }
+
     /// Returns the number of loaded font faces in `fontdb`.
     pub fn loaded_face_count(&self) -> usize {
         self.font_system.db().faces().count()

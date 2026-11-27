@@ -33,7 +33,19 @@
 - `resize()` now detects a format change and rebuilds the render pass + pipelines before
   creating framebuffers (previously only framebuffers were recreated with the old render pass).
 
+### Vulkan submit outside the state lock
+
+- The render thread now builds a frame payload (`FrameBuild`: bg/glyph instances, the packed
+  dirty atlas region, owned Kitty quads) under `STATE`, takes the renderer out of the state,
+  drops the lock, and only then runs `acquire_next_image` / submit / present. A stalled
+  compositor can no longer block IME input or N-API calls on the UI thread.
+- After submission the renderer is put back and the atlas/rows are marked uploaded under a
+  short lock; render errors surface through the existing event sink.
+- Verified on Pura X: banner/prompt render, IME typing updates the grid, long-press selection
+  still paints the highlight.
+
 ## Remaining
 
-- lock split (renderer/TextEngine owned by the render thread, UI snapshot handoff),
+- full lock split: glyph rasterization (`TextEngine`) still happens under the state lock
+  while building the frame payload; moving it to the render thread is the next step,
 - first-frame before staging: render the banner before rootfs extraction completes.

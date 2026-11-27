@@ -12,10 +12,10 @@ use napi_ohos::bindgen_prelude::{FnArgs, Function, Object};
 use napi_ohos::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_ohos::{Env, Result};
 use ohos_xcomponent_binding::{NativeXComponent, WindowRaw, XComponent, XComponentRaw};
-use term_render_vk::{CellInstance, KittyDrawQuad, VkRenderer};
+use term_render_vk::{CellInstance, KittyDrawQuad, VkError, VkRenderer};
 use term_text::TextEngine;
 use term_transport::{SessionDriver, SoftPtyDriver};
-use term_vt::{KittyImagePixels, VtTerminal, cell_flags};
+use term_vt::{VtTerminal, cell_flags};
 
 const ATLAS_SIZE: u32 = 2048;
 const BASE_FONT_PX: f32 = 34.0;
@@ -168,6 +168,89 @@ fn ensure_render_thread() {
     });
 }
 
+/// Atlas region pixels (tightly packed rows) plus the (x, y, w, h) rect.
+type AtlasPayload = (Vec<u8>, (u32, u32, u32, u32));
+
+/// GPU payload for one frame, built under the state lock and submitted without it.
+struct FrameBuild {
+    bg: Vec<CellInstance>,
+    glyph: Vec<CellInstance>,
+    atlas: Option<AtlasPayload>,
+    images: Vec<OwnedQuad>,
+    empty: bool,
+}
+
+impl FrameBuild {
+    fn empty() -> Self {
+        Self {
+            bg: Vec::new(),
+            glyph: Vec::new(),
+            atlas: None,
+            images: Vec::new(),
+            empty: true,
+        }
+    }
+}
+
+/// Kitty image quad payload owned by the frame build (pixels may be absent when
+/// the GPU already holds the image).
+struct OwnedQuad {
+    image_id: u32,
+    generation: u64,
+    rect: [f32; 4],
+    source: (u32, u32, u32, u32),
+    pixels: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// Submits the frame outside the global state lock so acquire/present (which may
+/// block on the compositor) never stalls terminal input or UI calls.
+fn submit_frame(
+    renderer: &mut VkRenderer,
+    frame: &FrameBuild,
+) -> std::result::Result<bool, VkError> {
+    renderer.mark_dirty();
+    if frame.empty {
+        return renderer.render_if_dirty(&[], &[], None);
+    }
+    let atlas = frame
+        .atlas
+        .as_ref()
+        .map(|(pixels, rect)| (pixels.as_slice(), *rect));
+    let mut quads = Vec::with_capacity(frame.images.len());
+    for owned in &frame.images {
+        let (tex_w, tex_h, pixels) = if let Some((w, h, data)) = &owned.pixels {
+            (*w, *h, Some((*w, *h, data.as_slice())))
+        } else if let Some((w, h)) = renderer.has_kitty_image(owned.image_id, owned.generation) {
+            (w, h, None)
+        } else {
+            continue;
+        };
+        if tex_w == 0 || tex_h == 0 {
+            continue;
+        }
+        let (sx, sy, sw, sh) = owned.source;
+        let sw = if sw == 0 { tex_w.saturating_sub(sx) } else { sw };
+        let sh = if sh == 0 { tex_h.saturating_sub(sy) } else { sh };
+        quads.push(KittyDrawQuad {
+            image_id: owned.image_id,
+            generation: owned.generation,
+            rect: owned.rect,
+            uv: [
+                sx as f32 / tex_w as f32,
+                sy as f32 / tex_h as f32,
+                (sx + sw) as f32 / tex_w as f32,
+                (sy + sh) as f32 / tex_h as f32,
+            ],
+            pixels,
+        });
+    }
+    if quads.is_empty() {
+        renderer.render_if_dirty(&frame.bg, &frame.glyph, atlas)
+    } else {
+        renderer.render_if_dirty_with_images(&frame.bg, &frame.glyph, atlas, &quads)
+    }
+}
+
 /// Sole owner of Vulkan submission/presentation: UI threads only mutate state and wake this loop.
 fn render_thread_main() {
     loop {
@@ -223,25 +306,61 @@ fn render_thread_main() {
             unsafe { libc::read(fds[0].fd, (&mut buf as *mut u64).cast(), 8) };
         }
 
-        let Ok(mut guard) = STATE.lock() else {
-            log_message(LOG_ERROR, "terminal state lock poisoned; render thread stopped");
-            break;
+        let (frame, renderer) = {
+            let Ok(mut guard) = STATE.lock() else {
+                log_message(LOG_ERROR, "terminal state lock poisoned; render thread stopped");
+                break;
+            };
+            let Some(state) = guard.as_mut() else {
+                drop(guard);
+                continue;
+            };
+            state.pump_all_tabs();
+            let mut force = std::mem::take(&mut state.force_render);
+            if state.cursor_blink
+                && state.window_active
+                && state.last_blink.elapsed().as_millis() >= 530
+            {
+                state.cursor_visible = !state.cursor_visible;
+                state.last_blink = Instant::now();
+                force = true;
+            }
+            let renderer = state.renderer.take();
+            let frame = if renderer.is_some() {
+                state.build_frame(force)
+            } else {
+                None
+            };
+            (frame, renderer)
         };
-        let Some(state) = guard.as_mut() else {
-            drop(guard);
-            continue;
-        };
-        state.pump_all_tabs();
-        let mut force = std::mem::take(&mut state.force_render);
-        if state.cursor_blink && state.window_active && state.last_blink.elapsed().as_millis() >= 530 {
-            state.cursor_visible = !state.cursor_visible;
-            state.last_blink = Instant::now();
-            force = true;
+
+        if let (Some(mut renderer), Some(frame)) = (renderer, frame) {
+            let result = submit_frame(&mut renderer, &frame);
+            let Ok(mut guard) = STATE.lock() else {
+                log_message(LOG_ERROR, "terminal state lock poisoned; render thread stopped");
+                break;
+            };
+            if let Some(state) = guard.as_mut() {
+                state.renderer = Some(renderer);
+                match result {
+                    Ok(rendered) => state.apply_frame_result(rendered),
+                    Err(err) => {
+                        let message = format!("renderer submit failed: {err}");
+                        shell_log!(LOG_ERROR, "{message}");
+                        notify_event(EVENT_RENDER_ERROR, &message);
+                        state.last_error = Some(message);
+                    }
+                }
+                state.reap_dead_tabs();
+            }
+        } else {
+            let Ok(mut guard) = STATE.lock() else {
+                break;
+            };
+            if let Some(state) = guard.as_mut() {
+                state.reap_dead_tabs();
+            }
         }
-        if state.renderer.is_some() {
-            let _ = state.render_frame(force);
-        }
-        state.reap_dead_tabs();
     }
 }
 
@@ -368,22 +487,12 @@ impl AppState {
             }
         }
     }
-    fn render_frame(&mut self, force: bool) -> bool {
+    /// Builds this frame's GPU payload; the render thread submits it after
+    /// dropping the state lock so a stalled compositor cannot block the UI.
+    fn build_frame(&mut self, force: bool) -> Option<FrameBuild> {
         let tab = &mut self.tabs[self.active_tab];
-        let Some(renderer) = self.renderer.as_mut() else {
-            return false;
-        };
         if !force && !tab.vt.has_dirty_rows() {
-            return match renderer.render_if_dirty(&[], &[], None) {
-                Ok(rendered) => rendered,
-                Err(err) => {
-                    let message = format!("renderer present failed: {err}");
-                    shell_log!(LOG_ERROR, "{message}");
-                    notify_event(EVENT_RENDER_ERROR, &message);
-                    self.last_error = Some(message);
-                    false
-                }
-            };
+            return Some(FrameBuild::empty());
         }
 
         let cols = tab.vt.cols() as usize;
@@ -521,18 +630,34 @@ impl AppState {
         }
 
         let placements = tab.vt.image_placements();
-        let mut fetched_pixels: Vec<(u64, KittyImagePixels)> = Vec::new();
-        if !placements.is_empty() {
-            for p in &placements {
-                if renderer.has_kitty_image(p.image_id, p.generation).is_none()
-                    && !fetched_pixels
-                        .iter()
-                        .any(|(g, px)| px.image_id == p.image_id && *g == p.generation)
-                    && let Some(px) = tab.vt.kitty_image_rgba(p.image_id)
-                {
-                    fetched_pixels.push((p.generation, px));
-                }
+        let mut images: Vec<OwnedQuad> = Vec::with_capacity(placements.len());
+        for p in &placements {
+            if images
+                .iter()
+                .any(|q| q.image_id == p.image_id && q.generation == p.generation)
+            {
+                continue;
             }
+            let pixels = tab
+                .vt
+                .kitty_image_rgba(p.image_id)
+                .map(|px| (px.width, px.height, px.rgba));
+            let x_px =
+                SIDE_PAD_PX + (p.viewport_col as f32) * self.cell_w_px + p.cell_offset_x as f32;
+            let y_px =
+                TOP_PAD_PX + (p.viewport_row as f32) * self.cell_h_px + p.cell_offset_y as f32;
+            images.push(OwnedQuad {
+                image_id: p.image_id,
+                generation: p.generation,
+                rect: [
+                    -1.0 + (x_px / w_f) * 2.0,
+                    -1.0 + (y_px / h_f) * 2.0,
+                    (p.pixel_width as f32 / w_f) * 2.0,
+                    (p.pixel_height as f32 / h_f) * 2.0,
+                ],
+                source: (p.source_x, p.source_y, p.source_width, p.source_height),
+                pixels,
+            });
         }
 
         {
@@ -549,85 +674,37 @@ impl AppState {
                 );
             }
         }
-        renderer.mark_dirty();
-        let atlas = self.text.dirty_atlas();
-        let ok = if placements.is_empty() {
-            match renderer.render_if_dirty(&bg_instances, &glyph_instances, atlas) {
-                Ok(rendered) => rendered,
-                Err(err) => {
-                    let message = format!("renderer submit failed: {err}");
-                    shell_log!(LOG_ERROR, "{message}");
-                    notify_event(EVENT_RENDER_ERROR, &message);
-                    self.last_error = Some(message);
-                    false
-                }
+
+        // Pack the dirty atlas region into an owned buffer so the upload can run
+        // after the state lock is released.
+        let atlas = self.text.dirty_atlas().map(|(pixels, (rx, ry, rw, rh))| {
+            let size = self.text.atlas_size();
+            let (rx, ry) = (rx.min(size.saturating_sub(1)), ry.min(size.saturating_sub(1)));
+            let rw = rw.min(size - rx).max(1);
+            let rh = rh.min(size - ry).max(1);
+            let mut region = Vec::with_capacity((rw * rh) as usize);
+            for row in 0..rh {
+                let start = ((ry + row) * size + rx) as usize;
+                let end = start + rw as usize;
+                region.extend_from_slice(&pixels[start..end.min(pixels.len())]);
             }
-        } else {
-            let mut quads = Vec::with_capacity(placements.len());
-            for p in &placements {
-                let cached = renderer.has_kitty_image(p.image_id, p.generation);
-                let fetched = fetched_pixels
-                    .iter()
-                    .find(|(g, px)| px.image_id == p.image_id && *g == p.generation);
-                let (tex_w, tex_h, pixels) = if let Some((w, h)) = cached {
-                    (w, h, None)
-                } else if let Some((_, px)) = fetched {
-                    (px.width, px.height, Some((px.width, px.height, px.rgba.as_slice())))
-                } else {
-                    continue;
-                };
-                if tex_w == 0 || tex_h == 0 {
-                    continue;
-                }
-                let x_px = SIDE_PAD_PX
-                    + (p.viewport_col as f32) * self.cell_w_px
-                    + p.cell_offset_x as f32;
-                let y_px = TOP_PAD_PX
-                    + (p.viewport_row as f32) * self.cell_h_px
-                    + p.cell_offset_y as f32;
-                let ndc_x = -1.0 + (x_px / w_f) * 2.0;
-                let ndc_y = -1.0 + (y_px / h_f) * 2.0;
-                let ndc_w = (p.pixel_width as f32 / w_f) * 2.0;
-                let ndc_h = (p.pixel_height as f32 / h_f) * 2.0;
-                let sw = if p.source_width == 0 {
-                    tex_w.saturating_sub(p.source_x)
-                } else {
-                    p.source_width
-                };
-                let sh = if p.source_height == 0 {
-                    tex_h.saturating_sub(p.source_y)
-                } else {
-                    p.source_height
-                };
-                let u0 = p.source_x as f32 / tex_w as f32;
-                let v0 = p.source_y as f32 / tex_h as f32;
-                let u1 = (p.source_x + sw) as f32 / tex_w as f32;
-                let v1 = (p.source_y + sh) as f32 / tex_h as f32;
-                quads.push(KittyDrawQuad {
-                    image_id: p.image_id,
-                    generation: p.generation,
-                    rect: [ndc_x, ndc_y, ndc_w, ndc_h],
-                    uv: [u0, v0, u1, v1],
-                    pixels,
-                });
-            }
-            match renderer.render_if_dirty_with_images(&bg_instances, &glyph_instances, atlas, &quads) {
-                Ok(rendered) => rendered,
-                Err(err) => {
-                    let message = format!("renderer submit failed: {err}");
-                    shell_log!(LOG_ERROR, "{message}");
-                    notify_event(EVENT_RENDER_ERROR, &message);
-                    self.last_error = Some(message);
-                    false
-                }
-            }
-        };
-        if ok {
+            (region, (rx, ry, rw, rh))
+        });
+
+        Some(FrameBuild {
+            bg: bg_instances,
+            glyph: glyph_instances,
+            atlas,
+            images,
+            empty: false,
+        })
+    }
+
+    /// Book-keeping after the render thread submitted (or skipped) a frame.
+    fn apply_frame_result(&mut self, rendered: bool) {
+        if rendered {
             self.text.mark_atlas_uploaded();
             self.tabs[self.active_tab].vt.clear_dirty_rows();
-            true
-        } else {
-            false
         }
     }
 }

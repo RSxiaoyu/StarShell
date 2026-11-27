@@ -1190,10 +1190,17 @@ impl VkRenderer {
         if !images.is_empty() {
             draw_sets.reserve(images.len());
             for q in images {
-                if let Some((w, h, rgba)) = q.pixels
-                    && w > 0
-                    && h > 0
-                {
+                let upload_pixels = match q.pixels {
+                    Some((w, h, rgba))
+                        if w > 0
+                            && h > 0
+                            && self.has_kitty_image(q.image_id, q.generation).is_none() =>
+                    {
+                        Some((w, h, rgba))
+                    }
+                    _ => None,
+                };
+                if let Some((w, h, rgba)) = upload_pixels {
                     let (gpu_idx, staging) =
                         self.create_kitty_gpu_image(q.image_id, q.generation, w, h, rgba)?;
                     uploaded_staging.push((gpu_idx, staging));
@@ -1297,29 +1304,22 @@ impl VkRenderer {
             if let Some((pixels, dirty_rect)) = atlas_r8 {
                 // Upload only the dirty bounding box: the atlas is reused across
                 // frames, so preserve the previously uploaded pixels.
-                let atlas_size = self.atlas.size;
                 let (rx, ry, rw, rh) = dirty_rect;
-                let rx = rx.min(atlas_size.saturating_sub(1));
-                let ry = ry.min(atlas_size.saturating_sub(1));
-                let rw = rw.min(atlas_size - rx).max(1);
-                let rh = rh.min(atlas_size - ry).max(1);
+                let rgb = (rw, rh);
                 let row_stride = (rw + 3) & !3;
-                let expected = (atlas_size * atlas_size) as usize;
-                let src = if pixels.len() >= expected {
-                    pixels
-                } else {
-                    &pixels[..pixels.len().min(expected)]
-                };
+                let expected = (rgb.0 * rgb.1) as usize;
                 let staging_bytes = (row_stride * rh) as usize;
-                if staging_bytes > (atlas_size * atlas_size) as usize {
+                if pixels.len() < expected
+                    || staging_bytes > (self.atlas.size * self.atlas.size) as usize
+                {
                     return Err(VkError::AtlasRegionTooLarge);
                 }
                 let dst = self.atlas.staging.mapped;
                 for row in 0..rh {
-                    let src_row = ((ry + row) * atlas_size + rx) as usize;
+                    let src_row = (row * rw) as usize;
                     let dst_row = (row * row_stride) as usize;
                     core::ptr::copy_nonoverlapping(
-                        src.as_ptr().add(src_row),
+                        pixels.as_ptr().add(src_row),
                         dst.add(dst_row),
                         rw as usize,
                     );
