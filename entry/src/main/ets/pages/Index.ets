@@ -60,6 +60,9 @@ struct Index {
   @StorageLink('safeTop') safeTop: number = 0;
   @StorageLink('safeBottom') safeBottom: number = 0;
   @StorageLink('keyboardVisible') keyboardVisible: boolean = false;
+  // Set once the rootfs staging finished this launch; used to distinguish a real
+  // session exit from the first-launch window where bash does not exist yet.
+  @StorageLink('rootfsStaged') rootfsStaged: boolean = false;
   private reportedRendererFailure: boolean = false;
   // Termux-style compact extra-keys row: one row by default, FN toggles the
   // secondary row (function keys / navigation / paste / settings).
@@ -85,8 +88,6 @@ struct Index {
   aboutToAppear(): void {
     this.refreshTabs();
     this.registerEventSink();
-    // The IME kit requires preview-text subscriptions before attach.
-    this.bindPreviewEvents();
     this.useImeAttach = this.detectImeAttachSupport();
     if (!this.useImeAttach) {
       this.useSentinel = true;
@@ -352,6 +353,11 @@ struct Index {
     this.refreshTabs();
     const dead = this.tabs.filter((tab: TabInfo) => !tab.alive);
     if (dead.length === 0) {
+      return;
+    }
+    if (!this.rootfsStaged) {
+      // Cold start: the first spawn raced the rootfs extraction (no bash yet).
+      // Keep the tab; the native side spawns a real shell once staging finishes.
       return;
     }
     if (this.tabs.length <= 1) {

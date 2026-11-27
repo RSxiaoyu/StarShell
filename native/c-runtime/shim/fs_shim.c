@@ -196,31 +196,111 @@ static void ensure_parent_dirs(const char *host_path);
 static int copy_file_host(const char *src, const char *dst);
 static void normalize_path_inplace(char *path);
 
-/* For symlinks whose target is a regular file, materialize a hardlink/copy instead of a
-   sidecar: tools like dpkg --recursive must see a real file. */
-static int materialize_file_link(int dirfd, const char *target, const char *linkpath) {
-    char link_host[PATH_MAX];
-    if (link_create_host_path(dirfd, linkpath, link_host, sizeof(link_host)) != 0) return -1;
-    char target_host[PATH_MAX];
-    if (target && target[0] == '/') {
-        char tmp[PATH_MAX];
-        snprintf(target_host, sizeof(target_host), "%s", remap_sys_path(target, tmp, sizeof(tmp)));
-    } else if (target) {
-        char dir[PATH_MAX];
-        snprintf(dir, sizeof(dir), "%s", link_host);
-        char *slash = strrchr(dir, '/');
-        if (slash) *slash = '\0';
-        snprintf(target_host, sizeof(target_host), "%s/%s", dir, target);
-        normalize_path_inplace(target_host);
-    } else {
-        return -1;
-    }
+/* Create a real hardlink (or copy) at link_host pointing at target_host. */
+static int materialize_host_paths(const char *target_host, const char *link_host) {
     struct stat st;
     if (syscall(SYS_newfstatat, AT_FDCWD, target_host, &st, 0) < 0) return -1;
     if (!S_ISREG(st.st_mode)) return -1;
     long rc = syscall(SYS_linkat, AT_FDCWD, target_host, AT_FDCWD, link_host, 0);
     if (rc == 0) return 0;
     return copy_file_host(target_host, link_host);
+}
+
+static int resolve_link_paths(int dirfd, const char *target, const char *linkpath,
+                              char *link_host, size_t link_cap,
+                              char *target_host, size_t target_cap) {
+    if (link_create_host_path(dirfd, linkpath, link_host, link_cap) != 0) return -1;
+    if (!target) return -1;
+    if (target[0] == '/') {
+        char tmp[PATH_MAX];
+        snprintf(target_host, target_cap, "%s", remap_sys_path(target, tmp, sizeof(tmp)));
+    } else {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s", link_host);
+        char *slash = strrchr(dir, '/');
+        if (slash) *slash = '\0';
+        snprintf(target_host, target_cap, "%s/%s", dir, target);
+        normalize_path_inplace(target_host);
+    }
+    return 0;
+}
+
+/* For symlinks whose target is a regular file, materialize a hardlink/copy instead of a
+   sidecar: tools like dpkg --recursive must see a real file. */
+static int materialize_file_link(int dirfd, const char *target, const char *linkpath) {
+    char link_host[PATH_MAX], target_host[PATH_MAX];
+    if (resolve_link_paths(dirfd, target, linkpath, link_host, sizeof(link_host),
+                           target_host, sizeof(target_host)) != 0) {
+        return -1;
+    }
+    return materialize_host_paths(target_host, link_host);
+}
+
+/* Deferred materialization: dpkg creates a symlink before the file it points at is
+   unpacked, so remember (link, target) pairs and materialize them when the target
+   appears (openat / rename hooks) or when the link itself is exec'd. */
+#define PENDING_LINK_MAX 256
+static char g_pending_link[PENDING_LINK_MAX][PATH_MAX];
+static char g_pending_target[PENDING_LINK_MAX][PATH_MAX];
+static int g_pending_count = 0;
+
+static void materialize_pending_for(const char *created_host) {
+    if (!created_host || !*created_host || g_pending_count <= 0) return;
+    for (int i = 0; i < g_pending_count;) {
+        if (strcmp(g_pending_target[i], created_host) != 0) {
+            i++;
+            continue;
+        }
+        materialize_host_paths(g_pending_target[i], g_pending_link[i]);
+        int last = --g_pending_count;
+        if (last != i) {
+            memcpy(g_pending_link[i], g_pending_link[last], PATH_MAX);
+            memcpy(g_pending_target[i], g_pending_target[last], PATH_MAX);
+        }
+    }
+}
+
+static void record_pending_link(int dirfd, const char *target, const char *linkpath) {
+    if (g_pending_count >= PENDING_LINK_MAX) return;
+    char link_host[PATH_MAX], target_host[PATH_MAX];
+    if (resolve_link_paths(dirfd, target, linkpath, link_host, sizeof(link_host),
+                           target_host, sizeof(target_host)) != 0) {
+        return;
+    }
+    struct stat st;
+    if (syscall(SYS_newfstatat, AT_FDCWD, target_host, &st, 0) == 0) {
+        if (S_ISREG(st.st_mode)) {
+            materialize_host_paths(target_host, link_host);
+        }
+        return;
+    }
+    for (int i = 0; i < g_pending_count; i++) {
+        if (strcmp(g_pending_link[i], link_host) == 0) return;
+    }
+    snprintf(g_pending_link[g_pending_count], PATH_MAX, "%s", link_host);
+    snprintf(g_pending_target[g_pending_count], PATH_MAX, "%s", target_host);
+    g_pending_count++;
+}
+
+/* Materialize a sidecar link for a guest-absolute path, if one exists. */
+static void materialize_sidecar_guest(const char *guest_path) {
+    char mapped[PATH_MAX];
+    const char *host = remap_sys_path(guest_path, mapped, sizeof(mapped));
+    char target[PATH_MAX];
+    if (sidecar_at_host_path(host, target, sizeof(target)) != 1) return;
+    char target_host[PATH_MAX];
+    if (target[0] == '/') {
+        char tmp[PATH_MAX];
+        snprintf(target_host, sizeof(target_host), "%s", remap_sys_path(target, tmp, sizeof(tmp)));
+    } else {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s", host);
+        char *slash = strrchr(dir, '/');
+        if (slash) *slash = '\0';
+        snprintf(target_host, sizeof(target_host), "%s/%s", dir, target);
+        normalize_path_inplace(target_host);
+    }
+    materialize_host_paths(target_host, host);
 }
 
 __attribute__((visibility("default")))
@@ -234,6 +314,7 @@ int symlink(const char *target, const char *linkpath) {
     char host_link[PATH_MAX];
     if (link_create_host_path(AT_FDCWD, linkpath, host_link, sizeof(host_link)) == 0 &&
         write_sidecar_host(target, host_link) == 0) {
+        record_pending_link(AT_FDCWD, target, linkpath);
         return 0;
     }
     errno = sym_errno;
@@ -251,6 +332,7 @@ int symlinkat(const char *target, int newdirfd, const char *linkpath) {
     char host_link[PATH_MAX];
     if (link_create_host_path(newdirfd, linkpath, host_link, sizeof(host_link)) == 0 &&
         write_sidecar_host(target, host_link) == 0) {
+        record_pending_link(newdirfd, target, linkpath);
         return 0;
     }
     errno = sym_errno;
@@ -524,6 +606,11 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
     int argc = 0;
     while (argv && argv[argc]) argc++;
     char *const *use_env = starshell_env_merge(envp ? envp : environ);
+    /* A sidecar-only executable (dpkg-created symlink whose target appeared later)
+       is materialized on demand so the loader can map it. */
+    if (pathname && pathname[0] == '/') {
+        materialize_sidecar_guest(pathname);
+    }
     if (is_elf_file(pathname, resolved, sizeof(resolved))) {
         int rc = starshell_elf_load_and_exec(resolved, argc, argv, use_env);
         dprintf(2, "[shim] loader rc=%d errno=%d path=%s\n", rc, errno, resolved);
@@ -929,6 +1016,71 @@ static const char *guest_root(void) {
 
 /* Every guest process gets the runtime environment it needs even when a package
    maintainer script is started with a sanitized environment. */
+static void materialize_sweep_dir(const char *dir_host, int depth) {
+    if (depth > 6) return;
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, dir_host, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) return;
+    char buf[8192];
+    for (;;) {
+        long n = syscall(SYS_getdents64, fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (long off = 0; off < n;) {
+            struct shim_dirent64 *d = (struct shim_dirent64 *)(buf + off);
+            off += d->d_reclen;
+            if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..")) continue;
+            char child[PATH_MAX];
+            snprintf(child, sizeof(child), "%s/%s", dir_host, d->d_name);
+            size_t nl = strlen(d->d_name);
+            static const char suffix[] = ".starshell_sym";
+            size_t sl = sizeof(suffix) - 1;
+            if (nl > sl && strcmp(d->d_name + nl - sl, suffix) == 0) {
+                char link_host[PATH_MAX];
+                snprintf(link_host, sizeof(link_host), "%s", child);
+                link_host[strlen(link_host) - sl] = '\0';
+                int sfd = (int)syscall(SYS_openat, AT_FDCWD, child, O_RDONLY | O_CLOEXEC, 0);
+                if (sfd >= 0) {
+                    char tmp[PATH_MAX + 32];
+                    ssize_t rn = read(sfd, tmp, sizeof(tmp) - 1);
+                    close(sfd);
+                    if (rn > (ssize_t)strlen(SYM_MAGIC)) {
+                        tmp[rn] = '\0';
+                        if (strncmp(tmp, SYM_MAGIC, strlen(SYM_MAGIC)) == 0) {
+                            const char *target = tmp + strlen(SYM_MAGIC);
+                            char target_host[PATH_MAX];
+                            if (target[0] == '/') {
+                                char remapped[PATH_MAX];
+                                snprintf(target_host, sizeof(target_host), "%s",
+                                         remap_sys_path(target, remapped, sizeof(remapped)));
+                            } else {
+                                char dir[PATH_MAX];
+                                snprintf(dir, sizeof(dir), "%s", link_host);
+                                char *slash = strrchr(dir, '/');
+                                if (slash) *slash = '\0';
+                                snprintf(target_host, sizeof(target_host), "%s/%s", dir, target);
+                                normalize_path_inplace(target_host);
+                            }
+                            materialize_host_paths(target_host, link_host);
+                        }
+                    }
+                }
+                continue;
+            }
+            struct stat st;
+            if (syscall(SYS_newfstatat, AT_FDCWD, child, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISDIR(st.st_mode)) {
+                if (depth == 0 &&
+                    (!strcmp(d->d_name, "proc") || !strcmp(d->d_name, "dev") ||
+                     !strcmp(d->d_name, "sys") || !strcmp(d->d_name, "run") ||
+                     !strcmp(d->d_name, "tmp"))) {
+                    continue;
+                }
+                materialize_sweep_dir(child, depth + 1);
+            }
+        }
+    }
+    close(fd);
+}
+
 __attribute__((constructor))
 static void starshell_guest_env_init(void) {
     const char *root = guest_root();
@@ -949,6 +1101,9 @@ static void starshell_guest_env_init(void) {
         setenv("LD_PRELOAD", preload, 0);
     }
     rt_env_snapshot();
+    if (getenv("STARSHELL_MATERIALIZE_SYMLINKS")) {
+        materialize_sweep_dir(guest_root(), 0);
+    }
 }
 
 static int env_has(const char *const envp[], const char *key) {
@@ -1207,6 +1362,9 @@ static int shim_openat_impl(int dirfd, const char *pathname, int flags, mode_t m
     }
     long rc = syscall(SYS_openat, dirfd, pathname, flags, mode);
     if (rc < 0) return -1;
+    if ((flags & O_CREAT) && pathname && pathname[0] == '/') {
+        materialize_pending_for(pathname);
+    }
     return (int)rc;
 }
 
@@ -1765,6 +1923,7 @@ static int rename_host(const char *old_host, const char *new_host) {
         ensure_parent_dirs(new_host);
         long rc = syscall(SYS_renameat, AT_FDCWD, old_sc, AT_FDCWD, new_sc);
         if (rc < 0) return -1;
+        materialize_pending_for(new_host);
         return 0;
     }
     if (new_side) {
@@ -1773,6 +1932,7 @@ static int rename_host(const char *old_host, const char *new_host) {
     }
     long rc = syscall(SYS_renameat, AT_FDCWD, old_host, AT_FDCWD, new_host);
     if (rc < 0) return -1;
+    materialize_pending_for(new_host);
     return 0;
 }
 

@@ -31,6 +31,29 @@ first segment maps offset 0 at vaddr 0.
   completes on a TTY; Python compiles on import, so `py3compile/pycompile/py3clean` are treated
   as successful no-ops by the shim for now (documented workaround).
 
+## Deferred symlink materialization (2026-11-27, third pass)
+
+- The shim now records `(link, target)` pairs when a symlink's target is not yet unpacked and
+  materializes the real hardlink/copy as soon as the target appears: hooks on `openat` (O_CREAT),
+  `rename`/`renameat`/`renameat2` (dpkg's `.dpkg-new` landing), and an `execve` fallback for
+  sidecar-only executables. `STARSHELL_MATERIALIZE_SYMLINKS=1 <cmd>` runs a one-shot sweep over
+  the sysroot to repair links that already existed before the hooks (sidecar -> real file).
+- Sweep verified: `/usr/bin/node` became a real file.
+
+## New blocker discovered during node/npm verification
+
+- `apt-get install nodejs npm` on the existing sysroot also **upgraded libc6 in the rootfs**
+  (2.39-0ubuntu8.12). After that, guest processes start hitting
+  `ld.so: object '.../libfs_shim_glibc.so' from LD_PRELOAD cannot be preloaded (failed to map
+  segment)` and `libc.so.6: failed to map segment`, i.e. a mix of staged patched glibc and the
+  upgraded rootfs libc/ld.so breaks the executable-mapping patch path.
+- `node -v` additionally still cannot find `libuv.so.1` (the apt libuv package was only unpacked,
+  not configured, so its links were not materialized in that run).
+- Plan: re-stage a clean sysroot (fresh 24.04 base), then (a) verify the deferred materialization
+  hooks with a clean `apt-get install -y nodejs npm` that does NOT upgrade libc6 (pin libc6, or
+  flush the package lists to the base version), (b) run the node/npm/.bin/postinstall acceptance.
+  Rootfs re-staging discards the apt-installed packages from the debugging session.
+
 ## Remaining blocker for `npm`
 
 - `apt-get install nodejs npm` unpacks the node-* tree but configuration fails because
