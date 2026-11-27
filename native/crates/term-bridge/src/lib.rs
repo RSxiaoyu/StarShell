@@ -1283,7 +1283,7 @@ fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
 
     let (renderer, renderer_error) = match unsafe { VkRenderer::new(win.0, width, height, ATLAS_SIZE) } {
         Ok(renderer) => {
-            shell_log!(LOG_INFO, "vulkan renderer ready");
+            shell_log!(LOG_INFO, "vulkan renderer ready: {}", renderer.device_description());
             (Some(renderer), None)
         }
         Err(err) => {

@@ -862,6 +862,24 @@ impl VkRenderer {
         self.dirty = true;
     }
 
+    /// Human-readable GPU/driver identity for startup diagnostics (one-shot log).
+    pub fn device_description(&self) -> String {
+        let props =
+            unsafe { self.instance.get_physical_device_properties(self.physical_device) };
+        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) };
+        let api = props.api_version;
+        format!(
+            "gpu={} api={}.{}.{} driver=0x{:08x} vendor=0x{:04x} swapchain_fmt={:?}",
+            name.to_string_lossy(),
+            (api >> 22) & 0x7f,
+            (api >> 12) & 0x3ff,
+            api & 0xfff,
+            props.driver_version,
+            props.vendor_id,
+            self.format
+        )
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), VkError> {
         unsafe { self.device.device_wait_idle()? };
         for fb in self.framebuffers.drain(..) {
@@ -1233,6 +1251,14 @@ impl VkRenderer {
                 core::ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst, src_bytes.len());
             }
 
+            // The HarmonyOS emulator's Vulkan wrapper advertises HOST_COHERENT but
+            // does not actually make host writes visible; flush explicitly (a no-op
+            // on truly coherent memory).
+            self.device.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
+                .memory(self.instance_buffer.memory)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)])?;
+
             let cb = self.command_buffers[idx];
             self.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
             self.device.begin_command_buffer(
@@ -1245,6 +1271,10 @@ impl VkRenderer {
                 let expected = (self.atlas.size * self.atlas.size) as usize;
                 let copy_len = pixels.len().min(expected);
                 core::ptr::copy_nonoverlapping(pixels.as_ptr(), self.atlas.staging.mapped, copy_len);
+                self.device.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
+                    .memory(self.atlas.staging.memory)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)])?;
 
                 let to_transfer = [vk::ImageMemoryBarrier::default()
                     .old_layout(vk::ImageLayout::UNDEFINED)
@@ -1479,12 +1509,15 @@ impl VkRenderer {
                 self.frame_staging[idx].push(st);
             }
             match present_res {
-                Ok(true)
-                | Err(vk::Result::ERROR_OUT_OF_DATE_KHR)
-                | Err(vk::Result::SUBOPTIMAL_KHR) => {
+                // Suboptimal means "presented, but the swapchain is no longer ideal":
+                // keep using it and recreate lazily on OUT_OF_DATE. Recreating here
+                // destroys the swapchain we just presented, which some compositors
+                // (e.g. the HarmonyOS emulator) turn into a black surface.
+                Ok(false) => {}
+                Ok(true) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.resize(self.extent.width, self.extent.height)?;
                 }
-                Ok(false) => {}
                 Err(e) => return Err(VkError::Vk(e)),
             }
         }
