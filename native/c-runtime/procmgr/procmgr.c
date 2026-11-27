@@ -245,6 +245,16 @@ static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
     if (master_fd > STDERR_FILENO) {
         close(master_fd);
     }
+    {
+        struct stat tty_st;
+        if (fstat(STDIN_FILENO, &tty_st) == 0) {
+            char tty_id[64];
+            snprintf(tty_id, sizeof(tty_id), "%llu:%llu",
+                     (unsigned long long)tty_st.st_dev,
+                     (unsigned long long)tty_st.st_ino);
+            setenv("STARSHELL_TTY_INODE", tty_id, 1);
+        }
+    }
 
     ensure_sysroot_applets(files_dir, sysroot_dir);
     char home_buf[PATH_MAX];
@@ -276,8 +286,8 @@ static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
     setenv("CURL_CA_BUNDLE", buf, 1);
     setenv("DPKG_PAGER", "cat", 1);
     setenv("STARSHELL_FAKE_ROOT", "1", 1);
-    snprintf(buf, sizeof(buf), "%s/usr/bin:%s/bin:%s/usr/sbin:%s/sbin",
-             sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir);
+    snprintf(buf, sizeof(buf), "%s/usr/local/bin:%s/usr/bin:%s/bin:%s/usr/sbin:%s/sbin",
+             sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir);
     setenv("PATH", buf, 1);
     char cols_buf[16], rows_buf[16];
     snprintf(cols_buf, sizeof(cols_buf), "%u", (unsigned)cols);

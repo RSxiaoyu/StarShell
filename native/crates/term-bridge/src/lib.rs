@@ -899,6 +899,7 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         window_active: true,
         cursor_style: 0,
         last_blink: Instant::now(),
+        pending_resize_until: None,
         force_render: true,
         last_error,
     })
@@ -981,8 +982,7 @@ fn on_surface_changed(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
         }
         state.width = width;
         state.height = height;
-        state.recompute_grid();
-        let _ = finish_mutation(state, true);
+        state.pending_resize_until = Some(Instant::now() + std::time::Duration::from_millis(60));
         shell_log!(LOG_INFO, "surface resized {width}x{height}");
     }
     drop(guard);

@@ -10,9 +10,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #ifndef PR_SET_JIT
@@ -213,6 +215,40 @@ static int load_elf_image(const char *path,
     return 0;
 }
 
+static void crash_dbg_handler(int sig, siginfo_t *info, void *uctx) {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    uintptr_t pc = 0;
+#if defined(__aarch64__)
+    if (uc) pc = (uintptr_t)uc->uc_mcontext.pc;
+#endif
+    uint32_t insn = 0;
+    if (pc >= 4096) insn = *(volatile uint32_t *)pc;
+    dprintf(STDERR_FILENO, "[STARSHELL_CRASH_DBG] pid=%d sig=%d addr=%p pc=%p insn=0x%08x\n",
+            (int)getpid(), sig, info ? info->si_addr : NULL, (void *)pc, insn);
+    int mfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (mfd >= 0) {
+        char mbuf[4096];
+        ssize_t n = read(mfd, mbuf, sizeof(mbuf) - 1);
+        if (n > 0) {
+            mbuf[n] = '\0';
+            char *line = mbuf;
+            while (line && *line) {
+                char *nl = strchr(line, '\n');
+                if (nl) *nl = '\0';
+                unsigned long lo = 0, hi = 0;
+                if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && pc >= lo && pc < hi) {
+                    dprintf(STDERR_FILENO, "[STARSHELL_CRASH_DBG] map: %s (off=0x%lx)\n",
+                            line, (unsigned long)(pc - lo));
+                    break;
+                }
+                line = nl ? nl + 1 : NULL;
+            }
+        }
+        close(mfd);
+    }
+    signal(sig, SIG_DFL);
+}
+
 int starshell_elf_load_and_exec(const char *elf_path,
                                 int argc,
                                 char *const argv[],
@@ -290,23 +326,6 @@ int starshell_elf_load_and_exec(const char *elf_path,
         while (envp[envc]) envc++;
     }
 
-    /* Push auxv, envp, argv, argc onto guest stack */
-    uintptr_t auxv[] = {
-        AT_PHDR,   main_info.phdr,
-        AT_PHENT,  main_info.phent,
-        AT_PHNUM,  main_info.phnum,
-        AT_PAGESZ, PAGE_SZ,
-        AT_BASE,   interp_base,
-        AT_ENTRY,  main_info.entry,
-        AT_RANDOM, random_ptr,
-        AT_UID,    (uintptr_t)getuid(),
-        AT_EUID,   (uintptr_t)geteuid(),
-        AT_GID,    (uintptr_t)getgid(),
-        AT_EGID,   (uintptr_t)getegid(),
-        AT_SECURE, 0,
-        AT_NULL,   0,
-    };
-
     /* Like the kernel's execve(), copy the argv/env strings onto the guest stack
        in ascending contiguous order: some runtimes (libuv's uv_setup_args, the
        classic process-title trick) assume argv[0]..argv[n-1] occupy one writable
@@ -332,6 +351,27 @@ int starshell_elf_load_and_exec(const char *elf_path,
         str_cursor += len;
     }
 
+    /* Push auxv, envp, argv, argc onto guest stack */
+    uintptr_t auxv[] = {
+        AT_PHDR,   main_info.phdr,
+        AT_PHENT,  main_info.phent,
+        AT_PHNUM,  main_info.phnum,
+        AT_PAGESZ, PAGE_SZ,
+        AT_CLKTCK, (uintptr_t)sysconf(_SC_CLK_TCK),
+        AT_HWCAP,  (uintptr_t)getauxval(AT_HWCAP),
+        AT_HWCAP2, (uintptr_t)getauxval(AT_HWCAP2),
+        AT_BASE,   interp_base,
+        AT_ENTRY,  main_info.entry,
+        AT_RANDOM, random_ptr,
+        AT_EXECFN, argc > 0 ? guest_argv[0] : 0,
+        AT_UID,    (uintptr_t)getuid(),
+        AT_EUID,   (uintptr_t)geteuid(),
+        AT_GID,    (uintptr_t)getgid(),
+        AT_EGID,   (uintptr_t)getegid(),
+        AT_SECURE, 0,
+        AT_NULL,   0,
+    };
+
     size_t ptr_slots = 1 + (size_t)argc + 1 + (size_t)envc + 1;
     sp = (sp - ptr_slots * sizeof(uintptr_t) - sizeof(auxv)) & ~15UL;
 
@@ -347,6 +387,15 @@ int starshell_elf_load_and_exec(const char *elf_path,
     *slot++ = 0;
     memcpy((void *)slot, auxv, sizeof(auxv));
     for (int i = 0; i < envc; i++) {
+        if (strncmp(envp[i], "STARSHELL_CRASH_DBG=", 20) == 0 && envp[i][20] != '0') {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_sigaction = crash_dbg_handler;
+            sa.sa_flags = SA_SIGINFO;
+            sigaction(SIGILL, &sa, NULL);
+            sigaction(SIGSEGV, &sa, NULL);
+            sigaction(SIGBUS, &sa, NULL);
+        }
         if (strncmp(envp[i], "STARSHELL_ELF_DBG=", 18) == 0) {
             dprintf(STDERR_FILENO, "[elfloader] %s sp=%p argc=%d envc=%d last_env=%s uid=%d/%d\n",
                     elf_path, (void *)sp, argc, envc, envc > 0 ? envp[envc - 1] : "(none)",

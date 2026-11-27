@@ -71,11 +71,17 @@ static int is_stdio_fd(int fd) {
     if (fd < 0) {
         return 0;
     }
-    if (fd <= 2) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        return 0;
+    }
+    if (S_ISCHR(st.st_mode)) {
         return 1;
     }
-    struct stat st;
-    return fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode);
+    if (!S_ISSOCK(st.st_mode)) {
+        return 0;
+    }
+    return 1;
 }
 
 __attribute__((visibility("default")))

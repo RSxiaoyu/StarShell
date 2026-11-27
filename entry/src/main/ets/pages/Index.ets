@@ -34,6 +34,7 @@ struct Index {
   private xcomponentController: XComponentController = new XComponentController();
   private imeClient: ImeClient | undefined = undefined;
   private panAccumY: number = 0;
+  private panFlingTimer: number = -1;
   private lastPinchMs: number = 0;
   private pinchStartScale: number = 1.0;
   private lastTabsSignature: string = '';
@@ -191,6 +192,13 @@ struct Index {
       termBridge.sendSignal(sig);
     } catch (err) {
       this.reportError('发送信号', err as BusinessError);
+    }
+  }
+
+  private stopPanFling(): void {
+    if (this.panFlingTimer !== -1) {
+      clearInterval(this.panFlingTimer);
+      this.panFlingTimer = -1;
     }
   }
 
@@ -624,6 +632,7 @@ struct Index {
                 }),
               PanGesture({ direction: PanDirection.All, distance: 4, fingers: 1 })
                 .onActionStart(() => {
+                  this.stopPanFling();
                   this.panAccumY = 0;
                 })
                 .onActionUpdate((event: GestureEvent) => {
@@ -637,12 +646,52 @@ struct Index {
                   } catch (err) {
                     cellHeight = 45;
                   }
-                  const delta = event.offsetY - this.panAccumY;
+                  let offsetPx = event.offsetY * 2.5;
+                  try {
+                    offsetPx = this.getUIContext().vp2px(event.offsetY);
+                  } catch (err) {
+                    offsetPx = event.offsetY * 2.5;
+                  }
+                  const delta = offsetPx - this.panAccumY;
                   const rows = Math.trunc(delta / cellHeight);
                   if (rows !== 0) {
                     this.panAccumY += rows * cellHeight;
                     this.scrollTerminal(-rows);
                   }
+                })
+                .onActionEnd((event: GestureEvent) => {
+                  if (this.selecting) {
+                    return;
+                  }
+                  let velocityPx = event.velocityY * 2.5;
+                  try {
+                    velocityPx = this.getUIContext().vp2px(event.velocityY);
+                  } catch (err) {
+                    velocityPx = event.velocityY * 2.5;
+                  }
+                  if (Math.abs(velocityPx) < 180) {
+                    return;
+                  }
+                  let cellHeight = 45;
+                  try {
+                    cellHeight = Math.max(20, termBridge.getCellHeight());
+                  } catch (err) {
+                    cellHeight = 45;
+                  }
+                  let carryPx = 0;
+                  this.stopPanFling();
+                  this.panFlingTimer = setInterval(() => {
+                    carryPx += velocityPx * 0.016;
+                    velocityPx *= 0.88;
+                    const rows = Math.trunc(carryPx / cellHeight);
+                    if (rows !== 0) {
+                      carryPx -= rows * cellHeight;
+                      this.scrollTerminal(-rows);
+                    }
+                    if (Math.abs(velocityPx) < 40) {
+                      this.stopPanFling();
+                    }
+                  }, 16);
                 }),
               TapGesture({ count: 1 })
                 .onAction(() => {

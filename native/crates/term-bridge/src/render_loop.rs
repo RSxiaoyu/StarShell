@@ -107,6 +107,7 @@ pub struct AppState {
     pub window_active: bool,
     pub cursor_style: u8,
     pub last_blink: Instant,
+    pub pending_resize_until: Option<Instant>,
     pub force_render: bool,
     pub last_error: Option<String>,
 }
@@ -499,11 +500,12 @@ pub fn finish_mutation(state: &mut AppState, force: bool) -> bool {
 fn submit_frame(
     renderer: &mut VkRenderer,
     frame: &FrameBuild,
+    allow_resize: bool,
 ) -> std::result::Result<bool, VkError> {
     if frame.empty {
         return Ok(false);
     }
-    if renderer.extent() != frame.extent {
+    if allow_resize && renderer.extent() != frame.extent {
         renderer.resize(frame.extent.0, frame.extent.1)?;
     }
     renderer.mark_dirty();
@@ -587,12 +589,19 @@ fn render_thread_main() {
                     });
                 }
             }
-            let timeout = if state.cursor_blink && state.window_active {
+            let mut timeout = if state.cursor_blink && state.window_active {
                 let elapsed = state.last_blink.elapsed().as_millis() as i32;
                 (530 - elapsed).max(1)
             } else {
                 -1
             };
+            if let Some(deadline) = state.pending_resize_until {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .max(1) as i32;
+                timeout = if timeout < 0 { rem } else { timeout.min(rem) };
+            }
             (fds, timeout)
         };
 
@@ -611,7 +620,7 @@ fn render_thread_main() {
             unsafe { libc::read(fds[0].fd, (&mut buf as *mut u64).cast(), 8) };
         }
 
-        let (frame, renderer) = {
+        let (frame, renderer, allow_resize) = {
             let Ok(mut guard) = STATE.lock() else {
                 log_message(
                     LOG_ERROR,
@@ -625,6 +634,13 @@ fn render_thread_main() {
             };
             state.pump_all_tabs();
             let mut force = std::mem::take(&mut state.force_render);
+            if let Some(deadline) = state.pending_resize_until
+                && Instant::now() >= deadline
+            {
+                state.pending_resize_until = None;
+                state.recompute_grid();
+                force = true;
+            }
             if state.cursor_blink
                 && state.window_active
                 && state.last_blink.elapsed().as_millis() >= 530
@@ -633,17 +649,18 @@ fn render_thread_main() {
                 state.last_blink = Instant::now();
                 force = true;
             }
+            let allow_resize = state.pending_resize_until.is_none();
             let renderer = state.renderer.take();
             let frame = if renderer.is_some() {
                 state.build_frame(force)
             } else {
                 None
             };
-            (frame, renderer)
+            (frame, renderer, allow_resize)
         };
 
         if let (Some(mut renderer), Some(frame)) = (renderer, frame) {
-            let result = submit_frame(&mut renderer, &frame);
+            let result = submit_frame(&mut renderer, &frame, allow_resize);
             let mut need_retry = false;
             let Ok(mut guard) = STATE.lock() else {
                 log_message(
