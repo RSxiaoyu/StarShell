@@ -288,9 +288,12 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         /* Guest rootfs binaries load through the patched glibc + fs shim. */
         setenv("LD_LIBRARY_PATH",
                STARSHELL_SYSROOT_DIR "/lib:"
+               STARSHELL_SYSROOT_DIR "/lib64:"
                STARSHELL_SYSROOT_DIR "/lib/aarch64-linux-gnu:"
+               STARSHELL_SYSROOT_DIR "/lib/x86_64-linux-gnu:"
                STARSHELL_SYSROOT_DIR "/usr/lib:"
-               STARSHELL_SYSROOT_DIR "/usr/lib/aarch64-linux-gnu",
+               STARSHELL_SYSROOT_DIR "/usr/lib/aarch64-linux-gnu:"
+               STARSHELL_SYSROOT_DIR "/usr/lib/x86_64-linux-gnu",
                1);
         setenv("LD_PRELOAD", STARSHELL_SYSROOT_DIR "/lib/libfs_shim_glibc.so", 1);
 

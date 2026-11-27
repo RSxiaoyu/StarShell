@@ -44,6 +44,9 @@ export declare function listTabs(): TabInfo[]
 export declare function resetTerminal(): boolean
 
 /** Returns the current background rootfs staging state. */
+export declare function prepareRuntimeAbi(dest: string, abi: string): boolean
+
+/** Returns the current background rootfs staging state. */
 export declare function rootfsStageStatus(): RootfsStage
 
 /** Scrolls scrollback (negative = up) or emits SGR mouse wheel reports in alternate screen. */

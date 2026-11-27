@@ -31,8 +31,12 @@
 /ss_*.png
 /verify_*.png
 /layout*.json
-# Fetched rootfs asset (see scripts/fetch_rootfs.ps1)
+# Fetched rootfs assets (see scripts/fetch_rootfs.ps1)
 /entry/src/main/resources/rawfile/rootfs/
+/entry/src/main/resources/rawfile/rootfs-x86_64/
+
+# Cross-built guest glibc shims
+/entry/src/main/resources/rawfile/glibc-x86_64/
 
 # Python bytecode
 __pycache__/

@@ -1,17 +1,38 @@
-# Fetch the Ubuntu base rootfs used by the M1 Linux runtime spike.
-# Asset: ubuntu-base-24.04.3-base-arm64.tar.gz (28.5MB), pinned by SHA-256.
+# Fetch the Ubuntu base rootfs used by the Linux runtime (pinned by SHA-256).
+# arm64: phone target; x86_64: HarmonyOS emulator target.
+# Usage: pwsh -NoProfile -File scripts/fetch_rootfs.ps1 [-Arch arm64|x86_64|all]
+param([ValidateSet('arm64', 'x86_64', 'all')][string]$Arch = 'all')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$url = 'https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-arm64.tar.gz'
-$sha = '7b2dced6dd56ad5e4a813fa25c8de307b655fdabc6ea9213175a92c48dabb048'
-$dest = Join-Path $root 'entry\src\main\resources\rawfile\rootfs\ubuntu-base.tar.gz'
-New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
-if (Test-Path $dest) {
-    $existing = (Get-FileHash -Algorithm SHA256 $dest).Hash.ToLower()
-    if ($existing -eq $sha) { Write-Host "rootfs asset already present: $dest"; exit 0 }
+
+$assets = @{
+    'arm64' = @{
+        Url  = 'https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-arm64.tar.gz'
+        Sha  = '7b2dced6dd56ad5e4a813fa25c8de307b655fdabc6ea9213175a92c48dabb048'
+        Dest = 'entry\src\main\resources\rawfile\rootfs\ubuntu-base.tar.gz'
+    }
+    'x86_64' = @{
+        Url  = 'https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-amd64.tar.gz'
+        Sha  = '6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9'
+        Dest = 'entry\src\main\resources\rawfile\rootfs-x86_64\ubuntu-base.tar.gz'
+    }
 }
-Write-Host "downloading $url"
-Invoke-WebRequest -Uri $url -OutFile $dest
-$actual = (Get-FileHash -Algorithm SHA256 $dest).Hash.ToLower()
-if ($actual -ne $sha) { Remove-Item $dest; throw "sha256 mismatch: $actual" }
-Write-Host "rootfs asset ready: $dest"
+
+$targets = if ($Arch -eq 'all') { @('arm64', 'x86_64') } else { @($Arch) }
+foreach ($name in $targets) {
+    $asset = $assets[$name]
+    $dest = Join-Path $root $asset.Dest
+    New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+    if (Test-Path $dest) {
+        $existing = (Get-FileHash -Algorithm SHA256 $dest).Hash.ToLower()
+        if ($existing -eq $asset.Sha) {
+            Write-Host "rootfs asset already present ($name): $dest"
+            continue
+        }
+    }
+    Write-Host "downloading $name rootfs: $($asset.Url)"
+    Invoke-WebRequest -Uri $asset.Url -OutFile $dest
+    $actual = (Get-FileHash -Algorithm SHA256 $dest).Hash.ToLower()
+    if ($actual -ne $asset.Sha) { Remove-Item $dest; throw "sha256 mismatch for $name`: $actual" }
+    Write-Host "rootfs asset ready ($name): $dest"
+}

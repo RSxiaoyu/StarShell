@@ -313,6 +313,7 @@ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
 #include <sys/vfs.h>
 #include <termios.h>
 #include <ucontext.h>
+#include <sys/ucontext.h>
 #include "../elfloader/elfloader.h"
 
 extern char **environ;
@@ -2072,6 +2073,26 @@ void closefrom(int lowfd) {
     (void)close_range((unsigned int)lowfd, ~0U, 0);
 }
 
+/* SIGSYS recovery / crash logging access the kernel context through the
+   architecture-specific ucontext layout. */
+#if defined(__aarch64__)
+#define OHOS_UC_PC(uc) ((uintptr_t)(uc)->uc_mcontext.pc)
+#define OHOS_UC_LR(uc) ((uintptr_t)(uc)->uc_mcontext.regs[30])
+#define OHOS_UC_SET_SYSRET(uc, v) ((uc)->uc_mcontext.regs[0] = (unsigned long long)(v))
+#define OHOS_UC_SET_PC(uc, v) ((uc)->uc_mcontext.pc = (unsigned long long)(v))
+#define OHOS_UC_PC_ADD(uc, v) ((uc)->uc_mcontext.pc += (v))
+#define OHOS_SYSCALL_INSN_LEN 4
+#elif defined(__x86_64__)
+#define OHOS_UC_PC(uc) ((uintptr_t)(uc)->uc_mcontext.gregs[REG_RIP])
+#define OHOS_UC_LR(uc) ((uintptr_t)(uc)->uc_mcontext.gregs[REG_RBP])
+#define OHOS_UC_SET_SYSRET(uc, v) ((uc)->uc_mcontext.gregs[REG_RAX] = (long long)(v))
+#define OHOS_UC_SET_PC(uc, v) ((uc)->uc_mcontext.gregs[REG_RIP] = (long long)(v))
+#define OHOS_UC_PC_ADD(uc, v) ((uc)->uc_mcontext.gregs[REG_RIP] += (v))
+#define OHOS_SYSCALL_INSN_LEN 2
+#else
+#error "fs_shim: unsupported architecture for ucontext access"
+#endif
+
 struct crash_lookup {
     uintptr_t pc;
     uintptr_t lr;
@@ -2103,8 +2124,8 @@ static int crash_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
 
 static void starshell_segv_handler(int sig, siginfo_t *si, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
-    uintptr_t pc = uc ? (uintptr_t)uc->uc_mcontext.pc : 0;
-    uintptr_t lr = uc ? (uintptr_t)uc->uc_mcontext.regs[30] : 0;
+    uintptr_t pc = uc ? OHOS_UC_PC(uc) : 0;
+    uintptr_t lr = uc ? OHOS_UC_LR(uc) : 0;
     struct crash_lookup cl = { .pc = pc, .lr = lr };
     dl_iterate_phdr(crash_phdr_cb, &cl);
     dprintf(STDERR_FILENO,
@@ -2122,11 +2143,11 @@ static void starshell_sigsys_handler(int sig, siginfo_t *si, void *uctx) {
     int sysno = si ? si->si_syscall : -1;
     dprintf(STDERR_FILENO, "[SIGSYS] blocked syscall=%d -> ENOSYS\n", sysno);
     if (uc) {
-        uc->uc_mcontext.regs[0] = (unsigned long long)(-ENOSYS);
+        OHOS_UC_SET_SYSRET(uc, -ENOSYS);
         if (si && si->si_call_addr) {
-            uc->uc_mcontext.pc = (unsigned long long)si->si_call_addr + 4;
+            OHOS_UC_SET_PC(uc, (uintptr_t)si->si_call_addr + OHOS_SYSCALL_INSN_LEN);
         } else {
-            uc->uc_mcontext.pc += 4;
+            OHOS_UC_PC_ADD(uc, OHOS_SYSCALL_INSN_LEN);
         }
     }
 }

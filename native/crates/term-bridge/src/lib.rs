@@ -902,6 +902,126 @@ pub fn set_font_scale(scale: f64) -> Result<bool> {
 static ROOTFS_STAGE_STATE: AtomicU32 = AtomicU32::new(0);
 static ROOTFS_STAGE_DETAIL: Mutex<String> = Mutex::new(String::new());
 
+const ABI_MARKER: &str = ".starshell-abi";
+
+/// Prepares the staged runtime directory for a specific ABI.
+///
+/// The staging area is shared between the arm64 device and the x86_64 emulator, so
+/// switching ABI wipes it (the marker records what was staged). On x86_64 the rootfs
+/// supplies its own glibc/ld.so; the only fixup needed here is materializing the
+/// `/lib64/ld-linux-x86-64.so.2` interpreter path that the ELF loader resolves with
+/// raw syscalls (symlinks in the rootfs are virtualized by the shim instead).
+#[napi]
+pub fn prepare_runtime_abi(dest: String, abi: String) -> bool {
+    let root = std::path::Path::new(&dest);
+    let marker = root.join(ABI_MARKER);
+    let current = std::fs::read_to_string(&marker)
+        .ok()
+        .map(|text| text.trim().to_string());
+    if current.as_deref() != Some(abi.as_str()) {
+        if root.exists() {
+            if let Err(err) = std::fs::remove_dir_all(root) {
+                log_message(LOG_ERROR, &format!("reset runtime {dest} for {abi}: {err}"));
+                return false;
+            }
+        }
+        if let Err(err) = std::fs::create_dir_all(root) {
+            log_message(LOG_ERROR, &format!("create runtime {dest}: {err}"));
+            return false;
+        }
+        let _ = std::fs::write(&marker, format!("{abi}\n"));
+        shell_log!(LOG_INFO, "runtime staged for {abi} (reset {dest})");
+    }
+
+    if abi.starts_with("x86_64") {
+        materialize_x86_64_interp(&dest);
+    }
+    true
+}
+
+/// The ELF loader resolves `PT_INTERP` with raw syscalls, so the rootfs' virtual
+/// `/lib64 -> usr/lib64` symlink is invisible to it. Materialize the interpreter as
+/// a real file under `<sysroot>/lib64` (the guest itself keeps using the shim).
+fn materialize_x86_64_interp(dest: &str) -> bool {
+    let root = std::path::Path::new(dest);
+    let dst_dir = root.join("lib64");
+    let dst = dst_dir.join("ld-linux-x86-64.so.2");
+    if dst.is_file() {
+        return true;
+    }
+    let candidates = [
+        root.join("usr/lib64/ld-linux-x86-64.so.2"),
+        root.join("usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+        root.join("lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+    ];
+    for candidate in candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        if dst_dir.exists() && !dst_dir.is_dir() {
+            let _ = std::fs::remove_file(&dst_dir);
+        }
+        let _ = std::fs::create_dir_all(&dst_dir);
+        let ok = std::fs::hard_link(&candidate, &dst).is_ok()
+            || std::fs::copy(&candidate, &dst).is_ok();
+        if ok {
+            shell_log!(LOG_INFO, "materialized x86_64 interpreter from {}", candidate.display());
+            return true;
+        }
+    }
+    shell_log!(LOG_WARN, "x86_64 interpreter not found under {dest}/usr/lib64");
+    false
+}
+
+/// Starts a real shell once the runtime finishes staging if the first-launch
+/// session had to fall back before `/usr/bin/bash` existed.
+fn respawn_after_stage() {
+    let Ok(mut guard) = STATE.lock() else {
+        return;
+    };
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    if state.tabs.iter().any(|tab| !tab.dead) {
+        return;
+    }
+    let idx = state.active_tab;
+    let (cols, rows) = {
+        let vt = &state.tabs[idx].vt;
+        (vt.cols(), vt.rows())
+    };
+    let (driver, spawn_error) = spawn_shell(cols, rows);
+    let Some(driver) = driver else {
+        shell_log!(
+            LOG_ERROR,
+            "post-stage session spawn failed: {}",
+            spawn_error.unwrap_or_default()
+        );
+        return;
+    };
+    let id = state.next_tab_id;
+    state.next_tab_id += 1;
+    let mut vt = match VtTerminal::new(cols, rows) {
+        Ok(vt) => vt,
+        Err(err) => {
+            shell_log!(LOG_ERROR, "post-stage vt init failed: {err}");
+            return;
+        }
+    };
+    vt.write_bytes(format!("\x1b[38;2;125;207;255mStarShell Tab #{id}\x1b[0m\r\n").as_bytes());
+    state.tabs.push(TabSession {
+        id,
+        vt,
+        driver: Some(driver),
+        dead: false,
+    });
+    state.active_tab = state.tabs.len() - 1;
+    let _ = finish_mutation(state, true);
+    shell_log!(LOG_INFO, "post-stage session spawned id={id}");
+    drop(guard);
+    wake_render_thread();
+}
+
 /// Result of the background rootfs extraction.
 #[napi(object)]
 pub struct RootfsStage {
@@ -927,11 +1047,17 @@ pub fn start_rootfs_stage(archive: String, dest: String) -> bool {
         .name("starshell-rootfs".to_string())
         .spawn(move || {
             let result = extract_rootfs(std::path::Path::new(&archive), std::path::Path::new(&dest));
+            if result.is_ok() {
+                materialize_x86_64_interp(&dest);
+                respawn_after_stage();
+            }
             let mut detail = ROOTFS_STAGE_DETAIL.lock().unwrap_or_else(|err| err.into_inner());
             match result {
                 Ok(summary) => {
                     *detail = summary;
                     ROOTFS_STAGE_STATE.store(2, Ordering::Release);
+                    drop(detail);
+                    notify_event(EVENT_SESSION_CHANGED, "runtime ready");
                 }
                 Err(err) => {
                     *detail = format!("{err}");

@@ -32,23 +32,25 @@ $shimDir = Join-Path $root 'native\c-runtime\shim'
 $libsDir = Join-Path $root "entry\libs\$Arch"
 New-Item -ItemType Directory -Force $libsDir | Out-Null
 
-if ($Arch -eq 'arm64-v8a') {
-    Write-Step 'glibc guest shim (zig cc, glibc 2.39 target)'
-    $glibcShim = Join-Path $root 'entry\src\main\resources\rawfile\glibc\libfs_shim_glibc.so'
-    $zigArgs = @('cc', '-target', $cfg.ZigGlibc, '-shared', '-fPIC', '-O2', '-std=gnu11',
-        '-DSTARSHELL_GLIBC_EXEC', '-Wno-pointer-bool-conversion',
-        '-I', '../elfloader', '-I', '../procmgr',
-        'fs_shim.c', '../elfloader/elfloader.c', '../elfloader/guest_switch.S',
-        '-o', $glibcShim)
-    Push-Location $shimDir
-    try {
-        & $zig @zigArgs
-        if ($LASTEXITCODE -ne 0) { throw 'glibc shim build failed' }
-    } finally { Pop-Location }
-    Show-Hash $glibcShim
+Write-Step 'glibc guest shim (zig cc, glibc 2.39 target)'
+$glibcRawDir = if ($Arch -eq 'arm64-v8a') {
+    Join-Path $root 'entry\src\main\resources\rawfile\glibc'
 } else {
-    Write-Step 'glibc guest shim skipped (no x86_64 staged rootfs yet)'
+    Join-Path $root 'entry\src\main\resources\rawfile\glibc-x86_64'
 }
+New-Item -ItemType Directory -Force $glibcRawDir | Out-Null
+$glibcShim = Join-Path $glibcRawDir 'libfs_shim_glibc.so'
+$zigArgs = @('cc', '-target', $cfg.ZigGlibc, '-shared', '-fPIC', '-O2', '-std=gnu11',
+    '-DSTARSHELL_GLIBC_EXEC', '-Wno-pointer-bool-conversion',
+    '-I', '../elfloader', '-I', '../procmgr',
+    'fs_shim.c', '../elfloader/elfloader.c', '../elfloader/guest_switch.S',
+    '-o', $glibcShim)
+Push-Location $shimDir
+try {
+    & $zig @zigArgs
+    if ($LASTEXITCODE -ne 0) { throw 'glibc shim build failed' }
+} finally { Pop-Location }
+Show-Hash $glibcShim
 
 Write-Step 'OHOS guest shim (NDK clang, symlink only)'
 $ohosShim = Join-Path $libsDir 'libfs_shim.so'

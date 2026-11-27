@@ -14,6 +14,7 @@
  */
 
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, KeyboardAvoidMode, window } from '@kit.ArkUI';
@@ -21,7 +22,9 @@ import { util } from '@kit.ArkTS';
 import termBridge from 'libterm_bridge.so';
 
 const DOMAIN = 0x0000;
-const GLIBC_BUILD_TAG = 'ohos-2.39-r1';
+const GLIBC_BUILD_TAG = 'ohos-2.39-r2';
+const ABI_ARM64 = 'arm64-v8a';
+const ABI_X86_64 = 'x86_64';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -31,16 +34,41 @@ export default class EntryAbility extends UIAbility {
       hilog.error(DOMAIN, 'testTag', 'Failed to set colorMode. Cause: %{public}s', JSON.stringify(err));
     }
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
-    this.stagePatchedGlibc();
-    this.ensureRootfsAsync();
+    const abi = this.runtimeAbi();
+    hilog.info(DOMAIN, 'testTag', 'runtime ABI: %{public}s', abi);
+    try {
+      if (!termBridge.prepareRuntimeAbi(`${this.context.filesDir}/sysroot`, abi)) {
+        hilog.error(DOMAIN, 'testTag', 'prepareRuntimeAbi failed for %{public}s', abi);
+      }
+    } catch (err) {
+      hilog.error(DOMAIN, 'testTag', 'prepareRuntimeAbi threw: %{public}s', JSON.stringify(err));
+    }
+    this.stageRuntime(abi);
+    this.ensureRootfsAsync(abi);
   }
 
-  private stagePatchedGlibc(): void {
+  /** The staging area is shared by the arm64 device and the x86_64 emulator. */
+  private runtimeAbi(): string {
+    try {
+      if (deviceInfo.abiList.includes('x86_64')) {
+        return ABI_X86_64;
+      }
+    } catch (err) {
+      // deviceInfo unavailable: assume the phone target.
+    }
+    return ABI_ARM64;
+  }
+
+  private isX86(abi: string): boolean {
+    return abi === ABI_X86_64;
+  }
+
+  private stageRuntime(abi: string): void {
     try {
       const filesDir = this.context.filesDir;
       const sysroot = `${filesDir}/sysroot`;
       const libDir = `${sysroot}/lib`;
-      const gnuDir = `${libDir}/aarch64-linux-gnu`;
+      const gnuDir = this.isX86(abi) ? `${libDir}/x86_64-linux-gnu` : `${libDir}/aarch64-linux-gnu`;
       const localeDir = `${sysroot}/usr/lib/locale/C.utf8`;
       for (const dir of [`${filesDir}/home`, `${filesDir}/tmp`, sysroot, `${sysroot}/bin`, libDir, gnuDir, `${sysroot}/usr`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`, localeDir, `${sysroot}/tmp`, `${sysroot}/etc`, `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
         if (!fileIo.accessSync(dir)) {
@@ -65,24 +93,31 @@ export default class EntryAbility extends UIAbility {
         fileIo.closeSync(fd);
       };
       installRaw('ssl/cacert.pem', `${sysroot}/etc/ssl/certs/ca-certificates.crt`, true);
-      installRaw('glibc/ld-linux-aarch64.so.1', `${libDir}/ld-linux-aarch64.so.1`, true);
-      installRaw('glibc/libfs_shim_glibc.so', `${libDir}/libfs_shim_glibc.so`, true);
-      installRaw('glibc/sh', `${sysroot}/bin/sh`, true);
-      for (const lib of ['libc.so.6', 'libm.so.6', 'libresolv.so.2', 'libpthread.so.0', 'libdl.so.2', 'librt.so.1', 'libnss_dns.so.2', 'libnss_files.so.2']) {
-        installRaw(`glibc/${lib}`, `${gnuDir}/${lib}`, refreshGlibc || lib === 'libc.so.6');
+      if (this.isX86(abi)) {
+        // The x86_64 rootfs ships its own glibc/ld.so; only the syscall/path shim
+        // has to be injected into the staging area.
+        installRaw('glibc-x86_64/libfs_shim_glibc.so', `${libDir}/libfs_shim_glibc.so`, true);
+        hilog.info(DOMAIN, 'testTag', 'x86_64 runtime shim staged');
+      } else {
+        installRaw('glibc/ld-linux-aarch64.so.1', `${libDir}/ld-linux-aarch64.so.1`, true);
+        installRaw('glibc/libfs_shim_glibc.so', `${libDir}/libfs_shim_glibc.so`, true);
+        installRaw('glibc/sh', `${sysroot}/bin/sh`, true);
+        for (const lib of ['libc.so.6', 'libm.so.6', 'libresolv.so.2', 'libpthread.so.0', 'libdl.so.2', 'librt.so.1', 'libnss_dns.so.2', 'libnss_files.so.2']) {
+          installRaw(`glibc/${lib}`, `${gnuDir}/${lib}`, refreshGlibc || lib === 'libc.so.6');
+        }
       }
       if (refreshGlibc) {
-        const tagBytes = new util.TextEncoder().encodeInto(GLIBC_BUILD_TAG);
+        const tagBytes = new util.TextEncoder().encodeInto(GLIBC_BUILD_TAG + ':' + abi);
         const tagFd = fileIo.openSync(buildTagPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         fileIo.writeSync(tagFd.fd, tagBytes.buffer);
         fileIo.closeSync(tagFd);
-        hilog.info(DOMAIN, 'testTag', 'glibc build refreshed: %{public}s', GLIBC_BUILD_TAG);
+        hilog.info(DOMAIN, 'testTag', 'runtime build refreshed: %{public}s:%{public}s', GLIBC_BUILD_TAG, abi);
       }
       for (const lc of ['LC_ADDRESS', 'LC_COLLATE', 'LC_CTYPE', 'LC_IDENTIFICATION', 'LC_MEASUREMENT', 'LC_MONETARY', 'LC_NAME', 'LC_NUMERIC', 'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME']) {
         installRaw(`locale/C.utf8/${lc}`, `${localeDir}/${lc}`);
       }
     } catch (err) {
-      hilog.error(DOMAIN, 'testTag', 'Failed to stage glibc: %{public}s', JSON.stringify(err));
+      hilog.error(DOMAIN, 'testTag', 'Failed to stage runtime: %{public}s', JSON.stringify(err));
     }
   }
 
@@ -90,7 +125,7 @@ export default class EntryAbility extends UIAbility {
   /** M1: copy the bundled Ubuntu base rootfs into filesDir and extract it over the sysroot in the
    *  background (sandbox cannot create symlinks, the extractor records them and materializes
    *  file targets so the dynamic loader works during the spike). */
-  private ensureRootfsAsync(): void {
+  private ensureRootfsAsync(abi: string): void {
     try {
       const filesDir = this.context.filesDir;
       const sysroot = `${filesDir}/sysroot`;
@@ -99,7 +134,7 @@ export default class EntryAbility extends UIAbility {
         hilog.info(DOMAIN, 'testTag', 'rootfs already staged');
         return;
       }
-      const archive = `${filesDir}/rootfs.tar.gz`;
+      const archive = `${filesDir}/rootfs-${abi}.tar.gz`;
       let needsCopy = true;
       try {
         needsCopy = fileIo.statSync(archive).size < 28000000;
@@ -107,7 +142,8 @@ export default class EntryAbility extends UIAbility {
         needsCopy = true;
       }
       if (needsCopy) {
-        const bytes = this.context.resourceManager.getRawFileContentSync('rootfs/ubuntu-base.tar.gz');
+        const rawPath = this.isX86(abi) ? 'rootfs-x86_64/ubuntu-base.tar.gz' : 'rootfs/ubuntu-base.tar.gz';
+        const bytes = this.context.resourceManager.getRawFileContentSync(rawPath);
         const fd = fileIo.openSync(archive, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         fileIo.writeSync(fd.fd, bytes.buffer);
         fileIo.closeSync(fd);
