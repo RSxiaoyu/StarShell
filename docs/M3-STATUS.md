@@ -112,6 +112,24 @@ first segment maps offset 0 at vaddr 0.
   avoids the reservation (e.g. pointer-compression disabled). `.bin`/postinstall acceptance is
   blocked on this step.
 
+## V8 JIT fixed; npm still crashes (2026-11-27 late)
+
+- `node --jitless -e` proved the W^X hypothesis. The shim now wraps
+  `mmap/mmap64/mprotect`: when the syscall fails on a `PROT_EXEC` operation the shim
+  toggles `prctl(0x6a6974)` and retries. V8 actually fails with **EINVAL** on
+  `mprotect(PROT_READ|WRITE|EXEC)`, so EINVAL (plus ENOMEM) was added to the retry set.
+  Result: `node -e 'console.log(3+4)'` prints `7` — JIT works.
+- `exec_script` shebang parsing was broken: the interpreter token was NUL-terminated
+  before the optional shebang argument was read, so `#!/usr/bin/env node` lost `node`.
+  Fixed; `npm`/`npx` scripts now reach the JS entry point.
+- Guest runtimes issue `statx` as a raw syscall (libuv), bypassing the path-mapping
+  shim; procmgr now installs a seccomp filter returning ENOSYS for statx so libuv
+  falls back to `stat()`, which the shim translates.
+- Current state: `node`, `npx-cli.js`, simple scripts and JIT loops work; `npm-cli.js`
+  (and therefore `npm`) still **segfaults**, even with `--jitless`. `npx-cli.js` prints
+  `9.2.0`. Next: isolate which libuv/fs call npm's startup makes that crashes
+  (`fs.statSync/readFileSync/realpathSync/readdirSync` probe was queued).
+
 ## Remaining blocker for `npm`
 
 - `apt-get install nodejs npm` unpacks the node-* tree but configuration fails because

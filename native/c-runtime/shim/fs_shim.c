@@ -340,6 +340,7 @@ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <termios.h>
 #include <ucontext.h>
 #include <sys/ucontext.h>
@@ -414,8 +415,13 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
     while (*p == ' ' || *p == '\t') p++;
     char *interp = p;
     while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
-    int has_nl = (*p == '\n');
-    *p = '\0';
+    /* Remember where the interpreter token ends before terminating it: the
+       optional shebang argument (e.g. "node" in "#!/usr/bin/env node") lives
+       after this delimiter. */
+    char *rest = p;
+    int has_nl = (*rest == '\n');
+    *rest = '\0';
+    p = rest + 1;
     char interp_arg[256] = {0};
     if (!has_nl) {
         while (*p == ' ' || *p == '\t') p++;
@@ -1730,6 +1736,61 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
     }
     errno = e;
     return -1;
+}
+
+
+/* HarmonyOS W^X: file-backed PROT_EXEC mappings and mprotect(PROT_EXEC) are
+   denied unless the JIT toggle prctl(0x6a6974) is active. Wrap the first
+   failure with the toggle and retry, so every guest JIT (V8, JVM, ...) works. */
+#define STARSHELL_PRCTL_JIT 0x6a6974L
+
+static void starshell_jit_toggle(int on) {
+    syscall(SYS_prctl, STARSHELL_PRCTL_JIT, on ? 0 : 1, 0, 0, 0);
+}
+
+typedef void *(*shim_mmap_fn)(void *, size_t, int, int, int, off_t);
+typedef int (*shim_mprotect_fn)(void *, size_t, int);
+
+__attribute__((visibility("default")))
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    static shim_mmap_fn real;
+    if (!real) real = (shim_mmap_fn)dlsym(RTLD_NEXT, "mmap");
+    void *p = real ? real(addr, length, prot, flags, fd, offset)
+                   : (void *)syscall(SYS_mmap, addr, length, prot, flags, fd, offset);
+    if (p != MAP_FAILED || (prot & PROT_EXEC) == 0) return p;
+    int saved = errno;
+    if (getenv("STARSHELL_JIT_DBG")) dprintf(2, "[jit] mmap prot=%x errno=%d\n", prot, saved);
+    if (saved != EACCES && saved != EPERM && saved != ENOMEM && saved != EINVAL) { errno = saved; return p; }
+    starshell_jit_toggle(1);
+    p = real ? real(addr, length, prot, flags, fd, offset)
+             : (void *)syscall(SYS_mmap, addr, length, prot, flags, fd, offset);
+    int retry_errno = errno;
+    starshell_jit_toggle(0);
+    errno = (p == MAP_FAILED) ? retry_errno : saved;
+    return p;
+}
+
+__attribute__((visibility("default")))
+void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off64_t offset) {
+    return mmap(addr, length, prot, flags, fd, (off_t)offset);
+}
+
+__attribute__((visibility("default")))
+int mprotect(void *addr, size_t len, int prot) {
+    static shim_mprotect_fn real;
+    if (!real) real = (shim_mprotect_fn)dlsym(RTLD_NEXT, "mprotect");
+    int rc = real ? real(addr, len, prot)
+                  : (int)syscall(SYS_mprotect, addr, len, prot);
+    if (rc == 0 || (prot & PROT_EXEC) == 0) return rc;
+    int saved = errno;
+    if (getenv("STARSHELL_JIT_DBG")) dprintf(2, "[jit] mprotect prot=%x errno=%d\n", prot, saved);
+    if (saved != EACCES && saved != EPERM && saved != ENOMEM && saved != EINVAL) { errno = saved; return rc; }
+    starshell_jit_toggle(1);
+    rc = real ? real(addr, len, prot) : (int)syscall(SYS_mprotect, addr, len, prot);
+    int retry_errno = errno;
+    starshell_jit_toggle(0);
+    errno = rc == 0 ? saved : retry_errno;
+    return rc;
 }
 
 typedef void *(*dlopen_fn)(const char *, int);

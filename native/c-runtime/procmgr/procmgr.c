@@ -15,6 +15,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <linux/types.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/syscall.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+
 #include "../elfloader/elfloader.h"
 
 #define STARSHELL_FILES_DIR "/data/storage/el2/base/haps/entry/files"
@@ -107,6 +114,25 @@ struct starshell_session {
     char winsize_file[128];
 };
 
+
+/* Guest runtimes (libuv in Node, JVM, ...) issue statx as a raw syscall, which
+   bypasses the path-mapping shim. Return ENOSYS so they fall back to stat(),
+   which the shim does translate. */
+static void install_guest_seccomp(void) {
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_statx, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {.len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+                              .filter = filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return;
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0 && getenv("STARSHELL_SECCOMP_DBG")) {
+        dprintf(STDERR_FILENO, "[procmgr] seccomp install failed: %d\n", errno);
+    }
+}
+
 /* Shared child-process setup for every session backend: detach, wire stdio to
    the SoftPTY socketpair, prepare the sysroot and export the guest environment.
    `shell_path` is what `SHELL` points at (recovery mksh or the rootfs bash). */
@@ -155,6 +181,7 @@ static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
     setenv("COLUMNS", cols_buf, 1);
     setenv("LINES", rows_buf, 1);
     setenv("STARSHELL_WINSIZE_FILE", ws_file, 1);
+    install_guest_seccomp();
 }
 
 /* Creates the shared winsize side-channel file consumed by the TTY shim's TIOCGWINSZ. */
