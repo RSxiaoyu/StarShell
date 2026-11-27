@@ -130,6 +130,31 @@ first segment maps offset 0 at vaddr 0.
   `9.2.0`. Next: isolate which libuv/fs call npm's startup makes that crashes
   (`fs.statSync/readFileSync/realpathSync/readdirSync` probe was queued).
 
+## 2026-11-28: npm works end-to-end; V8 JIT stability is the remaining issue
+
+- Root cause of the npm SIGSEGV was **not** a Node-specific bug: the elfloader put the
+  guest argv/env **pointers** on the stack but left the strings in the parent process, so
+  libuv's `uv_setup_args`/process-title trick computed a bogus span and memset over random
+  memory. The loader now copies argv/env strings onto the guest stack contiguously in
+  ascending order (kernel-like layout). This fixed `process.title`, `npm -v`, `npm --version`,
+  `npm ls`, `npm init -y` and `npm i`.
+- statx: the guest seccomp filter returns ENOSYS so libuv falls back to `stat()`; the shim's
+  own statx wrapper now also falls back to fstatat and fills `struct statx` (coreutils `ls`
+  no longer fails with 'Function not implemented').
+- V8 JIT: mprotect(RWX) fails with **EINVAL** in the sandbox; mmap/mprotect wrappers enable
+  the prctl JIT toggle once per process and retry on EACCES/EPERM/ENOMEM/EINVAL.
+- Acceptance evidence on a clean runtime:
+  - `apt-get install -y --no-install-recommends nodejs npm` configures completely;
+  - `node -v` -> v18.19.1; `npm -v` / `npm --version` -> 9.2.0;
+  - `npm init -y`, `npm ls`, `npm i esbuild` work; package.json records
+    `"esbuild": "^0.28.2"`;
+  - `node_modules/.bin/esbuild --version` -> 0.28.2 (postinstall fetched the native binary).
+- Remaining instability: heavier V8 JIT workloads (async `child_process`, some npm runs)
+  can hit a V8 abort ('Trace/breakpoint trap', BaselineBatchCompiler) and npm occasionally
+  reports its own 'Exit handler never called!' after the work completed. Next: enable the
+  JIT prctl once in procmgr **before** the guest exec (removing the retry race entirely),
+  then re-run the acceptance.
+
 ## Remaining blocker for `npm`
 
 - `apt-get install nodejs npm` unpacks the node-* tree but configuration fails because

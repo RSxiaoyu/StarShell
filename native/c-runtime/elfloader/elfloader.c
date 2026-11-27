@@ -307,18 +307,42 @@ int starshell_elf_load_and_exec(const char *elf_path,
         AT_NULL,   0,
     };
 
+    /* Like the kernel's execve(), copy the argv/env strings onto the guest stack
+       in ascending contiguous order: some runtimes (libuv's uv_setup_args, the
+       classic process-title trick) assume argv[0]..argv[n-1] occupy one writable
+       span, which is not true when the pointers refer to the parent process. */
+    size_t str_area = 0;
+    for (int i = 0; i < argc; i++) str_area += strlen(argv[i]) + 1;
+    for (int i = 0; i < envc; i++) str_area += strlen(envp[i]) + 1;
+    sp -= str_area;
+    char *str_cursor = (char *)sp;
+    uintptr_t *guest_argv = (uintptr_t *)malloc(sizeof(uintptr_t) * (size_t)(argc + envc + 2));
+    if (!guest_argv) return -ENOMEM;
+    for (int i = 0; i < argc; i++) {
+        size_t len = strlen(argv[i]) + 1;
+        memcpy(str_cursor, argv[i], len);
+        guest_argv[i] = (uintptr_t)str_cursor;
+        str_cursor += len;
+    }
+    uintptr_t *guest_envp = guest_argv + argc;
+    for (int i = 0; i < envc; i++) {
+        size_t len = strlen(envp[i]) + 1;
+        memcpy(str_cursor, envp[i], len);
+        guest_envp[i] = (uintptr_t)str_cursor;
+        str_cursor += len;
+    }
+
     size_t ptr_slots = 1 + (size_t)argc + 1 + (size_t)envc + 1;
-    sp -= ptr_slots * sizeof(uintptr_t) + sizeof(auxv);
-    sp &= ~15UL;
+    sp = (sp - ptr_slots * sizeof(uintptr_t) - sizeof(auxv)) & ~15UL;
 
     uintptr_t *slot = (uintptr_t *)sp;
     *slot++ = (uintptr_t)argc;
     for (int i = 0; i < argc; i++) {
-        *slot++ = (uintptr_t)argv[i];
+        *slot++ = guest_argv[i];
     }
     *slot++ = 0;
     for (int i = 0; i < envc; i++) {
-        *slot++ = (uintptr_t)envp[i];
+        *slot++ = guest_envp[i];
     }
     *slot++ = 0;
     memcpy((void *)slot, auxv, sizeof(auxv));

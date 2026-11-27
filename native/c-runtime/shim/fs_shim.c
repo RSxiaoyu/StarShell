@@ -1744,8 +1744,15 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
    failure with the toggle and retry, so every guest JIT (V8, JVM, ...) works. */
 #define STARSHELL_PRCTL_JIT 0x6a6974L
 
-static void starshell_jit_toggle(int on) {
-    syscall(SYS_prctl, STARSHELL_PRCTL_JIT, on ? 0 : 1, 0, 0, 0);
+/* Enable the sandbox JIT toggle once per process and keep it on: guest runtimes
+   have multiple threads, so toggling around every mprotect races with V8's
+   concurrent code-space management (intermittent SIGSEGV). */
+static volatile int g_jit_enabled = 0;
+
+static void starshell_jit_enable(void) {
+    if (g_jit_enabled) return;
+    syscall(SYS_prctl, STARSHELL_PRCTL_JIT, 0, 0, 0, 0);
+    g_jit_enabled = 1;
 }
 
 typedef void *(*shim_mmap_fn)(void *, size_t, int, int, int, off_t);
@@ -1761,11 +1768,10 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
     int saved = errno;
     if (getenv("STARSHELL_JIT_DBG")) dprintf(2, "[jit] mmap prot=%x errno=%d\n", prot, saved);
     if (saved != EACCES && saved != EPERM && saved != ENOMEM && saved != EINVAL) { errno = saved; return p; }
-    starshell_jit_toggle(1);
+    starshell_jit_enable();
     p = real ? real(addr, length, prot, flags, fd, offset)
              : (void *)syscall(SYS_mmap, addr, length, prot, flags, fd, offset);
     int retry_errno = errno;
-    starshell_jit_toggle(0);
     errno = (p == MAP_FAILED) ? retry_errno : saved;
     return p;
 }
@@ -1785,10 +1791,9 @@ int mprotect(void *addr, size_t len, int prot) {
     int saved = errno;
     if (getenv("STARSHELL_JIT_DBG")) dprintf(2, "[jit] mprotect prot=%x errno=%d\n", prot, saved);
     if (saved != EACCES && saved != EPERM && saved != ENOMEM && saved != EINVAL) { errno = saved; return rc; }
-    starshell_jit_toggle(1);
+    starshell_jit_enable();
     rc = real ? real(addr, len, prot) : (int)syscall(SYS_mprotect, addr, len, prot);
     int retry_errno = errno;
-    starshell_jit_toggle(0);
     errno = rc == 0 ? saved : retry_errno;
     return rc;
 }
@@ -1961,7 +1966,34 @@ int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct 
         if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     }
     long rc = syscall(SYS_statx, dirfd, pathname, flags, mask, buf);
-    if (rc < 0) return -1;
+    if (rc == 0) return 0;
+    /* The guest seccomp filter turns statx into ENOSYS so libuv falls back to
+       glibc stat(); glibc's own statx() caller (ls, etc.) needs the same
+       fallback here, otherwise raw statx users see ENOSYS. */
+    if (errno != ENOSYS) return -1;
+    struct stat st;
+    int fat_flags = (flags & AT_SYMLINK_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0;
+    if (syscall(SYS_newfstatat, dirfd, pathname, &st, fat_flags) < 0) return -1;
+    memset(buf, 0, sizeof(*buf));
+    buf->stx_mask = 0x7ff; /* STATX_BASIC_STATS */
+    buf->stx_blksize = (uint32_t)st.st_blksize;
+    buf->stx_nlink = (uint32_t)st.st_nlink;
+    buf->stx_uid = st.st_uid;
+    buf->stx_gid = st.st_gid;
+    buf->stx_mode = (uint16_t)st.st_mode;
+    buf->stx_ino = st.st_ino;
+    buf->stx_size = (uint64_t)st.st_size;
+    buf->stx_blocks = (uint64_t)st.st_blocks;
+    buf->stx_atime.tv_sec = st.st_atim.tv_sec;
+    buf->stx_atime.tv_nsec = (uint32_t)st.st_atim.tv_nsec;
+    buf->stx_mtime.tv_sec = st.st_mtim.tv_sec;
+    buf->stx_mtime.tv_nsec = (uint32_t)st.st_mtim.tv_nsec;
+    buf->stx_ctime.tv_sec = st.st_ctim.tv_sec;
+    buf->stx_ctime.tv_nsec = (uint32_t)st.st_ctim.tv_nsec;
+    buf->stx_dev_major = (uint32_t)((st.st_dev >> 8) & 0xfff);
+    buf->stx_dev_minor = (uint32_t)((st.st_dev & 0xff) | ((st.st_dev >> 12) & 0xfff00));
+    buf->stx_rdev_major = (uint32_t)((st.st_rdev >> 8) & 0xfff);
+    buf->stx_rdev_minor = (uint32_t)((st.st_rdev & 0xff) | ((st.st_rdev >> 12) & 0xfff00));
     return 0;
 }
 
@@ -2505,6 +2537,27 @@ static void starshell_crash_handler(int sig, siginfo_t *si, void *uctx) {
     raise(sig);
 }
 
+
+/* Debug-only: V8 installs its own SIGSEGV/SIGBUS handlers (wasm traps, code
+   protection), hiding our crash reporter. While STARSHELL_CRASH_DBG is set,
+   keep our handler so the fault pc/lr/module offset is printed. */
+static void *g_own_crash_handler_ptr = NULL;
+
+typedef int (*starshell_sigaction_fn)(int, const struct sigaction *, struct sigaction *);
+
+__attribute__((visibility("default")))
+int sigaction(int sig, const struct sigaction *act, struct sigaction *oldact) {
+    static starshell_sigaction_fn real;
+    if (!real) real = (starshell_sigaction_fn)dlsym(RTLD_NEXT, "sigaction");
+    if (getenv("STARSHELL_CRASH_DBG") && act &&
+        (void *)act->sa_sigaction != g_own_crash_handler_ptr &&
+        (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGABRT || sig == SIGFPE)) {
+        if (oldact && real) real(sig, NULL, oldact);
+        return 0;
+    }
+    return real ? real(sig, act, oldact) : -1;
+}
+
 static char crash_alt_stack[64 * 1024];
 
 static void starshell_install_crash_handlers(void) {
@@ -2514,6 +2567,7 @@ static void starshell_install_crash_handlers(void) {
     ss.ss_size = sizeof(crash_alt_stack);
     sigaltstack(&ss, NULL);
     static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE };
+    g_own_crash_handler_ptr = (void *)starshell_crash_handler;
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
