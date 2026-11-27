@@ -1258,13 +1258,7 @@ int ptsname_r(int fd, char *buf, size_t buflen) {
 typedef int (*statx_fn)(int, const char *, int, unsigned int, struct statx *);
 
 __attribute__((visibility("default")))
-int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct statx *buf) {
-    static statx_fn real;
-    if (!real) real = (statx_fn)dlsym(RTLD_NEXT, "statx");
-    char mapped[PATH_MAX];
-    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
-    return real ? real(dirfd, pathname, flags, mask, buf) : -1;
-}
+
 
 /* Resolve a (dirfd, path) pair to a host path for sidecar checks. */
 static int host_path_for_dirfd(int dirfd, const char *path, char *out, size_t cap) {
@@ -1465,6 +1459,73 @@ int fstat64(int fd, struct stat64 *buf) {
     return real ? real(fd, (struct stat *)buf) : -1;
 }
 
+/* Follow a chain of sidecar symlinks; fills final guest path (no sidecar). */
+static int sidecar_follow(const char *guest, char *final_guest, size_t cap) {
+    char cur[PATH_MAX];
+    snprintf(cur, sizeof(cur), "%s", guest);
+    for (int depth = 0; depth < 16; depth++) {
+        char host[PATH_MAX];
+        char target[PATH_MAX];
+        const char *mapped = guest_to_host_raw(cur, host, sizeof(host));
+        if (read_sidecar_host(mapped, target, sizeof(target)) != 0) {
+            snprintf(final_guest, cap, "%s", cur);
+            return 1;
+        }
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof(parent), "%s", cur);
+        char *slash = strrchr(parent, '/');
+        if (slash && slash != parent) *slash = '\0';
+        else snprintf(parent, sizeof(parent), "/");
+        if (target[0] == '/') snprintf(cur, sizeof(cur), "%s", target);
+        else snprintf(cur, sizeof(cur), "%s/%s", parent, target);
+        normalize_path_inplace(cur);
+    }
+    errno = ELOOP;
+    return 0;
+}
+
+__attribute__((visibility("default")))
+int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags) {
+    if (flags == 0) return renameat(olddirfd, oldpath, newdirfd, newpath);
+    if (flags == 1 /* RENAME_NOREPLACE */) {
+        char existing[PATH_MAX];
+        if (sidecar_guest_path(newpath, existing, sizeof(existing))) { errno = EEXIST; return -1; }
+        return renameat(olddirfd, oldpath, newdirfd, newpath);
+    }
+    static int (*real)(int, const char *, int, const char *, unsigned int);
+    if (!real) real = (int (*)(int, const char *, int, const char *, unsigned int))dlsym(RTLD_NEXT, "renameat2");
+    return real ? real(olddirfd, oldpath, newdirfd, newpath, flags) : -1;
+}
+
+__attribute__((visibility("default")))
+
+
+__attribute__((visibility("default")))
+int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct statx *buf) {
+    char host[PATH_MAX];
+    if (dirfd == AT_FDCWD && sidecar_guest_exists(pathname)) {
+        if (flags & AT_SYMLINK_NOFOLLOW) {
+            char target[PATH_MAX];
+            memset(buf, 0, sizeof(*buf));
+            if (sidecar_guest_target(pathname, target, sizeof(target))) {
+                buf->stx_mode = S_IFLNK | 0777;
+                buf->stx_size = (uint64_t)strlen(target);
+                buf->stx_nlink = 1;
+            }
+            return 0;
+        }
+        char final_guest[PATH_MAX];
+        if (!sidecar_follow(pathname, final_guest, sizeof(final_guest))) return -1;
+        pathname = guest_to_host_raw(final_guest, host, sizeof(host));
+    } else {
+        char mapped[PATH_MAX];
+        if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    }
+    long rc = syscall(SYS_statx, dirfd, pathname, flags, mask, buf);
+    if (rc < 0) return -1;
+    return 0;
+}
+
 typedef int (*stat_fn)(const char *, struct stat *);
 typedef int (*fstatat_fn)(int, const char *, struct stat *, int);
 typedef int (*access_fn)(const char *, int);
@@ -1487,8 +1548,15 @@ __attribute__((visibility("default")))
 int stat(const char *pathname, struct stat *buf) {
     static stat_fn real;
     if (!real) real = (stat_fn)dlsym(RTLD_NEXT, "stat");
-    char mapped[PATH_MAX];
-    pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    char final_guest[PATH_MAX];
+    char host[PATH_MAX];
+    if (sidecar_guest_exists(pathname) && pathname[0] == '/') {
+        if (!sidecar_follow(pathname, final_guest, sizeof(final_guest))) return -1;
+        pathname = guest_to_host_raw(final_guest, host, sizeof(host));
+    } else {
+        char mapped[PATH_MAX];
+        pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    }
     int rc = real ? real(pathname, buf) : (syscall(SYS_newfstatat, AT_FDCWD, pathname, buf, 0) < 0 ? -1 : 0);
     if (rc == 0) fake_stat_owner(buf);
     return rc;
@@ -1520,8 +1588,17 @@ __attribute__((visibility("default")))
 int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
     static fstatat_fn real;
     if (!real) real = (fstatat_fn)dlsym(RTLD_NEXT, "fstatat");
+    if (!(flags & AT_SYMLINK_NOFOLLOW)) {
+        char final_guest[PATH_MAX];
+        char follow_host[PATH_MAX];
+        if (sidecar_guest_exists(pathname) && pathname[0] == '/') {
+            if (!sidecar_follow(pathname, final_guest, sizeof(final_guest))) return -1;
+            pathname = guest_to_host_raw(final_guest, follow_host, sizeof(follow_host));
+        }
+    }
     char host[PATH_MAX], target[PATH_MAX];
-    if (host_path_for_dirfd(dirfd, pathname, host, sizeof(host)) == 0 &&
+    if ((flags & AT_SYMLINK_NOFOLLOW) &&
+        host_path_for_dirfd(dirfd, pathname, host, sizeof(host)) == 0 &&
         sidecar_at_host_path(host, target, sizeof(target))) {
         memset(buf, 0, sizeof(*buf));
         buf->st_mode = S_IFLNK | 0777;
@@ -1530,7 +1607,7 @@ int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
         return 0;
     }
     char mapped[PATH_MAX];
-    if (dirfd == AT_FDCWD) pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
+    if (dirfd == AT_FDCWD && pathname[0] == '/') pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     int rc = real ? real(dirfd, pathname, buf, flags)
                   : (syscall(SYS_newfstatat, dirfd, pathname, buf, flags) < 0 ? -1 : 0);
     if (rc == 0) fake_stat_owner(buf);
