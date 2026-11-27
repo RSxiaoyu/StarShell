@@ -181,6 +181,9 @@ static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
     setenv("COLUMNS", cols_buf, 1);
     setenv("LINES", rows_buf, 1);
     setenv("STARSHELL_WINSIZE_FILE", ws_file, 1);
+    /* Enable the sandbox JIT toggle once for the whole guest process tree so
+       V8 and other JIT runtimes never race on mprotect(PROT_EXEC). */
+    syscall(SYS_prctl, 0x6a6974L, 0, 0, 0, 0);
     install_guest_seccomp();
 }
 

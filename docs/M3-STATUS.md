@@ -155,6 +155,25 @@ first segment maps offset 0 at vaddr 0.
   JIT prctl once in procmgr **before** the guest exec (removing the retry race entirely),
   then re-run the acceptance.
 
+## 2026-11-28: M3 acceptance reached; remaining V8 JIT flakiness
+
+- Additional general fixes: procmgr enables the JIT prctl once **before** the guest exec
+  (no mprotect retry races for the whole process tree); the guest main stack is 8 MB
+  (the kernel default assumed by Node/V8) instead of 2 MB.
+- Verified on the phone:
+  - `node -v` -> v18.19.1, `npm -v` / `npm --version` -> 9.2.0, `npm ls`, `npm init -y`;
+  - `npm i --no-audit --no-fund esbuild` installs, writes `"esbuild": "^0.28.2"` to
+    package.json and `node_modules/.bin/esbuild --version` prints 0.28.2 (postinstall ran);
+  - `NODE_OPTIONS=--jitless npm ...` runs async child processes reliably (verified
+    `child_process.execFile` prints `OK hi`).
+- Open issue: **JIT code execution is flaky** for async `child_process` workloads: V8 aborts
+  with a `Trace/breakpoint trap` inside `BaselineBatchCompiler` (stack:
+  `ClearExceptionFlag -> BaselineBatchCompiler::CompileBatch -> TieringManager::OnInterruptTick ->
+  Runtime_BytecodeBudgetInterrupt`). `--jitless` is stable, so the sandbox's JIT memory
+  semantics still differ from what V8 expects. Likely next leads: fork()+child exec path
+  (malloc/dlopen in the forked child) and the sandbox's code-range/mprotect semantics.
+- Workaround until fixed: set `NODE_OPTIONS=--jitless` for Node workloads in this runtime.
+
 ## Remaining blocker for `npm`
 
 - `apt-get install nodejs npm` unpacks the node-* tree but configuration fails because

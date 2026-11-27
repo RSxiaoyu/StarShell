@@ -268,7 +268,8 @@ int starshell_elf_load_and_exec(const char *elf_path,
         interp_base = interp_info.load_bias;
     }
 
-    size_t stack_sz = 2 * 1024 * 1024;
+    /* Runtimes such as Node/V8 assume the kernel default (8 MB) main stack. */
+    size_t stack_sz = 8 * 1024 * 1024;
     void *stack_mem = mmap(NULL, stack_sz, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     if (stack_mem == MAP_FAILED) {
