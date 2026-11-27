@@ -114,6 +114,9 @@ pub mod ffi {
     pub const GHOSTTY_SUCCESS: GhosttyResult = 0;
     pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: i32 = 6;
     pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: i32 = 11;
+    pub const GHOSTTY_TERMINAL_DATA_MODE: i32 = 37;
+    /// DEC private mode 1 (DECCKM), packed by ghostty_mode_new(1, false).
+    pub const GHOSTTY_MODE_CURSOR_KEYS: u16 = 1;
     pub const GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS: i32 = 30;
     pub const GHOSTTY_TERMINAL_SCREEN_ALTERNATE: i32 = 1;
     pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA: i32 = 2;
@@ -210,6 +213,13 @@ pub mod ffi {
         pub row: usize,
         pub delta_prompt: isize,
         pub _padding: [u64; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct GhosttyTerminalModeConfig {
+        pub mode: u16,
+        pub value: bool,
     }
 
     #[repr(C)]
@@ -515,6 +525,28 @@ impl VtTerminal {
             ) == ffi::GHOSTTY_SUCCESS
             {
                 return mode != 0;
+            }
+        }
+        false
+    }
+
+    /// Returns true when the running application enabled DECCKM
+    /// (application cursor keys, CSI ? 1 h).
+    pub fn cursor_keys_application(&self) -> bool {
+        #[cfg(feature = "ghostty-ffi")]
+        unsafe {
+            let mut config = ffi::GhosttyTerminalModeConfig {
+                mode: ffi::GHOSTTY_MODE_CURSOR_KEYS,
+                value: false,
+            };
+            if ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_DATA_MODE,
+                (&mut config as *mut ffi::GhosttyTerminalModeConfig)
+                    .cast::<core::ffi::c_void>(),
+            ) == ffi::GHOSTTY_SUCCESS
+            {
+                return config.value;
             }
         }
         false

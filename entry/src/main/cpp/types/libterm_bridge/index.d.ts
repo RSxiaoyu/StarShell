@@ -39,6 +39,9 @@ export declare function closeTab(tabId: number): number
 /** Spawns a new session: real rootfs bash when the runtime is staged, otherwise the recovery mksh. */
 export declare function createTab(): number
 
+/** Whether the active terminal enabled DECCKM (application cursor keys). */
+export declare function getCursorKeysMode(): boolean
+
 /** Returns the active terminal cursor rectangle (surface px). */
 export declare function getCursorRect(): CursorRect
 

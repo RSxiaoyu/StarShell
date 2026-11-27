@@ -1260,6 +1260,18 @@ pub struct CursorRect {
     pub height: f64,
 }
 
+/// Whether the active terminal enabled DECCKM (application cursor keys).
+#[napi]
+pub fn get_cursor_keys_mode() -> bool {
+    let Ok(guard) = STATE.lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_ref() else {
+        return false;
+    };
+    state.tabs[state.active_tab].vt.cursor_keys_application()
+}
+
 /// Returns the active terminal cursor rectangle (surface px) for IME cursor
 /// anchoring (`updateCursor`). Falls back to the top-left cell.
 #[napi]

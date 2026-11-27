@@ -49,3 +49,27 @@
   detach/re-attach cycle cannot double-deliver input.
 - Session exit semantics: the native side marks the tab dead and emits the session event; the
   page closes that tab immediately and terminates the ability when it was the last session.
+## B2 results (2026-11-27, Pura X)
+
+### DECCKM / application cursor keys
+
+`term-vt` now reads `GHOSTTY_TERMINAL_DATA_MODE` with `GHOSTTY_MODE_CURSOR_KEYS` (DEC mode 1)
+through `ghostty_terminal_get`; the bridge exposes `getCursorKeysMode()` and both the extra-keys
+arrows and IME `moveCursor` use SS3 (`ESC O A..D`) when the running application enables it.
+Verified on the phone with `tput smkx` + `cat -v`:
+
+- normal mode: right arrow -> `^[[C`
+- application mode (`tput smkx`): right arrow -> `^[OC`
+
+### Composing preview
+
+- `setPreviewText` / `finishTextPreview` are subscribed **before** attach (kit requirement) and
+  would render a composing overlay at the cursor cell plus anchor the candidate window after
+  the preview text.
+- 小艺输入法 does **not** emit preview callbacks for this client: pinyin composition stays in
+  the IME's own candidate bar and only the committed text arrives via `insertText`. The overlay
+  path is therefore dormant with the only target IME; it is kept for IMEs that do emit preview
+  text (and would need re-validation if one is added).
+- Known limitation: while the IME shows its candidate bar, that bar is a floating IME window
+  above the keyboard and can overlap the extra-keys row (the app window resize accounts for the
+  keyboard, not for the candidate strip). Terminal content itself is unaffected.

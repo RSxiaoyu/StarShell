@@ -47,6 +47,12 @@ struct Index {
   private imeController: inputMethod.InputMethodController = inputMethod.getController();
   private imeAttached: boolean = false;
   private imeEventsBound: boolean = false;
+  private previewEventsBound: boolean = false;
+  @State previewText: string = '';
+  @State previewLeft: number = 0;
+  @State previewTop: number = 0;
+  @State previewFontSize: number = 14;
+  @State previewHeight: number = 16;
   private panAccumY: number = 0;
   private lastPinchMs: number = 0;
   private lastTabsSignature: string = '';
@@ -78,6 +84,8 @@ struct Index {
   aboutToAppear(): void {
     this.refreshTabs();
     this.registerEventSink();
+    // The IME kit requires preview-text subscriptions before attach.
+    this.bindPreviewEvents();
     this.useImeAttach = this.detectImeAttachSupport();
     if (!this.useImeAttach) {
       this.useSentinel = true;
@@ -226,6 +234,9 @@ struct Index {
     let failure: BusinessError | undefined = undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
+        if (!this.previewEventsBound) {
+          this.bindPreviewEvents();
+        }
         if (!this.imeAttached) {
           const config: inputMethod.TextConfig = {
             inputAttribute: {
@@ -242,7 +253,7 @@ struct Index {
         } else if (showKeyboard) {
           await this.imeController.showTextInput();
         }
-        this.updateImeCursor();
+          this.updateImeCursor();
         return;
       } catch (err) {
         // A focus change (e.g. closing the settings sheet) can invalidate the
@@ -273,6 +284,7 @@ struct Index {
     }
     this.imeAttached = false;
     this.imeEventsBound = false;
+    this.previewEventsBound = false;
   }
 
   private async hideImeKeyboard(): Promise<void> {
@@ -346,6 +358,11 @@ struct Index {
     } catch (err) {
       // Keep the fallback rect.
     }
+    // During composition the IME caret sits after the preview text, so the
+    // candidate window must be anchored there instead of on the terminal cell.
+    if (this.previewText.length > 0) {
+      left += this.previewText.length * width;
+    }
     let offsetY = 0;
     try {
       offsetY = this.getUIContext().vp2px(this.safeTop);
@@ -369,6 +386,56 @@ struct Index {
     } catch (err) {
       // Cursor updates are best effort.
     }
+  }
+
+  /** Preview text (pinyin composition) arrives through dedicated callbacks; it must
+   *  be subscribed before attach and is rendered as an overlay, never in the VT grid. */
+  private bindPreviewEvents(): void {
+    if (this.previewEventsBound) {
+      return;
+    }
+    this.previewEventsBound = true;
+    try {
+      const controller = this.imeController;
+      controller.on('setPreviewText', (text: string, range: inputMethod.Range) => {
+        console.info('[ime] preview ' + JSON.stringify(text) + ' ' + range.start + ':' + range.end);
+        this.previewText = text;
+        this.refreshPreviewGeometry();
+        this.updateImeCursor();
+      });
+      controller.on('finishTextPreview', () => {
+        console.info('[ime] preview finished');
+        this.previewText = '';
+        this.updateImeCursor();
+      });
+    } catch (err) {
+      this.previewEventsBound = false;
+      console.error('[ime] preview binding failed: ' + JSON.stringify(err));
+    }
+  }
+
+  private refreshPreviewGeometry(): void {
+    try {
+      const rect = termBridge.getCursorRect();
+      const scale = Math.max(1, this.getUIContext().vp2px(1));
+      this.previewLeft = rect.left / scale;
+      this.previewTop = rect.top / scale;
+      this.previewHeight = Math.max(8, rect.height / scale);
+      this.previewFontSize = Math.max(10, this.previewHeight * 0.82);
+    } catch (err) {
+      // Keep the previous geometry.
+    }
+  }
+
+  /** DECCKM-aware cursor key sequence (CSI vs SS3). */
+  private cursorKeySeq(letter: string): string {
+    let application = false;
+    try {
+      application = termBridge.getCursorKeysMode();
+    } catch (err) {
+      application = false;
+    }
+    return application ? ('\x1bO' + letter) : ('\x1b[' + letter);
   }
 
   private bindImeEvents(): void {
@@ -416,13 +483,13 @@ struct Index {
       console.info('[ime] moveCursor ' + direction);
       let seq = '';
       if (direction === inputMethod.Direction.CURSOR_UP) {
-        seq = '\x1b[A';
+        seq = this.cursorKeySeq('A');
       } else if (direction === inputMethod.Direction.CURSOR_DOWN) {
-        seq = '\x1b[B';
+        seq = this.cursorKeySeq('B');
       } else if (direction === inputMethod.Direction.CURSOR_LEFT) {
-        seq = '\x1b[D';
+        seq = this.cursorKeySeq('D');
       } else if (direction === inputMethod.Direction.CURSOR_RIGHT) {
-        seq = '\x1b[C';
+        seq = this.cursorKeySeq('C');
       }
       if (seq.length > 0) {
         this.termWrite(seq);
@@ -546,10 +613,10 @@ struct Index {
       case 'fn': this.fnActive = !this.fnActive; break;
       case 'esc': this.sendKey('\x1b'); break;
       case 'tab': this.sendKey('\t'); break;
-      case 'left': this.sendKey('\x1b[D'); break;
-      case 'up': this.sendKey('\x1b[A'); break;
-      case 'down': this.sendKey('\x1b[B'); break;
-      case 'right': this.sendKey('\x1b[C'); break;
+      case 'left': this.sendKey(this.cursorKeySeq('D')); break;
+      case 'up': this.sendKey(this.cursorKeySeq('A')); break;
+      case 'down': this.sendKey(this.cursorKeySeq('B')); break;
+      case 'right': this.sendKey(this.cursorKeySeq('C')); break;
       case 'slash': this.sendKey('/'); break;
       case 'dash': this.sendKey('-'); break;
       case 'pipe': this.sendKey('|'); break;
@@ -776,6 +843,20 @@ struct Index {
                 })
             )
           )
+
+        if (this.previewText.length > 0) {
+          Text(this.previewText)
+            .fontSize(this.previewFontSize)
+            .fontColor('#7DCFFF')
+            .fontFamily('monospace')
+            .backgroundColor('#E6000000')
+            .padding({ left: 2, right: 2, top: 0, bottom: 0 })
+            .borderRadius(2)
+            .height(this.previewHeight)
+            .position({ x: this.previewLeft, y: this.previewTop })
+            .hitTestBehavior(HitTestMode.None)
+            .focusable(false)
+        }
 
         if (this.useSentinel) {
         TextInput({ text: $$this.imeBuffer })
