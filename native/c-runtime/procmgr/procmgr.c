@@ -81,6 +81,14 @@ static void ensure_sysroot_applets(void) {
                 close(hfd);
             }
         }
+        const char *npmrc = "/data/storage/el2/base/haps/entry/files/sysroot/etc/npmrc";
+        if (access(npmrc, R_OK) != 0) {
+            int nfd = open(npmrc, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (nfd >= 0) {
+                dprintf(nfd, "foreground-scripts=true\n");
+                close(nfd);
+            }
+        }
     }
 
     static const char *const applets[] = {

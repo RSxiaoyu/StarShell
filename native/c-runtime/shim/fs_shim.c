@@ -1744,15 +1744,11 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
    failure with the toggle and retry, so every guest JIT (V8, JVM, ...) works. */
 #define STARSHELL_PRCTL_JIT 0x6a6974L
 
-/* Enable the sandbox JIT toggle once per process and keep it on: guest runtimes
-   have multiple threads, so toggling around every mprotect races with V8's
-   concurrent code-space management (intermittent SIGSEGV). */
-static volatile int g_jit_enabled = 0;
-
+/* Enable the sandbox JIT toggle without ever disabling it: guest runtimes
+   have multiple threads and the kernel state may be per-thread, so only-open
+   on the failure slow path avoids both cross-thread races and skipped retries. */
 static void starshell_jit_enable(void) {
-    if (g_jit_enabled) return;
     syscall(SYS_prctl, STARSHELL_PRCTL_JIT, 0, 0, 0, 0);
-    g_jit_enabled = 1;
 }
 
 typedef void *(*shim_mmap_fn)(void *, size_t, int, int, int, off_t);

@@ -170,7 +170,6 @@ static int load_elf_image(const char *path,
                 mrc = mprotect((void *)page_start, page_end - page_start, prot & ~PROT_WRITE);
                 merr = errno;
             }
-            prctl(PR_SET_JIT, 0, 1, 0, 0);
             if (mrc != 0) {
                 munmap(base, total_span);
                 free(phdrs);
@@ -408,5 +407,8 @@ int starshell_elf_load_and_exec(const char *elf_path,
     dis_ss.ss_flags = SS_DISABLE;
     sigaltstack(&dis_ss, NULL);
 
+    /* Open the sandbox JIT toggle once before entering guest code and keep it on;
+       toggling it off breaks concurrent JIT threads (e.g. V8 BaselineBatchCompiler). */
+    prctl(PR_SET_JIT, 0, 0, 0, 0);
     starshell_guest_switch(jump_entry, sp);
 }

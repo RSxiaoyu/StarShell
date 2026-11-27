@@ -202,3 +202,14 @@ first segment maps offset 0 at vaddr 0.
   supported device exposes `prctl-rwx`; exec of guest ELF now always goes through the
   in-process ELF loader. HAP: 81.0 MB -> 73.8 MB.
 - Only Ubuntu 24.04 (glibc 2.39) rootfs is supported; startup logs the guest runtime.
+
+## 2026-11-28 M3 closure: V8 JIT prctl fix & npm background-script workaround
+
+- **V8 JIT race fixed (`elfloader.c`, `fs_shim.c`)**:
+  - `elfloader.c`: removed the `prctl(PR_SET_JIT, 0, 1, 0, 0)` re-lock after `mprotect(PROT_EXEC)` in `load_elf_image()`, and added an explicit `prctl(PR_SET_JIT, 0, 0, 0, 0)` right before `starshell_guest_switch()` so guest entry always starts with JIT enabled and never toggles it off.
+  - `fs_shim.c`: removed the process-wide `g_jit_enabled` gate in `starshell_jit_enable()` so the slow-path `mmap`/`mprotect(PROT_EXEC)` retry always invokes `syscall(SYS_prctl, 0x6a6974L, 0, 0, 0, 0)` (open-only, compatible with per-thread kernel JIT state without closing on other threads).
+  - Verified on Pura X (`arm64-v8a`): no `BaselineBatchCompiler` abort / `Trace/breakpoint trap` across `node node_modules/esbuild/install.js`, `npm i --no-audit --no-fund --foreground-scripts esbuild` (`added 2 packages in 6s`), and `./node_modules/.bin/esbuild --version` (`0.28.2`).
+- **`Exit handler never called!` root-cause leads (unrelated to V8 JIT)**:
+  - Reproduced deterministically under `npm rebuild` / `npm i --no-audit --no-fund esbuild` right after `build:run:postinstall` starts (~14 ms, before any script output), **even with `node --jitless`** (`node --trace-exit` prints no `process.exit()` stack, meaning the Node/libuv event loop drained empty).
+  - `--foreground-scripts` (`stdio: 'inherit'`) and direct `node node_modules/esbuild/install.js` both succeed 100% of the time, isolating the issue to `@npmcli/run-script` / `@npmcli/promise-spawn` piped `stdio` background child-process handling in `npm 9.2.0` + `Node v18.19.1`.
+  - **Workaround**: `procmgr.c` (`ensure_sysroot_applets`) now seeds `/etc/npmrc` with `foreground-scripts=true` when absent so `npm install` / `rebuild` runs scripts in foreground mode cleanly. M3 closed.
