@@ -45,6 +45,7 @@ pub mod cell_flags {
     pub const WIDE_CONTINUATION: u32 = 1 << 6;
     pub const WIDE_LEAD: u32 = 1 << 7;
     pub const CURSOR_BAR: u32 = 1 << 8;
+    pub const SELECTED: u32 = 1 << 10;
     pub const INVERSE: u32 = 1 << 9;
 }
 
@@ -115,6 +116,9 @@ pub mod ffi {
     pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: i32 = 6;
     pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: i32 = 11;
     pub const GHOSTTY_TERMINAL_DATA_MODE: i32 = 37;
+    pub const GHOSTTY_TERMINAL_OPT_SELECTION: i32 = 22;
+    pub const GHOSTTY_POINT_TAG_VIEWPORT: i32 = 1;
+    pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED: i32 = 7;
     /// DEC private mode 1 (DECCKM), packed by ghostty_mode_new(1, false).
     pub const GHOSTTY_MODE_CURSOR_KEYS: u16 = 1;
     pub const GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS: i32 = 30;
@@ -223,6 +227,68 @@ pub mod ffi {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct GhosttyPointCoordinate {
+        pub x: u16,
+        pub y: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub union GhosttyPointValue {
+        pub coordinate: GhosttyPointCoordinate,
+        pub _padding: [u64; 2],
+    }
+
+    impl Default for GhosttyPointValue {
+        fn default() -> Self {
+            GhosttyPointValue { _padding: [0; 2] }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct GhosttyPoint {
+        pub tag: i32,
+        pub value: GhosttyPointValue,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct GhosttyGridRef {
+        pub node: *mut c_void,
+        pub x: u16,
+        pub y: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct GhosttySelection {
+        pub start: GhosttyGridRef,
+        pub end: GhosttyGridRef,
+        pub rectangle: bool,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct GhosttyTerminalSelectWordOptions {
+        pub size: usize,
+        pub grid_ref: GhosttyGridRef,
+        pub boundary_codepoints: *const u32,
+        pub boundary_codepoints_len: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct GhosttyTerminalSelectLineOptions {
+        pub size: usize,
+        pub grid_ref: GhosttyGridRef,
+        pub whitespace: *const u32,
+        pub whitespace_len: usize,
+        pub semantic_prompt_boundary: bool,
+    }
+
+    #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct GhosttyTerminalScrollViewport {
         pub tag: i32,
@@ -253,6 +319,30 @@ pub mod ffi {
             terminal: GhosttyTerminal,
             data: i32,
             out: *mut c_void,
+        ) -> GhosttyResult;
+        pub fn ghostty_terminal_set(
+            terminal: GhosttyTerminal,
+            option: i32,
+            value: *mut c_void,
+        ) -> GhosttyResult;
+        pub fn ghostty_terminal_grid_ref(
+            terminal: GhosttyTerminal,
+            point: GhosttyPoint,
+            out: *mut GhosttyGridRef,
+        ) -> GhosttyResult;
+        pub fn ghostty_terminal_select_word(
+            terminal: GhosttyTerminal,
+            options: *const GhosttyTerminalSelectWordOptions,
+            out: *mut GhosttySelection,
+        ) -> GhosttyResult;
+        pub fn ghostty_terminal_select_line(
+            terminal: GhosttyTerminal,
+            options: *const GhosttyTerminalSelectLineOptions,
+            out: *mut GhosttySelection,
+        ) -> GhosttyResult;
+        pub fn ghostty_terminal_select_all(
+            terminal: GhosttyTerminal,
+            out: *mut GhosttySelection,
         ) -> GhosttyResult;
 
         pub fn ghostty_render_state_new(
@@ -348,6 +438,9 @@ pub struct VtTerminal {
     last_image_gen: u64,
     #[cfg(feature = "ghostty-ffi")]
     last_cursor: Option<(u16, u16)>,
+    selection_active: bool,
+    /// Viewport cell where the current drag selection started.
+    selection_anchor: Option<(u16, u16)>,
 }
 
 // SAFETY: `VtTerminal` owns its opaque `libghostty-vt` handles exclusively and is guarded by `Mutex`.
@@ -434,6 +527,8 @@ impl VtTerminal {
             last_image_gen: 0,
             #[cfg(feature = "ghostty-ffi")]
             last_cursor: None,
+            selection_active: false,
+            selection_anchor: None,
         })
     }
 
@@ -550,6 +645,191 @@ impl VtTerminal {
             }
         }
         false
+    }
+
+    /// Resolves a viewport cell to a grid reference snapshot used for selection.
+    #[cfg(feature = "ghostty-ffi")]
+    fn grid_ref_at(&self, col: u16, row: u16) -> Option<ffi::GhosttyGridRef> {
+        unsafe {
+            let point = ffi::GhosttyPoint {
+                tag: ffi::GHOSTTY_POINT_TAG_VIEWPORT,
+                value: ffi::GhosttyPointValue {
+                    coordinate: ffi::GhosttyPointCoordinate {
+                        x: col,
+                        y: u32::from(row),
+                    },
+                },
+            };
+            let mut grid_ref = ffi::GhosttyGridRef::default();
+            let rc = ffi::ghostty_terminal_grid_ref(self.raw, point, &mut grid_ref);
+            if rc == ffi::GHOSTTY_SUCCESS && !grid_ref.node.is_null() {
+                Some(grid_ref)
+            } else {
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "ghostty-ffi")]
+    fn install_selection(&mut self, mut selection: ffi::GhosttySelection, anchor: (u16, u16)) -> bool {
+        unsafe {
+            let rc = ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_SELECTION,
+                (&mut selection as *mut ffi::GhosttySelection).cast::<core::ffi::c_void>(),
+            );
+            if rc != ffi::GHOSTTY_SUCCESS {
+                return false;
+            }
+        }
+        self.sync_render_state();
+        self.selection_active = true;
+        self.selection_anchor = Some(anchor);
+        true
+    }
+
+    /// Selects the cell / word / line at a viewport position.
+    /// `kind`: 0 = cell, 1 = word, 2 = line.
+    pub fn select_at(&mut self, col: u16, row: u16, kind: u8) -> bool {
+        #[cfg(feature = "ghostty-ffi")]
+        unsafe {
+            let Some(grid_ref) = self.grid_ref_at(col, row) else {
+                return false;
+            };
+            let mut selection = ffi::GhosttySelection::default();
+            let rc = match kind {
+                1 => {
+                    let options = ffi::GhosttyTerminalSelectWordOptions {
+                        size: core::mem::size_of::<ffi::GhosttyTerminalSelectWordOptions>(),
+                        grid_ref,
+                        boundary_codepoints: core::ptr::null(),
+                        boundary_codepoints_len: 0,
+                    };
+                    ffi::ghostty_terminal_select_word(self.raw, &options, &mut selection)
+                }
+                2 => {
+                    let options = ffi::GhosttyTerminalSelectLineOptions {
+                        size: core::mem::size_of::<ffi::GhosttyTerminalSelectLineOptions>(),
+                        grid_ref,
+                        whitespace: core::ptr::null(),
+                        whitespace_len: 0,
+                        semantic_prompt_boundary: false,
+                    };
+                    ffi::ghostty_terminal_select_line(self.raw, &options, &mut selection)
+                }
+                _ => {
+                    selection.start = grid_ref;
+                    selection.end = grid_ref;
+                    ffi::GHOSTTY_SUCCESS
+                }
+            };
+            if rc != ffi::GHOSTTY_SUCCESS {
+                // Blank cells have no word/line content: fall back to a cell
+                // selection so long-press still starts a draggable selection.
+                selection = ffi::GhosttySelection::default();
+                selection.start = grid_ref;
+                selection.end = grid_ref;
+            }
+            self.install_selection(selection, (col, row))
+        }
+        #[cfg(not(feature = "ghostty-ffi"))]
+        {
+            let _ = (col, row, kind);
+            false
+        }
+    }
+
+    /// Extends the current selection to a viewport cell (drag).
+    pub fn extend_selection_to(&mut self, col: u16, row: u16) -> bool {
+        #[cfg(feature = "ghostty-ffi")]
+        {
+            let Some(anchor) = self.selection_anchor else {
+                return false;
+            };
+            let (Some(start), Some(end)) = (self.grid_ref_at(anchor.0, anchor.1), self.grid_ref_at(col, row)) else {
+                return false;
+            };
+            let selection = ffi::GhosttySelection {
+                start,
+                end,
+                rectangle: false,
+            };
+            let stored_anchor = anchor;
+            self.install_selection(selection, stored_anchor)
+        }
+        #[cfg(not(feature = "ghostty-ffi"))]
+        {
+            let _ = (col, row);
+            false
+        }
+    }
+
+    /// Selects the whole viewport content.
+    pub fn select_all(&mut self) -> bool {
+        #[cfg(feature = "ghostty-ffi")]
+        unsafe {
+            let mut selection = ffi::GhosttySelection::default();
+            if ffi::ghostty_terminal_select_all(self.raw, &mut selection) != ffi::GHOSTTY_SUCCESS {
+                return false;
+            }
+            self.install_selection(selection, (0, 0))
+        }
+        #[cfg(not(feature = "ghostty-ffi"))]
+        false
+    }
+
+    /// Clears the terminal selection.
+    pub fn clear_selection(&mut self) -> bool {
+        #[cfg(feature = "ghostty-ffi")]
+        #[cfg(feature = "ghostty-ffi")]
+        unsafe {
+            let _ = ffi::ghostty_terminal_set(
+                self.raw,
+                ffi::GHOSTTY_TERMINAL_OPT_SELECTION,
+                core::ptr::null_mut(),
+            );
+        }
+        #[cfg(feature = "ghostty-ffi")]
+        self.sync_render_state();
+        self.selection_active = false;
+        self.selection_anchor = None;
+        true
+    }
+
+    pub fn selection_active(&self) -> bool {
+        self.selection_active
+    }
+
+    /// Plain text of the selected cells (viewport rows, trailing blanks trimmed).
+    pub fn selection_text(&self) -> String {
+        let cols = self.cols as usize;
+        let rows = self.rows as usize;
+        let mut lines: Vec<String> = Vec::new();
+        for r in 0..rows {
+            let mut line = String::new();
+            let mut any = false;
+            for c in 0..cols {
+                let cell = self.cells[r * cols + c];
+                if (cell.flags & cell_flags::SELECTED) == 0 {
+                    continue;
+                }
+                any = true;
+                if (cell.flags & cell_flags::WIDE_CONTINUATION) != 0 {
+                    continue;
+                }
+                line.push(char::from_u32(cell.codepoint).unwrap_or(' '));
+            }
+            if any {
+                while line.ends_with(' ') {
+                    line.pop();
+                }
+                lines.push(line);
+            }
+        }
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
     }
 
     #[cfg(feature = "ghostty-ffi")]
@@ -726,6 +1006,15 @@ impl VtTerminal {
                         flags |= cell_flags::WIDE_LEAD;
                     } else if wide == ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL {
                         flags |= cell_flags::WIDE_CONTINUATION;
+                    }
+                    let mut selected = false;
+                    let _ = ffi::ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED,
+                        (&mut selected as *mut bool).cast::<c_void>(),
+                    );
+                    if selected {
+                        flags |= cell_flags::SELECTED;
                     }
                     if has_cursor
                         && row_idx == cursor.viewport_y as usize

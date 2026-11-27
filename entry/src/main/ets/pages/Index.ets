@@ -31,8 +31,7 @@ struct Index {
   @State ctrlActive: boolean = false;
   @State altActive: boolean = false;
   @State fnActive: boolean = false;
-  @State showNativeSelect: boolean = false;
-  @State viewportText: string = '';
+  @State selecting: boolean = false;
   @State imeBuffer: string = IME_SENTINEL;
   @State @Watch('onSettingsChanged') showSettings: boolean = false;
   @State fontScale: number = 1.0;
@@ -606,6 +605,89 @@ struct Index {
     return false;
   }
 
+  /** Converts a gesture position to surface pixels (the native side maps them to cells). */
+  private gesturePx(event: GestureEvent): number[] {
+    try {
+      const finger = event.fingerList[0];
+      if (finger !== undefined) {
+        const scale = this.getUIContext().vp2px(1);
+        return [finger.localX * scale, finger.localY * scale];
+      }
+    } catch (err) {
+      // Fall through to the zero position.
+    }
+    return [0, 0];
+  }
+
+  private beginSelection(event: GestureEvent, kind: number): void {
+    const point = this.gesturePx(event);
+    let ok = false;
+    try {
+      ok = termBridge.selectionBegin(point[0], point[1], kind);
+    } catch (err) {
+      this.reportError('选择文本', err as BusinessError);
+    }
+    this.selecting = ok;
+    if (ok) {
+      this.hideImeKeyboard();
+    }
+  }
+
+  private extendSelection(event: GestureEvent): void {
+    if (!this.selecting) {
+      return;
+    }
+    const point = this.gesturePx(event);
+    try {
+      termBridge.selectionExtend(point[0], point[1]);
+    } catch (err) {
+      // Drag extension is best effort.
+    }
+  }
+
+  private clearSelection(): void {
+    if (!this.selecting) {
+      return;
+    }
+    try {
+      termBridge.selectionClear();
+    } catch (err) {
+      // Clearing is best effort.
+    }
+    this.selecting = false;
+  }
+
+  private copySelection(): void {
+    if (!this.selecting) {
+      return;
+    }
+    try {
+      const text = termBridge.selectionText();
+      if (text.length === 0) {
+        this.toast('没有可复制的文本');
+        this.clearSelection();
+        return;
+      }
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.toast('已复制 ' + text.length + ' 个字符');
+      }).catch((err: BusinessError) => {
+        this.reportError('复制', err);
+      });
+    } catch (err) {
+      this.reportError('复制', err as BusinessError);
+    }
+    this.clearSelection();
+  }
+
+  private selectAllText(): void {
+    try {
+      this.selecting = termBridge.selectionAll();
+    } catch (err) {
+      this.reportError('全选', err as BusinessError);
+    }
+  }
+
   private onKeyTap(keyId: string): void {
     switch (keyId) {
       case 'ctrl': this.ctrlActive = !this.ctrlActive; break;
@@ -811,19 +893,18 @@ struct Index {
                   this.applyFontScale(this.fontScale * event.scale);
                 }),
               LongPressGesture({ repeat: false, duration: 380 })
-                .onAction(() => {
-                  try {
-                    this.viewportText = termBridge.getViewportText();
-                    this.showNativeSelect = true;
-                  } catch (err) {
-                    this.reportError('读取终端文本', err as BusinessError);
-                  }
+                .onAction((event: GestureEvent) => {
+                  this.beginSelection(event, 1);
                 }),
-              PanGesture({ direction: PanDirection.Vertical, distance: 6 })
+              PanGesture({ direction: PanDirection.All, distance: 4 })
                 .onActionStart(() => {
                   this.panAccumY = 0;
                 })
                 .onActionUpdate((event: GestureEvent) => {
+                  if (this.selecting) {
+                    this.extendSelection(event);
+                    return;
+                  }
                   let cellHeight = 45;
                   try {
                     cellHeight = Math.max(20, termBridge.getCellHeight());
@@ -839,6 +920,10 @@ struct Index {
                 }),
               TapGesture({ count: 1 })
                 .onAction(() => {
+                  if (this.selecting) {
+                    this.clearSelection();
+                    return;
+                  }
                   this.focusTerminalIme();
                 })
             )
@@ -894,45 +979,44 @@ struct Index {
           })
         }
 
-        if (this.showNativeSelect) {
+        if (this.selecting) {
           Column() {
-            Row() {
-              Text('长按文本可拖动选择（阶段 2 将替换为原生选区）')
-                .fontSize(12)
-                .fontColor('#8B949E')
-              Blank()
-              Button('关闭')
-                .height(28)
+            Row({ space: 8 }) {
+              Button('复制')
+                .height(30)
                 .fontSize(12)
                 .fontColor('#000000')
                 .backgroundColor('#7DCFFF')
                 .onClick(() => {
-                  this.showNativeSelect = false;
+                  this.copySelection();
+                })
+              Button('全选')
+                .height(30)
+                .fontSize(12)
+                .fontColor('#D8DEE9')
+                .backgroundColor('#1E2430')
+                .onClick(() => {
+                  this.selectAllText();
+                })
+              Button('取消')
+                .height(30)
+                .fontSize(12)
+                .fontColor('#D8DEE9')
+                .backgroundColor('#1E2430')
+                .onClick(() => {
+                  this.clearSelection();
                 })
             }
-            .width('100%')
-            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-            .backgroundColor('#10131A')
-
-            Scroll() {
-              Text(this.viewportText)
-                .width('100%')
-                .fontSize(14)
-                .fontFamily('monospace')
-                .fontColor('#E5E9F0')
-                .copyOption(CopyOptions.LocalDevice)
-                .padding(12)
-            }
-            .layoutWeight(1)
-            .width('100%')
-            .align(Alignment.TopStart)
-            .onClick(() => {
-              this.showNativeSelect = false;
-            })
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .backgroundColor('#10131AF2')
+            .borderRadius(8)
           }
           .width('100%')
           .height('100%')
-          .backgroundColor('#000000')
+          .justifyContent(FlexAlign.End)
+          .alignItems(HorizontalAlign.Center)
+          .padding({ bottom: 12 })
+          .hitTestBehavior(HitTestMode.Transparent)
         }
       }
       .layoutWeight(1)

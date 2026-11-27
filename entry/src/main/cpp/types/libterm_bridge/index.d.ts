@@ -42,6 +42,24 @@ export declare function createTab(): number
 /** Whether the active terminal enabled DECCKM (application cursor keys). */
 export declare function getCursorKeysMode(): boolean
 
+/** Starts a selection at surface pixels. kind: 0 cell, 1 word, 2 line. */
+export declare function selectionBegin(px: number, py: number, kind: number): boolean
+
+/** Extends the current selection to surface pixels. */
+export declare function selectionExtend(px: number, py: number): boolean
+
+/** Selects all viewport content. */
+export declare function selectionAll(): boolean
+
+/** Clears the selection. */
+export declare function selectionClear(): boolean
+
+/** Whether a selection is active. */
+export declare function selectionActive(): boolean
+
+/** Plain text of the current selection. */
+export declare function selectionText(): string
+
 /** Returns the active terminal cursor rectangle (surface px). */
 export declare function getCursorRect(): CursorRect
 

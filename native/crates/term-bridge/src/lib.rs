@@ -416,6 +416,14 @@ impl AppState {
                         )
                     };
 
+                    let selected = (cell.flags & cell_flags::SELECTED) != 0;
+                    let (fg_u32, bg_u32, has_bg) = if selected {
+                        // Selection highlight replaces the cell background (RGBA pack).
+                        (fg_u32, 0xFF784F26u32, true)
+                    } else {
+                        (fg_u32, bg_u32, has_bg)
+                    };
+
                     if has_bg {
                         bg_instances.push(CellInstance {
                             rect: [ndc_x, ndc_y, ndc_w, ndc_h],
@@ -1297,6 +1305,118 @@ pub fn get_cursor_rect() -> CursorRect {
         width: f64::from(state.cell_w_px),
         height: f64::from(state.cell_h_px),
     }
+}
+
+/// Maps surface pixels to a viewport cell of the active terminal.
+fn viewport_cell_at(state: &AppState, px: f64, py: f64) -> Option<(u16, u16)> {
+    let tab = state.tabs.get(state.active_tab)?;
+    let cols = tab.vt.cols();
+    let rows = tab.vt.rows();
+    let cell_w = state.cell_w_px.max(1.0);
+    let cell_h = state.cell_h_px.max(1.0);
+    let col = ((px as f32 - SIDE_PAD_PX) / cell_w).floor();
+    let row = ((py as f32 - TOP_PAD_PX) / cell_h).floor();
+    if !col.is_finite() || !row.is_finite() || col < 0.0 || row < 0.0 {
+        return None;
+    }
+    Some((
+        (col as u32).min(u32::from(cols.saturating_sub(1))) as u16,
+        (row as u32).min(u32::from(rows.saturating_sub(1))) as u16,
+    ))
+}
+
+/// Starts a text selection at surface pixel coordinates. `kind`: 0 cell, 1 word, 2 line.
+#[napi]
+pub fn selection_begin(px: f64, py: f64, kind: u8) -> bool {
+    let Ok(mut guard) = STATE.lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let Some((col, row)) = viewport_cell_at(state, px, py) else {
+        return false;
+    };
+    let ok = state.tabs[state.active_tab].vt.select_at(col, row, kind);
+    finish_mutation(state, true);
+    drop(guard);
+    wake_render_thread();
+    ok
+}
+
+/// Extends the active selection to surface pixel coordinates (drag).
+#[napi]
+pub fn selection_extend(px: f64, py: f64) -> bool {
+    let Ok(mut guard) = STATE.lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let Some((col, row)) = viewport_cell_at(state, px, py) else {
+        return false;
+    };
+    let ok = state.tabs[state.active_tab].vt.extend_selection_to(col, row);
+    finish_mutation(state, true);
+    drop(guard);
+    wake_render_thread();
+    ok
+}
+
+/// Selects all viewport content.
+#[napi]
+pub fn selection_all() -> bool {
+    let Ok(mut guard) = STATE.lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let ok = state.tabs[state.active_tab].vt.select_all();
+    finish_mutation(state, true);
+    drop(guard);
+    wake_render_thread();
+    ok
+}
+
+/// Clears the active selection.
+#[napi]
+pub fn selection_clear() -> bool {
+    let Ok(mut guard) = STATE.lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let ok = state.tabs[state.active_tab].vt.clear_selection();
+    finish_mutation(state, true);
+    drop(guard);
+    wake_render_thread();
+    ok
+}
+
+/// Whether the active terminal currently has a selection.
+#[napi]
+pub fn selection_active() -> bool {
+    let Ok(guard) = STATE.lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_ref() else {
+        return false;
+    };
+    state.tabs[state.active_tab].vt.selection_active()
+}
+
+/// Plain text of the current selection.
+#[napi]
+pub fn selection_text() -> String {
+    let Ok(guard) = STATE.lock() else {
+        return String::new();
+    };
+    let Some(state) = guard.as_ref() else {
+        return String::new();
+    };
+    state.tabs[state.active_tab].vt.selection_text()
 }
 
 /// Snapshot of one terminal session for the ArkTS session strip.
