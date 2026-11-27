@@ -24,6 +24,7 @@
 #define PAGE_UP(x)   (((x) + PAGE_SZ - 1) & ~(PAGE_SZ - 1))
 
 static void flush_icache_range(uintptr_t start, size_t len) {
+#if defined(__aarch64__)
     uintptr_t end = start + len;
     uintptr_t p;
     for (p = start & ~63UL; p < end; p += 64) {
@@ -34,6 +35,9 @@ static void flush_icache_range(uintptr_t start, size_t len) {
         __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
     }
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+#else
+    __builtin___clear_cache((char *)start, (char *)(start + len));
+#endif
 }
 
 static int elf_prot_to_mmap(uint32_t p_flags) {
@@ -60,9 +64,16 @@ static int load_elf_image(const char *path,
         close(fd);
         return -ENOEXEC;
     }
+#if defined(__aarch64__)
+    const uint16_t expected_machine = EM_AARCH64;
+#elif defined(__x86_64__)
+    const uint16_t expected_machine = EM_X86_64;
+#else
+#error "elfloader: unsupported architecture"
+#endif
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
         ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
-        ehdr.e_machine != EM_AARCH64) {
+        ehdr.e_machine != expected_machine) {
         close(fd);
         return -ENOEXEC;
     }

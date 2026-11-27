@@ -1,43 +1,57 @@
 # StarShell native build driver (Windows / DevEco SDK + Zig + Rust).
-# Rebuilds: glibc guest shim, OHOS shim, procmgr/elfloader static lib, term-bridge cdylib.
-# Usage: pwsh -NoProfile -File scripts/build_native.ps1
+# Rebuilds: OHOS shim, procmgr/elfloader static lib, term-bridge cdylib.
+# On arm64-v8a it also rebuilds the glibc guest shim used by the staged rootfs.
+# Usage: pwsh -NoProfile -File scripts/build_native.ps1 [-Arch arm64-v8a|x86_64]
+param([ValidateSet('arm64-v8a', 'x86_64')][string]$Arch = 'arm64-v8a')
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot -Parent
 $ndk = $env:OHOS_NDK_HOME
 if (-not $ndk) { throw 'OHOS_NDK_HOME is not set (DevEco Studio SDK native dir).' }
 $zig = (Get-Command zig -ErrorAction SilentlyContinue).Source
-if (-not $zig) { throw 'zig is required (cross-compiles the glibc guest shim).' }
+if (-not $zig) { throw 'zig is required (cross-compiles the glibc guest shim and ghostty).' }
 
+$archMap = @{
+    'arm64-v8a' = @{ Rust = 'aarch64-unknown-linux-ohos'; ClangTarget = 'aarch64-linux-ohos'; ZigGlibc = 'aarch64-linux-gnu.2.39' }
+    'x86_64'    = @{ Rust = 'x86_64-unknown-linux-ohos';    ClangTarget = 'x86_64-linux-ohos';    ZigGlibc = 'x86_64-linux-gnu.2.39' }
+}
+$cfg = $archMap[$Arch]
 $nativeRoot = Join-Path $ndk 'native'
 $clang = Join-Path $nativeRoot 'llvm\bin\clang.exe'
-$clangBase = @('--target=aarch64-linux-ohos', '-fPIC', '-O2', '-std=gnu11')
+$llvmAr = Join-Path $nativeRoot 'llvm\bin\llvm-ar.exe'
+$clangBase = @("--target=$($cfg.ClangTarget)", '-fPIC', '-O2', '-std=gnu11')
 
 function Write-Step([string]$message) { Write-Host "==> $message" -ForegroundColor Cyan }
 function Show-Hash([string]$file) {
     $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.Substring(0, 16).ToLower()
     $size = (Get-Item $file).Length
-    Write-Host ("    {0}  {1}  {2} bytes" -f $hash, $file.Replace($root + "\", ""), $size)
+    Write-Host ("    {0}  {1}  {2} bytes" -f $hash, $file.Replace($root + '\', ''), $size)
 }
 
 $shimDir = Join-Path $root 'native\c-runtime\shim'
+$libsDir = Join-Path $root "entry\libs\$Arch"
+New-Item -ItemType Directory -Force $libsDir | Out-Null
 
-Write-Step 'glibc guest shim (zig cc, glibc 2.39 target)'
-$glibcShim = Join-Path $root 'entry\src\main\resources\rawfile\glibc\libfs_shim_glibc.so'
-$zigArgs = @('cc', '-target', 'aarch64-linux-gnu.2.39', '-shared', '-fPIC', '-O2', '-std=gnu11',
-    '-DSTARSHELL_GLIBC_EXEC', '-Wno-pointer-bool-conversion',
-    '-I', '../elfloader', '-I', '../procmgr',
-    'fs_shim.c', '../elfloader/elfloader.c', '../elfloader/guest_switch.S',
-    '-o', $glibcShim)
-Push-Location $shimDir
-try {
-    & $zig @zigArgs
-    if ($LASTEXITCODE -ne 0) { throw 'glibc shim build failed' }
-} finally { Pop-Location }
-Show-Hash $glibcShim
+if ($Arch -eq 'arm64-v8a') {
+    Write-Step 'glibc guest shim (zig cc, glibc 2.39 target)'
+    $glibcShim = Join-Path $root 'entry\src\main\resources\rawfile\glibc\libfs_shim_glibc.so'
+    $zigArgs = @('cc', '-target', $cfg.ZigGlibc, '-shared', '-fPIC', '-O2', '-std=gnu11',
+        '-DSTARSHELL_GLIBC_EXEC', '-Wno-pointer-bool-conversion',
+        '-I', '../elfloader', '-I', '../procmgr',
+        'fs_shim.c', '../elfloader/elfloader.c', '../elfloader/guest_switch.S',
+        '-o', $glibcShim)
+    Push-Location $shimDir
+    try {
+        & $zig @zigArgs
+        if ($LASTEXITCODE -ne 0) { throw 'glibc shim build failed' }
+    } finally { Pop-Location }
+    Show-Hash $glibcShim
+} else {
+    Write-Step 'glibc guest shim skipped (no x86_64 staged rootfs yet)'
+}
 
 Write-Step 'OHOS guest shim (NDK clang, symlink only)'
-$ohosShim = Join-Path $root 'entry\libs\arm64-v8a\libfs_shim.so'
+$ohosShim = Join-Path $libsDir 'libfs_shim.so'
 $ohosArgs = $clangBase + @('-shared', '-I', '../elfloader', '-I', '../procmgr', 'fs_shim.c', '-o', $ohosShim)
 Push-Location $shimDir
 try {
@@ -46,9 +60,9 @@ try {
 } finally { Pop-Location }
 Show-Hash $ohosShim
 
-Write-Step 'procmgr + elfloader static library (NDK clang)'
+Write-Step "procmgr + elfloader static library (NDK clang, $Arch)"
 $procDir = Join-Path $root 'native\c-runtime\procmgr'
-$procBuild = Join-Path $procDir 'build'
+$procBuild = Join-Path $procDir "build\$Arch"
 New-Item -ItemType Directory -Force $procBuild | Out-Null
 Push-Location $procDir
 try {
@@ -63,22 +77,27 @@ try {
 } finally { Pop-Location }
 $archive = Join-Path $procBuild 'libprocmgr.a'
 Remove-Item -Force $archive -ErrorAction SilentlyContinue
-& (Join-Path $nativeRoot 'llvm\bin\llvm-ar.exe') rcs $archive (Join-Path $procBuild 'procmgr.o') (Join-Path $procBuild 'caps.o') (Join-Path $procBuild 'elfloader.o') (Join-Path $procBuild 'guest_switch.o')
+& $llvmAr rcs $archive (Join-Path $procBuild 'procmgr.o') (Join-Path $procBuild 'caps.o') (Join-Path $procBuild 'elfloader.o') (Join-Path $procBuild 'guest_switch.o')
 if ($LASTEXITCODE -ne 0) { throw 'archive failed' }
 Show-Hash $archive
 
-Write-Step 'term-bridge cdylib (cargo, aarch64-unknown-linux-ohos)'
-$env:CC_aarch64_unknown_linux_ohos = $clang
-$env:AR_aarch64_unknown_linux_ohos = Join-Path $nativeRoot 'llvm\bin\llvm-ar.exe'
-$env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER = $clang
-$env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_RUSTFLAGS = '-C link-arg=--target=aarch64-linux-ohos'
+Write-Step "term-bridge cdylib (cargo, $($cfg.Rust))"
+$envUpper = ($cfg.Rust -replace '-', '_')
+$env:STARSHELL_PROCMGR_LIB_DIR = $procBuild
+Set-Item -Path "env:CC_$envUpper" -Value $clang
+Set-Item -Path "env:AR_$envUpper" -Value $llvmAr
+$targetEnv = "CARGO_TARGET_$($envUpper.ToUpper())"
+Set-Item -Path "env:${targetEnv}_LINKER" -Value $clang
+Set-Item -Path "env:${targetEnv}_RUSTFLAGS" -Value "-C link-arg=--target=$($cfg.ClangTarget)"
 Push-Location (Join-Path $root 'native')
 try {
-    cargo build --release --locked --target aarch64-unknown-linux-ohos -p term-bridge
+    cargo build --release --locked --target $($cfg.Rust) -p term-bridge
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 } finally { Pop-Location }
-$builtSo = Join-Path $root 'native\target\aarch64-unknown-linux-ohos\release\libterm_bridge.so'
-Copy-Item $builtSo (Join-Path $root 'entry\libs\arm64-v8a\libterm_bridge.so') -Force
-Copy-Item $builtSo (Join-Path $root 'native\crates\term-bridge\dist\arm64-v8a\libterm_bridge.so') -Force
+$builtSo = Join-Path $root "native\target\$($cfg.Rust)\release\libterm_bridge.so"
+$distDir = Join-Path $root "native\crates\term-bridge\dist\$Arch"
+New-Item -ItemType Directory -Force $distDir | Out-Null
+Copy-Item $builtSo (Join-Path $libsDir 'libterm_bridge.so') -Force
+Copy-Item $builtSo (Join-Path $distDir 'libterm_bridge.so') -Force
 Show-Hash $builtSo
-Write-Host 'Native build completed.' -ForegroundColor Green
+Write-Host "Native build completed ($Arch)." -ForegroundColor Green

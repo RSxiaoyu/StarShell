@@ -524,6 +524,20 @@ impl AppState {
             }
         }
 
+        {
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                shell_log!(
+                    LOG_INFO,
+                    "frame instances bg={} glyph={} dirty_rows={} atlas_dirty={}",
+                    bg_instances.len(),
+                    glyph_instances.len(),
+                    tab.vt.has_dirty_rows(),
+                    self.text.dirty_atlas().is_some()
+                );
+            }
+        }
         renderer.mark_dirty();
         let atlas = self.text.dirty_atlas();
         let ok = if placements.is_empty() {
@@ -1216,6 +1230,17 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         caps.can_fork, caps.can_exec, caps.can_jit_rwx, caps.jit_errno, route
     );
     vt.write_bytes(banner.as_bytes());
+    {
+        let cells = vt.cells();
+        let sample: Vec<u32> = cells.iter().take(24).map(|cell| cell.codepoint).collect();
+        shell_log!(
+            LOG_INFO,
+            "banner cells[0..24]={:?} cols={} rows={}",
+            sample,
+            vt.cols(),
+            vt.rows()
+        );
+    }
 
     let (driver, last_error) = spawn_shell(cols, rows);
     if driver.is_some() {

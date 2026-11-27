@@ -524,8 +524,15 @@ impl VtTerminal {
     fn sync_render_state(&mut self) {
         use core::ffi::c_void;
         unsafe {
-            if ffi::ghostty_render_state_update(self.render_state, self.raw) != ffi::GHOSTTY_SUCCESS
-            {
+            let update_rc = ffi::ghostty_render_state_update(self.render_state, self.raw);
+            if update_rc != ffi::GHOSTTY_SUCCESS {
+                static LOGGED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    // Observability for emulator/dev targets: a failing update leaves the
+                    // whole grid at default cells (blank screen).
+                    std::eprintln!("starshell-vt: render_state_update failed rc={update_rc}");
+                }
                 return;
             }
             let mut dirty_kind: i32 = 0;
