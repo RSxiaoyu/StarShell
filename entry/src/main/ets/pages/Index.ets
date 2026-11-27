@@ -1,4 +1,5 @@
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import { inputMethod } from '@kit.IMEKit';
 import termBridge from 'libterm_bridge.so';
 
 interface TabInfo {
@@ -13,6 +14,12 @@ interface KeyDef {
 }
 
 const IME_SENTINEL: string = ' ';
+// B1 spike: real IME client (attach + TextEditorProxy events) instead of the 1x1
+// sentinel TextInput. It is implemented but not yet validated on a real device:
+// the HarmonyOS emulator's 小艺输入法 exits when a custom client asks for the
+// keyboard, so the sentinel path stays the default. Flip to true for B1 device
+// validation (falls back automatically if attach fails).
+const USE_IME_ATTACH: boolean = false;
 const KEY_HEIGHT: number = 34;
 const KEY_GAP: number = 1;
 const KEY_BAR_COLUMNS: number = 8;
@@ -31,7 +38,11 @@ struct Index {
   @State cursorStyle: number = 0;
   @State tabs: TabInfo[] = [];
   @State unitWidth: number = 40;
+  @State useSentinel: boolean = !USE_IME_ATTACH;
   private xcomponentController: XComponentController = new XComponentController();
+  private imeController: inputMethod.InputMethodController = inputMethod.getController();
+  private imeAttached: boolean = false;
+  private imeEventsBound: boolean = false;
   private panAccumY: number = 0;
   private lastPinchMs: number = 0;
   private lastTabsSignature: string = '';
@@ -76,6 +87,12 @@ struct Index {
   onPageShow(): void {
     this.refreshTabs();
     this.checkBridgeStatus();
+  }
+
+  onPageHide(): void {
+    // Keep the client attached (event subscriptions live on the attachment) and
+    // only hide the keyboard; a full detach/re-attach cycle is B2 scope.
+    this.hideImeKeyboard();
   }
 
   /** Native pushes session/renderer changes through a threadsafe callback, so the
@@ -144,6 +161,7 @@ struct Index {
   private termWrite(data: string): void {
     try {
       termBridge.writeInput(data);
+      this.updateImeCursor();
     } catch (err) {
       this.reportError('写入终端', err as BusinessError);
     }
@@ -176,11 +194,163 @@ struct Index {
   }
 
   private focusTerminalIme(): void {
+    if (USE_IME_ATTACH && !this.useSentinel) {
+      this.showIme(true);
+      return;
+    }
     try {
       this.getUIContext().getFocusController().requestFocus('ime_sink');
     } catch (err) {
       this.reportError('聚焦输入法', err as BusinessError);
     }
+  }
+
+  /** Attach to the system input method (real editor client) and show the keyboard. */
+  private async showIme(showKeyboard: boolean): Promise<void> {
+    try {
+      if (!this.imeAttached) {
+        const cursor = this.cursorInfoForIme();
+        const config: inputMethod.TextConfig = {
+          inputAttribute: {
+            textInputType: inputMethod.TextInputType.NONE,
+            enterKeyType: inputMethod.EnterKeyType.NONE
+          },
+          cursorInfo: cursor
+        };
+        // B1: attach on demand while the window is focused, and let the attach
+        // itself show the keyboard (an immediate showTextInput right after attach
+        // made the emulator's IME app foreground itself and get killed).
+        const options: inputMethod.AttachOptions = { showKeyboard: showKeyboard };
+        await this.imeController.attachWithUIContext(this.getUIContext(), config, options);
+        this.imeAttached = true;
+        this.bindImeEvents();
+        console.info('[ime] attached showKeyboard=' + showKeyboard);
+      } else if (showKeyboard) {
+        await this.imeController.showTextInput();
+      }
+      this.updateImeCursor();
+    } catch (err) {
+      // Fall back to the sentinel TextInput if the platform rejects the attach.
+      this.imeAttached = false;
+      this.useSentinel = true;
+      this.reportError('绑定输入法', err as BusinessError);
+    }
+  }
+
+  private async hideImeKeyboard(): Promise<void> {
+    if (!this.imeAttached) {
+      return;
+    }
+    try {
+      await this.imeController.hideTextInput();
+    } catch (err) {
+      // Keyboard may already be hidden.
+    }
+  }
+
+  /** Cursor rect in absolute screen px (XComponent origin + safe area offset). */
+  private cursorInfoForIme(): inputMethod.CursorInfo {
+    let left = 0;
+    let top = 0;
+    let width = 1;
+    let height = 1;
+    try {
+      const rect = termBridge.getCursorRect();
+      left = rect.left;
+      top = rect.top;
+      width = rect.width;
+      height = rect.height;
+    } catch (err) {
+      // Keep the fallback rect.
+    }
+    let offsetY = 0;
+    try {
+      offsetY = this.getUIContext().vp2px(this.safeTop);
+    } catch (err) {
+      offsetY = 0;
+    }
+    return {
+      left: Math.max(0, Math.round(left)),
+      top: Math.max(0, Math.round(top + offsetY)),
+      width: Math.max(1, Math.round(width)),
+      height: Math.max(1, Math.round(height))
+    };
+  }
+
+  private updateImeCursor(): void {
+    if (!this.imeAttached) {
+      return;
+    }
+    try {
+      this.imeController.updateCursor(this.cursorInfoForIme());
+    } catch (err) {
+      // Cursor updates are best effort.
+    }
+  }
+
+  private bindImeEvents(): void {
+    if (this.imeEventsBound) {
+      return;
+    }
+    this.imeEventsBound = true;
+    try {
+      this.bindImeEventsInner();
+    } catch (err) {
+      // Event binding requires an attached client; the next attach retries.
+      this.imeEventsBound = false;
+      console.error('[ime] bind events failed: ' + JSON.stringify(err));
+    }
+  }
+
+  private bindImeEventsInner(): void {
+    const controller = this.imeController;
+    controller.on('insertText', (text: string) => {
+      console.info('[ime] insertText ' + JSON.stringify(text));
+      this.termWrite(text);
+    });
+    controller.on('deleteLeft', (length: number) => {
+      console.info('[ime] deleteLeft ' + length);
+      for (let i = 0; i < length; i++) {
+        this.termWrite('\x7f');
+      }
+    });
+    controller.on('deleteRight', (length: number) => {
+      console.info('[ime] deleteRight ' + length);
+      for (let i = 0; i < length; i++) {
+        this.termWrite('\x1b[3~');
+      }
+    });
+    controller.on('moveCursor', (direction: inputMethod.Direction) => {
+      console.info('[ime] moveCursor ' + direction);
+      let seq = '';
+      if (direction === inputMethod.Direction.CURSOR_UP) {
+        seq = '\x1b[A';
+      } else if (direction === inputMethod.Direction.CURSOR_DOWN) {
+        seq = '\x1b[B';
+      } else if (direction === inputMethod.Direction.CURSOR_LEFT) {
+        seq = '\x1b[D';
+      } else if (direction === inputMethod.Direction.CURSOR_RIGHT) {
+        seq = '\x1b[C';
+      }
+      if (seq.length > 0) {
+        this.termWrite(seq);
+      }
+    });
+    controller.on('sendFunctionKey', (functionKey: inputMethod.FunctionKey) => {
+      console.info('[ime] sendFunctionKey ' + functionKey.enterKeyType);
+      if (functionKey.enterKeyType !== inputMethod.EnterKeyType.NONE) {
+        this.termWrite('\r');
+      }
+    });
+    controller.on('selectByRange', (range: inputMethod.Range) => {
+      console.info('[ime] selectByRange ' + range.start + ':' + range.end);
+    });
+    controller.on('selectByMovement', (movement: inputMethod.Movement) => {
+      console.info('[ime] selectByMovement ' + movement.direction);
+    });
+    controller.on('handleExtendAction', (action: inputMethod.ExtendAction) => {
+      console.info('[ime] extendAction ' + action);
+    });
   }
 
   private createSession(): void {
@@ -515,6 +685,7 @@ struct Index {
             )
           )
 
+        if (this.useSentinel) {
         TextInput({ text: $$this.imeBuffer })
           .id('ime_sink')
           .width(1)
@@ -548,6 +719,7 @@ struct Index {
             event.keepEditableState();
             this.termWrite('\r');
           })
+        }
 
         if (this.showNativeSelect) {
           Column() {

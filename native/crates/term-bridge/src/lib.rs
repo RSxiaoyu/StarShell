@@ -1229,6 +1229,42 @@ fn extract_rootfs(_archive: &std::path::Path, _dest: &std::path::Path) -> std::i
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "unix only"))
 }
 
+/// Cursor geometry in surface pixels relative to the XComponent origin.
+#[napi(object)]
+pub struct CursorRect {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Returns the active terminal cursor rectangle (surface px) for IME cursor
+/// anchoring (`updateCursor`). Falls back to the top-left cell.
+#[napi]
+pub fn get_cursor_rect() -> CursorRect {
+    let Ok(guard) = STATE.lock() else {
+        return CursorRect { left: 0.0, top: 0.0, width: 0.0, height: 0.0 };
+    };
+    let Some(state) = guard.as_ref() else {
+        return CursorRect { left: 0.0, top: 0.0, width: 0.0, height: 0.0 };
+    };
+    let tab = &state.tabs[state.active_tab];
+    let cols = tab.vt.cols() as usize;
+    let cursor = tab
+        .vt
+        .cells()
+        .iter()
+        .position(|cell| (cell.flags & cell_flags::CURSOR) != 0)
+        .map(|index| (index % cols.max(1), index / cols.max(1)))
+        .unwrap_or((0, 0));
+    CursorRect {
+        left: f64::from(SIDE_PAD_PX) + cursor.0 as f64 * f64::from(state.cell_w_px),
+        top: f64::from(TOP_PAD_PX) + cursor.1 as f64 * f64::from(state.cell_h_px),
+        width: f64::from(state.cell_w_px),
+        height: f64::from(state.cell_h_px),
+    }
+}
+
 /// Snapshot of one terminal session for the ArkTS session strip.
 #[napi(object)]
 pub struct TabInfo {
