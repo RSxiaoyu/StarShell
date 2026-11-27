@@ -1039,6 +1039,24 @@ pub fn tick_render() -> Result<bool> {
     Ok(true)
 }
 
+fn ensure_etc_line(dest: &str, relative: &str, line: &str) {
+    let path = std::path::Path::new(dest).join(relative);
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    let name = line.split(':').next().unwrap_or("");
+    if current.lines().any(|existing| existing.split(':').next() == Some(name)) {
+        return;
+    }
+    let mut updated = current;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(line);
+    updated.push('\n');
+    if let Err(err) = std::fs::write(&path, updated) {
+        log_message(LOG_INFO, &format!("ensure_etc_line {relative}: {err}"));
+    }
+}
+
 /// Creates the writable runtime directories (apt/dpkg state, logs) inside the staged sysroot.
 /// Called on every launch so package management works even after a fresh install.
 #[napi]
@@ -1066,8 +1084,44 @@ pub fn prepare_runtime(dest: String) -> bool {
     if debconf_hook.exists() {
         let _ = std::fs::remove_file(&debconf_hook);
     }
+    // apt defaults for a phone terminal: no recommends/suggests (avoids X11 chains).
+    let apt_conf_dir = std::path::Path::new(&dest).join("etc/apt/apt.conf.d");
+    if apt_conf_dir.is_dir() {
+        let _ = std::fs::write(
+            apt_conf_dir.join("99starshell"),
+        "APT::Install-Recommends \"false\";\nAPT::Install-Suggests \"false\";\n",
+        );
+    }
+    // Pre-seed groups/users that maintainer scripts would create via audit-backed tools
+    // (groupadd/useradd abort in the sandbox because the audit netlink is unavailable).
+    ensure_etc_line(&dest, "etc/group", "_ssh:x:100:");
+    ensure_etc_line(&dest, "etc/group", "_apt:x:42:");
+    ensure_etc_line(
+        &dest,
+        "etc/passwd",
+        "_apt:x:42:42:apt sandbox:/nonexistent:/usr/sbin/nologin",
+    );
     log_message(LOG_INFO, &format!("prepare_runtime {dest} ok={ok}"));
     ok
+}
+
+/// DEV-ONLY: remove the staged sysroot so the next launch re-extracts it from the rawfile.
+#[napi]
+pub fn reset_sysroot(dest: String) -> bool {
+    let path = std::path::Path::new(&dest);
+    if !path.exists() {
+        return true;
+    }
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => {
+            log_message(LOG_INFO, &format!("reset_sysroot {dest}"));
+            true
+        }
+        Err(err) => {
+            log_message(LOG_ERROR, &format!("reset_sysroot {dest}: {err}"));
+            false
+        }
+    }
 }
 
 static ROOTFS_STAGE_STATE: AtomicU32 = AtomicU32::new(0);

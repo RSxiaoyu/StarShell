@@ -400,18 +400,25 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
     return rc;
 }
 
-static int is_ldconfig_path(const char *p) {
+static int is_fake_ok_tool(const char *p) {
     if (!p) return 0;
     const char *base = strrchr(p, '/');
     base = base ? base + 1 : p;
-    return strcmp(base, "ldconfig") == 0 || strcmp(base, "ldconfig.real") == 0;
+    static const char *const tools[] = {
+        "ldconfig", "ldconfig.real", "groupadd", "useradd", "groupdel", "userdel",
+        "groupmod", "usermod", "chgrp", "chown",
+    };
+    for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
+        if (strcmp(base, tools[i]) == 0) return 1;
+    }
+    return 0;
 }
 
 __attribute__((visibility("default")))
 int execve(const char *pathname, char *const argv[], char *const envp[]) {
     /* ldconfig is killed by the sandbox seccomp policy; the runtime uses LD_LIBRARY_PATH,
        so treat it as a successful no-op no matter which package (re)installed it. */
-    if (is_ldconfig_path(pathname)) _exit(0);
+    if (is_fake_ok_tool(pathname)) _exit(0);
     pathname = remap_shell_path(pathname);
     char mapped[PATH_MAX];
     pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
@@ -1296,6 +1303,16 @@ int link(const char *oldpath, const char *newpath) {
     if (link_operand_host(oldpath, src, sizeof(src)) != 0 ||
         link_operand_host(newpath, dst, sizeof(dst)) != 0) {
         errno = ENOENT; return -1;
+    }
+    char side_target[PATH_MAX];
+    if (read_sidecar_host(src, side_target, sizeof(side_target)) == 0) {
+        char src_sc[PATH_MAX], dst_sc[PATH_MAX];
+        if (make_sidecar_path(src, src_sc, sizeof(src_sc)) != 0 ||
+            make_sidecar_path(dst, dst_sc, sizeof(dst_sc)) != 0) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        return copy_file_host(src_sc, dst_sc);
     }
     long rc = syscall(SYS_linkat, AT_FDCWD, src, AT_FDCWD, dst, 0);
     if (rc == 0) return 0;

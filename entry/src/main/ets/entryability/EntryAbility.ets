@@ -164,6 +164,13 @@ export default class EntryAbility extends UIAbility {
   /** DEV-ONLY: stage tests/m2.sh from rawfile into filesDir and run it in the active shell. */
   private runDevTests(): void {
     try {
+      try {
+        this.context.resourceManager.getRawFileContentSync('tests/reset.flag');
+        hilog.warn(DOMAIN, 'testTag', 'reset flag found, removing sysroot');
+        termBridge.resetSysroot(`${this.context.filesDir}/sysroot`);
+        return;
+      } catch (err) {
+      }
       const bytes = this.context.resourceManager.getRawFileContentSync('tests/m2.sh');
       const text = util.TextDecoder.create('utf-8').decodeToString(bytes);
       const testsDir = `${this.context.filesDir}/tests`;

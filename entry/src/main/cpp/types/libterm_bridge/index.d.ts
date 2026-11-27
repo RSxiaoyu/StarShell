@@ -113,3 +113,5 @@ export declare function rootfsStageStatus(): RootfsStage
 export declare function prepareRuntime(dest: string): boolean
 /** Debug-only: deliver SIGWINCH to the active session. */
 export declare function debugWinch(): boolean
+/** DEV-ONLY: remove the staged sysroot (forces re-extraction on next launch). */
+export declare function resetSysroot(dest: string): boolean
