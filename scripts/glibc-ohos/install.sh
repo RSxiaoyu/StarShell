@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copy the freshly built glibc into the app's staged runtime (rawfile/glibc), stripping debug info.
 set -euo pipefail
-OUT=/root/ohos-glibc/out
+OUT=/root/ohos-glibc/out-2.43
 DEST=/mnt/d/Code/StarShell/entry/src/main/resources/rawfile/glibc
 STRIP=aarch64-linux-gnu-strip
 

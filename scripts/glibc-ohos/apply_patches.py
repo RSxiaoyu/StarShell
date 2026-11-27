@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Apply StarShell/OHOS patches to a glibc 2.39 source tree.
+"""Apply StarShell/OHOS patches to a glibc 2.39 / 2.43 source tree.
 
 1) dl-map-segments: file-backed PROT_EXEC mappings are denied in the app sandbox, so
-   executable segments are mapped anonymously, filled via pread64, then mprotected with
-   the JIT prctl (0x6a6974) toggled around mprotect.
+   executable segments are mapped anonymously, filled via pread64, icache-flushed,
+   then mprotected with the JIT prctl (0x6a6974) toggled around mprotect.
 2) clone3: sandbox seccomp kills clone3 with SIGSYS, so always use the clone fallback.
 3) rseq: skip registration (the rseq syscall may also be trapped).
+4) dl-load: _dl_ohos_open_sidecar() resolves .starshell_sym sidecars.
 """
 import pathlib
 import re
@@ -37,6 +38,18 @@ HELPER = "\n".join([
     "      off += n;",
     "      left -= (size_t) n;",
     "    }",
+    "#ifdef __aarch64__",
+    "  {",
+    "    uintptr_t p = (uintptr_t) map & ~63UL;",
+    "    uintptr_t end = (uintptr_t) map + length;",
+    "    for (; p < end; p += 64)",
+    "      __asm__ volatile (\"dc cvau, %0\" :: \"r\" (p) : \"memory\");",
+    "    __asm__ volatile (\"dsb ish\" ::: \"memory\");",
+    "    for (p = (uintptr_t) map & ~63UL; p < end; p += 64)",
+    "      __asm__ volatile (\"ic ivau, %0\" :: \"r\" (p) : \"memory\");",
+    "    __asm__ volatile (\"dsb ish\\n\\tisb\" ::: \"memory\");",
+    "  }",
+    "#endif",
     "  INTERNAL_SYSCALL_CALL (prctl, 0x6a6974L, 0, 0, 0, 0);",
     "  int rc = __mprotect (map, length, c->prot);",
     "  INTERNAL_SYSCALL_CALL (prctl, 0x6a6974L, 0, 1, 0, 0);",
@@ -232,6 +245,13 @@ def main():
         p.write_text(text)
     patch(root / "sysdeps/unix/sysv/linux/clone-internal.c", CLONE3_FN, lambda m: CLONE3_FN_NEW, "clone-internal")
     patch(root / "sysdeps/unix/sysv/linux/spawni.c", SPAWNI_BLOCK, lambda m: SPAWNI_BLOCK_NEW, "spawni")
+    clone3_s = root / "sysdeps/unix/sysv/linux/aarch64/clone3.S"
+    if clone3_s.exists():
+        c3_text = clone3_s.read_text()
+        if MARK not in c3_text:
+            c3_text2, n = re.subn(r"\bsvc\s+0\b", "/* OHOS_PATCHED: disable clone3 */\n\tmov\tx0, #-ENOSYS", c3_text, count=1)
+            if n == 1:
+                clone3_s.write_text(c3_text2)
     dl_load = root / "elf/dl-load.c"
     text = dl_load.read_text()
     if MARK not in text:

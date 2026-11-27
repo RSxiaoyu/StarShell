@@ -1,9 +1,9 @@
 #!/bin/bash
-# Build patched glibc 2.39 for the StarShell OHOS runtime (run inside WSL as root).
+# Build patched glibc 2.43 for the StarShell OHOS runtime (run inside WSL as root).
 set -euo pipefail
-SRC=/root/ohos-glibc/glibc-2.39
-WORK=/root/ohos-glibc/work
-OUT=/root/ohos-glibc/out
+SRC=/root/ohos-glibc/glibc-2.43
+WORK=/root/ohos-glibc/work-2.43
+OUT=/root/ohos-glibc/out-2.43
 PATCHER=/mnt/d/Code/StarShell/scripts/glibc-ohos/apply_patches.py
 
 mkdir -p "$WORK" "$OUT"
