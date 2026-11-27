@@ -22,7 +22,7 @@ import { util } from '@kit.ArkTS';
 import termBridge from 'libterm_bridge.so';
 
 const DOMAIN = 0x0000;
-const GLIBC_BUILD_TAG = 'ohos-2.39-r2';
+const GLIBC_BUILD_TAG = 'ohos-2.39-r3';
 const ABI_ARM64 = 'arm64-v8a';
 const ABI_X86_64 = 'x86_64';
 

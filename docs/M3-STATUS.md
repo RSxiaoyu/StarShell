@@ -54,6 +54,32 @@ first segment maps offset 0 at vaddr 0.
   flush the package lists to the base version), (b) run the node/npm/.bin/postinstall acceptance.
   Rootfs re-staging discards the apt-installed packages from the debugging session.
 
+## 2026-11-27 evening: materialization fixes and remaining node extraction issue
+
+- Fixed a serious shim bug: `execve` used an **uninitialized `resolved` buffer** when a path was
+  neither ELF nor a sidecar, so random stack bytes were executed as a script (this produced the
+  bizarre `preinst called with unknown argument --fsys-tarfile`). `resolved[0] = 0` now and the
+  script fallback uses `pathname`; `dpkg-deb --fsys-tarfile` works in a pipe and apt proceeds
+  much further.
+- Materialization must not copy a target that is still being written: dpkg opens targets with
+  O_CREAT before content, which created **zero-length links** (`libexpat.so.1`, `node`, `npm`, ...).
+  Zero-size targets now defer (sidecar kept), the O_CREAT hook was removed, and rename/exec/sweep
+  cover the final file.
+- After any apt transaction that upgrades rootfs libc6, the staged patched glibc must be refreshed:
+  bumping `GLIBC_BUILD_TAG` (now `ohos-2.39-r3`) re-installs the patched ld/libc on next launch and
+  restores execution (`ls` verified). A future pass should automate this when libc6 changes.
+
+## Remaining blocker: nodejs package extraction
+
+- On a **fresh sysroot**, `apt-get install -y --no-install-recommends nodejs` configures everything
+  except `nodejs` itself: `update-alternatives: alternative path /usr/bin/nodejs doesn't exist`, and
+  `/usr/bin/node` ends up **0 bytes**. The package ships `/usr/bin/node` and `/usr/bin/nodejs` as
+  (likely) a hardlink pair; `dpkg-deb`'s hardlink extraction through the shim is the next thing to
+  diagnose (extend the deferred-materialization idea to `link()`/hardlinks and verify the file data
+  lands before configuration).
+- `npm` (which pulls python3) is blocked behind this nodejs step; the env fixes make python3 itself
+  work on a clean runtime.
+
 ## Remaining blocker for `npm`
 
 - `apt-get install nodejs npm` unpacks the node-* tree but configuration fails because

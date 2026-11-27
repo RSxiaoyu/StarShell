@@ -62,7 +62,7 @@ struct Index {
   @StorageLink('keyboardVisible') keyboardVisible: boolean = false;
   // Set once the rootfs staging finished this launch; used to distinguish a real
   // session exit from the first-launch window where bash does not exist yet.
-  @StorageLink('rootfsStaged') rootfsStaged: boolean = false;
+  @StorageLink('rootfsStaged') @Watch('onRootfsStaged') rootfsStaged: boolean = false;
   private reportedRendererFailure: boolean = false;
   // Termux-style compact extra-keys row: one row by default, FN toggles the
   // secondary row (function keys / navigation / paste / settings).
@@ -349,6 +349,11 @@ struct Index {
 
   /** A session exited: Termux-like behaviour is to close that tab immediately and
    *  leave the app when the last session is gone. */
+  private onRootfsStaged(): void {
+    // Staging finished: clean up a tab that died before bash existed.
+    this.handleSessionEvent();
+  }
+
   private handleSessionEvent(): void {
     this.refreshTabs();
     const dead = this.tabs.filter((tab: TabInfo) => !tab.alive);

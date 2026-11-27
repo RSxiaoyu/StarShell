@@ -201,6 +201,10 @@ static int materialize_host_paths(const char *target_host, const char *link_host
     struct stat st;
     if (syscall(SYS_newfstatat, AT_FDCWD, target_host, &st, 0) < 0) return -1;
     if (!S_ISREG(st.st_mode)) return -1;
+    /* dpkg opens the target with O_CREAT before writing it; materializing from
+       that empty intermediate state would leave a zero-length link forever.
+       Defer until the file has content (rename hook / sweep handles it). */
+    if (st.st_size == 0) return -1;
     long rc = syscall(SYS_linkat, AT_FDCWD, target_host, AT_FDCWD, link_host, 0);
     if (rc == 0) return 0;
     return copy_file_host(target_host, link_host);
@@ -603,6 +607,7 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
     char mapped[PATH_MAX];
     pathname = remap_sys_path(pathname, mapped, sizeof(mapped));
     char resolved[PATH_MAX];
+    resolved[0] = '\0';
     int argc = 0;
     while (argv && argv[argc]) argc++;
     char *const *use_env = starshell_env_merge(envp ? envp : environ);
@@ -615,7 +620,11 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
         int rc = starshell_elf_load_and_exec(resolved, argc, argv, use_env);
         dprintf(2, "[shim] loader rc=%d errno=%d path=%s\n", rc, errno, resolved);
     } else {
-        int src = exec_script(resolved, argc, argv, use_env);
+        /* is_elf_file leaves resolved empty when the path is neither ELF nor a
+           sidecar; executing that uninitialized path previously ran a random
+           guest binary (e.g. a maintainer script with dpkg-deb arguments). */
+        const char *script_path = resolved[0] ? resolved : pathname;
+        int src = exec_script(script_path, argc, argv, use_env);
         if (src == 0) return 0;
     }
     orig_execve_fn real_execve = (orig_execve_fn)dlsym(RTLD_NEXT, "execve");
@@ -1362,9 +1371,8 @@ static int shim_openat_impl(int dirfd, const char *pathname, int flags, mode_t m
     }
     long rc = syscall(SYS_openat, dirfd, pathname, flags, mode);
     if (rc < 0) return -1;
-    if ((flags & O_CREAT) && pathname && pathname[0] == '/') {
-        materialize_pending_for(pathname);
-    }
+    /* No materialization hook here: O_CREAT fires before the content is written
+       (that produced zero-length links). rename/exec/sweep cover the final file. */
     return (int)rc;
 }
 
