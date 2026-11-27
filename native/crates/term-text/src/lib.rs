@@ -109,6 +109,10 @@ impl ShelfPacker {
     }
 }
 
+/// Dirty atlas payload: the full R8 buffer plus the (x, y, w, h) bounding box
+/// written since the last upload.
+pub type AtlasDirty<'a> = (&'a [u8], (u32, u32, u32, u32));
+
 /// Pure-Rust shaping and rasterization engine (`cosmic-text` = `rustybuzz` + `swash`).
 pub struct TextEngine {
     pub font_system: FontSystem,
@@ -116,6 +120,8 @@ pub struct TextEngine {
     pub r8_packer: ShelfPacker,
     pub r8_pixels: Vec<u8>,
     pub r8_dirty: bool,
+    /// Bounding box of pixels written since the last upload: (x, y, w, h).
+    pub r8_dirty_rect: Option<(u32, u32, u32, u32)>,
     pub atlas_reset_happened: bool,
     atlas_size: u32,
     cache: HashMap<(u32, u32, bool, bool), Option<CachedGlyph>>,
@@ -142,6 +148,7 @@ impl TextEngine {
             r8_packer: ShelfPacker::new(atlas_size, atlas_size),
             r8_pixels: vec![0u8; (atlas_size * atlas_size) as usize],
             r8_dirty: false,
+            r8_dirty_rect: None,
             atlas_reset_happened: false,
             atlas_size,
             cache: HashMap::new(),
@@ -154,6 +161,7 @@ impl TextEngine {
         self.r8_pixels.fill(0);
         self.cache.clear();
         self.r8_dirty = true;
+        self.r8_dirty_rect = Some((0, 0, self.atlas_size, self.atlas_size));
         self.atlas_reset_happened = true;
     }
 
@@ -239,6 +247,7 @@ impl TextEngine {
                         self.r8_pixels.fill(0);
                         self.cache.clear();
                         self.r8_dirty = true;
+                        self.r8_dirty_rect = Some((0, 0, self.atlas_size, self.atlas_size));
                         self.atlas_reset_happened = true;
                         self.r8_packer.alloc(w, h)
                     }
@@ -258,6 +267,15 @@ impl TextEngine {
                         }
                     }
                     self.r8_dirty = true;
+                    self.r8_dirty_rect = Some(match self.r8_dirty_rect {
+                        Some((x0, y0, x1, y1)) => (
+                            x0.min(ax),
+                            y0.min(ay),
+                            x1.max(ax + w),
+                            y1.max(ay + h),
+                        ),
+                        None => (ax, ay, ax + w, ay + h),
+                    });
                     result = Some(CachedGlyph {
                         uv,
                         left: img.placement.left,
@@ -273,18 +291,23 @@ impl TextEngine {
         result
     }
 
-    /// Returns `Some(&[u8])` if the `R8` atlas changed since the last upload.
-    pub fn dirty_atlas(&self) -> Option<&[u8]> {
+    /// Returns the full atlas plus the dirty bounding box (x, y, w, h) since the
+    /// last upload, so only the changed region has to reach the GPU.
+    pub fn dirty_atlas(&self) -> Option<AtlasDirty<'_>> {
         if self.r8_dirty {
-            Some(&self.r8_pixels)
+            let rect = self
+                .r8_dirty_rect
+                .unwrap_or((0, 0, self.atlas_size, self.atlas_size));
+            Some((&self.r8_pixels, rect))
         } else {
             None
         }
     }
 
-    /// Marks the dirty `R8` atlas as successfully uploaded to the GPU.
+    /// Marks the dirty `R8` atlas region as successfully uploaded to the GPU.
     pub fn mark_atlas_uploaded(&mut self) {
         self.r8_dirty = false;
+        self.r8_dirty_rect = None;
     }
 }
 

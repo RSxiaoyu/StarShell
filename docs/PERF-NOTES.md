@@ -19,10 +19,21 @@
   UI thread before the first frame. It now awaits `getRawFileContent` + `fileIo.write` and
   only then starts the background extraction (`startRootfsStage`).
 
+### Atlas dirty-rect upload
+
+- `term-text` tracks the pixel bounding box written since the last upload; `dirty_atlas()`
+  returns the full buffer plus that rect.
+- The renderer uploads only the rect (4-byte aligned row stride) and preserves the rest of
+  the R8 image: the first upload transitions from UNDEFINED, later ones from
+  SHADER_READ_ONLY_OPTIMAL (`atlas_initialized`). Atlas resets mark the whole texture dirty.
+- Verified on Pura X: banner/prompt render correctly across partial uploads.
+
+### Swapchain format-change rebuild
+
+- `resize()` now detects a format change and rebuilds the render pass + pipelines before
+  creating framebuffers (previously only framebuffers were recreated with the old render pass).
+
 ## Remaining
 
 - lock split (renderer/TextEngine owned by the render thread, UI snapshot handoff),
-- atlas partial (dirty-rect) upload instead of the whole R8 atlas,
-- swapchain format-change path: rebuild the render pass + pipelines when the surface format
-  changes (currently only framebuffers are recreated),
 - first-frame before staging: render the banner before rootfs extraction completes.

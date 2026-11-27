@@ -48,6 +48,9 @@ pub struct CellInstance {
     pub _pad: u32,
 }
 
+/// Dirty atlas region: full R8 buffer plus the (x, y, w, h) bounding box to upload.
+pub type AtlasUpdate<'a> = (&'a [u8], (u32, u32, u32, u32));
+
 /// Kitty graphics quad placement & optional RGBA8 pixel upload payload.
 pub struct KittyDrawQuad<'a> {
     pub image_id: u32,
@@ -84,6 +87,8 @@ pub enum VkError {
     NoSuitableDevice,
     #[error("no matching Vulkan memory type found")]
     NoMemoryType,
+    #[error("atlas upload region exceeds the staging buffer")]
+    AtlasRegionTooLarge,
 }
 
 fn load_vulkan_entry() -> Result<ash::Entry, VkError> {
@@ -148,6 +153,7 @@ pub struct VkRenderer {
     image_pipeline: vk::Pipeline,
     instance_buffer: AllocatedBuffer,
     atlas: AtlasTexture,
+    atlas_initialized: bool,
     image_descriptor_pool: Option<vk::DescriptorPool>,
     kitty_images: Vec<KittyGpuImage>,
     frame_staging: [Vec<AllocatedBuffer>; FRAMES_IN_FLIGHT],
@@ -330,6 +336,7 @@ impl VkRenderer {
             image_pipeline,
             instance_buffer,
             atlas,
+            atlas_initialized: false,
             image_descriptor_pool: None,
             kitty_images: Vec::new(),
             frame_staging: [Vec::new(), Vec::new(), Vec::new()],
@@ -902,6 +909,26 @@ impl VkRenderer {
             old,
         )?;
         self.swapchain = new_sc;
+        if new_fmt != self.format {
+            // The render pass and pipelines are format-bound; rebuild them when
+            // the surface format changes (e.g. the compositor switches to sRGB).
+            unsafe {
+                self.device.destroy_pipeline(self.bg_pipeline, None);
+                self.device.destroy_pipeline(self.glyph_pipeline, None);
+                self.device.destroy_pipeline(self.image_pipeline, None);
+                self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+                self.device.destroy_render_pass(self.render_pass, None);
+            }
+            let render_pass = Self::create_render_pass(&self.device, new_fmt)?;
+            let (layout, bg, glyph, image) =
+                Self::create_pipelines(&self.device, render_pass, self.descriptor_set_layout)?;
+            self.render_pass = render_pass;
+            self.pipeline_layout = layout;
+            self.bg_pipeline = bg;
+            self.glyph_pipeline = glyph;
+            self.image_pipeline = image;
+            self.atlas_initialized = false;
+        }
         self.format = new_fmt;
         unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
         let (views, fbs) = Self::create_framebuffers(
@@ -1137,7 +1164,7 @@ impl VkRenderer {
         &mut self,
         bg_instances: &[CellInstance],
         glyph_instances: &[CellInstance],
-        atlas_r8: Option<&[u8]>,
+        atlas_r8: Option<AtlasUpdate<'_>>,
     ) -> Result<bool, VkError> {
         self.render_if_dirty_with_images(bg_instances, glyph_instances, atlas_r8, &[])
     }
@@ -1148,7 +1175,7 @@ impl VkRenderer {
         &mut self,
         bg_instances: &[CellInstance],
         glyph_instances: &[CellInstance],
-        atlas_r8: Option<&[u8]>,
+        atlas_r8: Option<AtlasUpdate<'_>>,
         images: &[KittyDrawQuad<'_>],
     ) -> Result<bool, VkError> {
         if !self.dirty {
@@ -1267,17 +1294,48 @@ impl VkRenderer {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
-            if let Some(pixels) = atlas_r8 {
-                let expected = (self.atlas.size * self.atlas.size) as usize;
-                let copy_len = pixels.len().min(expected);
-                core::ptr::copy_nonoverlapping(pixels.as_ptr(), self.atlas.staging.mapped, copy_len);
+            if let Some((pixels, dirty_rect)) = atlas_r8 {
+                // Upload only the dirty bounding box: the atlas is reused across
+                // frames, so preserve the previously uploaded pixels.
+                let atlas_size = self.atlas.size;
+                let (rx, ry, rw, rh) = dirty_rect;
+                let rx = rx.min(atlas_size.saturating_sub(1));
+                let ry = ry.min(atlas_size.saturating_sub(1));
+                let rw = rw.min(atlas_size - rx).max(1);
+                let rh = rh.min(atlas_size - ry).max(1);
+                let row_stride = (rw + 3) & !3;
+                let expected = (atlas_size * atlas_size) as usize;
+                let src = if pixels.len() >= expected {
+                    pixels
+                } else {
+                    &pixels[..pixels.len().min(expected)]
+                };
+                let staging_bytes = (row_stride * rh) as usize;
+                if staging_bytes > (atlas_size * atlas_size) as usize {
+                    return Err(VkError::AtlasRegionTooLarge);
+                }
+                let dst = self.atlas.staging.mapped;
+                for row in 0..rh {
+                    let src_row = ((ry + row) * atlas_size + rx) as usize;
+                    let dst_row = (row * row_stride) as usize;
+                    core::ptr::copy_nonoverlapping(
+                        src.as_ptr().add(src_row),
+                        dst.add(dst_row),
+                        rw as usize,
+                    );
+                }
                 self.device.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
                     .memory(self.atlas.staging.memory)
                     .offset(0)
-                    .size(vk::WHOLE_SIZE)])?;
+                    .size(staging_bytes as u64)])?;
 
+                let old_layout = if self.atlas_initialized {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                };
                 let to_transfer = [vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .old_layout(old_layout)
                     .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                     .image(self.atlas.image)
                     .subresource_range(vk::ImageSubresourceRange {
@@ -1304,9 +1362,17 @@ impl VkRenderer {
                         base_array_layer: 0,
                         layer_count: 1,
                     })
+                    .buffer_offset(0)
+                    .buffer_row_length(row_stride)
+                    .buffer_image_height(0)
+                    .image_offset(vk::Offset3D {
+                        x: rx as i32,
+                        y: ry as i32,
+                        z: 0,
+                    })
                     .image_extent(vk::Extent3D {
-                        width: self.atlas.size,
-                        height: self.atlas.size,
+                        width: rw,
+                        height: rh,
                         depth: 1,
                     })];
                 self.device.cmd_copy_buffer_to_image(
@@ -1338,6 +1404,7 @@ impl VkRenderer {
                     &[],
                     &to_shader,
                 );
+                self.atlas_initialized = true;
             }
 
             for (gpu_idx, staging) in &uploaded_staging {
