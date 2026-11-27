@@ -1,4 +1,4 @@
-import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { inputMethod } from '@kit.IMEKit';
 import termBridge from 'libterm_bridge.so';
 
@@ -19,7 +19,7 @@ const IME_SENTINEL: string = ' ';
 // the HarmonyOS emulator's 小艺输入法 exits when a custom client asks for the
 // keyboard, so the sentinel path stays the default. Flip to true for B1 device
 // validation (falls back automatically if attach fails).
-const USE_IME_ATTACH: boolean = false;
+const USE_IME_ATTACH: boolean = true;
 const KEY_HEIGHT: number = 34;
 const KEY_GAP: number = 1;
 const KEY_BAR_COLUMNS: number = 8;
@@ -38,7 +38,10 @@ struct Index {
   @State cursorStyle: number = 0;
   @State tabs: TabInfo[] = [];
   @State unitWidth: number = 40;
-  @State useSentinel: boolean = !USE_IME_ATTACH;
+  @State useSentinel: boolean = false;
+  // The x86_64 emulator's IME process exits for custom clients; keep the
+  // sentinel path there and use the attach client on real devices.
+  private useImeAttach: boolean = USE_IME_ATTACH;
   private xcomponentController: XComponentController = new XComponentController();
   private imeController: inputMethod.InputMethodController = inputMethod.getController();
   private imeAttached: boolean = false;
@@ -77,6 +80,10 @@ struct Index {
   aboutToAppear(): void {
     this.refreshTabs();
     this.registerEventSink();
+    this.useImeAttach = this.detectImeAttachSupport();
+    if (!this.useImeAttach) {
+      this.useSentinel = true;
+    }
     // One-shot diagnostic for a renderer that fails after page load; steady-state
     // errors arrive through the native event sink, never through a UI timer.
     setTimeout(() => {
@@ -193,8 +200,19 @@ struct Index {
     }
   }
 
+  private detectImeAttachSupport(): boolean {
+    if (!USE_IME_ATTACH) {
+      return false;
+    }
+    try {
+      return !deviceInfo.abiList.includes('x86_64');
+    } catch (err) {
+      return true;
+    }
+  }
+
   private focusTerminalIme(): void {
-    if (USE_IME_ATTACH && !this.useSentinel) {
+    if (this.useImeAttach && !this.useSentinel) {
       this.showIme(true);
       return;
     }
@@ -337,10 +355,10 @@ struct Index {
       }
     });
     controller.on('sendFunctionKey', (functionKey: inputMethod.FunctionKey) => {
+      // For a terminal every function-key delivery is the primary action key
+      // (小艺 sends NONE for the ordinary Enter key), so always submit.
       console.info('[ime] sendFunctionKey ' + functionKey.enterKeyType);
-      if (functionKey.enterKeyType !== inputMethod.EnterKeyType.NONE) {
-        this.termWrite('\r');
-      }
+      this.termWrite('\r');
     });
     controller.on('selectByRange', (range: inputMethod.Range) => {
       console.info('[ime] selectByRange ' + range.start + ':' + range.end);

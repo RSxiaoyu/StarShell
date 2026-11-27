@@ -919,24 +919,46 @@ pub fn prepare_runtime_abi(dest: String, abi: String) -> bool {
         .ok()
         .map(|text| text.trim().to_string());
     if current.as_deref() != Some(abi.as_str()) {
-        if root.exists() {
-            if let Err(err) = std::fs::remove_dir_all(root) {
-                log_message(LOG_ERROR, &format!("reset runtime {dest} for {abi}: {err}"));
-                return false;
-            }
+        // A pre-marker staging area (e.g. the M2 phone runtime) is adopted when
+        // its contents already match the requested ABI instead of being wiped.
+        let staged_abi = detect_staged_abi(root);
+        let adopt = staged_abi.as_deref() == Some(abi.as_str());
+        if !adopt
+            && root.exists()
+            && let Err(err) = std::fs::remove_dir_all(root)
+        {
+            log_message(LOG_ERROR, &format!("reset runtime {dest} for {abi}: {err}"));
+            return false;
         }
         if let Err(err) = std::fs::create_dir_all(root) {
             log_message(LOG_ERROR, &format!("create runtime {dest}: {err}"));
             return false;
         }
         let _ = std::fs::write(&marker, format!("{abi}\n"));
-        shell_log!(LOG_INFO, "runtime staged for {abi} (reset {dest})");
+        if adopt {
+            shell_log!(LOG_INFO, "runtime adopted for {abi} (kept {dest})");
+        } else {
+            shell_log!(LOG_INFO, "runtime staged for {abi} (reset {dest})");
+        }
     }
 
     if abi.starts_with("x86_64") {
         materialize_x86_64_interp(&dest);
     }
     true
+}
+
+/// Detects what ABI a pre-existing staging area was populated with.
+fn detect_staged_abi(root: &std::path::Path) -> Option<String> {
+    if root.join("lib/aarch64-linux-gnu/libc.so.6").is_file() {
+        return Some("arm64-v8a".to_string());
+    }
+    if root.join("usr/lib/x86_64-linux-gnu/libc.so.6").is_file()
+        || root.join("lib/x86_64-linux-gnu/libc.so.6").is_file()
+    {
+        return Some("x86_64".to_string());
+    }
+    None
 }
 
 /// The ELF loader resolves `PT_INTERP` with raw syscalls, so the rootfs' virtual
