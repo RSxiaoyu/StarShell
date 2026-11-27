@@ -311,6 +311,7 @@ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
 #include <sys/un.h>
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <ucontext.h>
 #include <sys/ucontext.h>
@@ -318,7 +319,8 @@ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
 
 extern char **environ;
 static int env_has(const char *const envp[], const char *key);
-static char **augment_env(char *const envp[]);
+static void rt_env_snapshot(void);
+char **starshell_env_merge(const char *const envp[]);
 typedef int (*orig_execve_fn)(const char *, char *const *, char *const *);
 typedef int (*orig_open_fn)(const char *, int, ...);
 typedef int (*orig_openat_fn)(int, const char *, int, ...);
@@ -494,6 +496,10 @@ static int is_fake_ok_tool(const char *p) {
         "ldconfig", "ldconfig.real", "groupadd", "useradd", "groupdel", "userdel",
         "groupmod", "usermod", "chgrp", "chown", "update-ca-certificates", "install-info",
         "addgroup", "adduser", "delgroup", "deluser",
+        /* Byte-code precompilation hangs when stdout is not a TTY (see M3 notes);
+           Python compiles on import, so treat the maintainer-script helpers as
+           successful no-ops. */
+        "py3compile", "pycompile", "py3clean", "pypy3compile",
     };
     for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
         if (strcmp(base, tools[i]) == 0) return 1;
@@ -517,12 +523,12 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
     char resolved[PATH_MAX];
     int argc = 0;
     while (argv && argv[argc]) argc++;
+    char *const *use_env = starshell_env_merge(envp ? envp : environ);
     if (is_elf_file(pathname, resolved, sizeof(resolved))) {
-        char *const *use_env = augment_env(envp);
         int rc = starshell_elf_load_and_exec(resolved, argc, argv, use_env);
         dprintf(2, "[shim] loader rc=%d errno=%d path=%s\n", rc, errno, resolved);
     } else {
-        int src = exec_script(resolved, argc, argv, envp ? envp : environ);
+        int src = exec_script(resolved, argc, argv, use_env);
         if (src == 0) return 0;
     }
     orig_execve_fn real_execve = (orig_execve_fn)dlsym(RTLD_NEXT, "execve");
@@ -673,6 +679,121 @@ int posix_spawnp(pid_t *pid, const char *file,
     }
     if (pid) *pid = child;
     return 0;
+}
+
+struct shim_popen_entry {
+    FILE *fp;
+    pid_t pid;
+    struct shim_popen_entry *next;
+};
+static struct shim_popen_entry *g_popen_list = NULL;
+
+__attribute__((visibility("default")))
+int system(const char *command) {
+    if (!command) return 1;
+    struct sigaction ign, old_int, old_quit;
+    memset(&ign, 0, sizeof(ign));
+    ign.sa_handler = SIG_IGN;
+    sigaction(SIGINT, &ign, &old_int);
+    sigaction(SIGQUIT, &ign, &old_quit);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        sigaction(SIGINT, &old_int, NULL);
+        sigaction(SIGQUIT, &old_quit, NULL);
+        return -1;
+    }
+    if (pid == 0) {
+        sigaction(SIGINT, &old_int, NULL);
+        sigaction(SIGQUIT, &old_quit, NULL);
+        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+    int status = -1;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            status = -1;
+            break;
+        }
+    }
+    sigaction(SIGINT, &old_int, NULL);
+    sigaction(SIGQUIT, &old_quit, NULL);
+    return status;
+}
+
+__attribute__((visibility("default")))
+FILE *popen(const char *command, const char *type) {
+    int reading = (type && type[0] == 'r');
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        if (reading) {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+        } else {
+            close(pipefd[1]);
+            dup2(pipefd[0], STDIN_FILENO);
+        }
+        close(pipefd[0]);
+        close(pipefd[1]);
+        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+    int keep = reading ? pipefd[0] : pipefd[1];
+    close(reading ? pipefd[1] : pipefd[0]);
+    FILE *fp = fdopen(keep, (type && type[0]) ? type : "r");
+    if (!fp) {
+        close(keep);
+        return NULL;
+    }
+    struct shim_popen_entry *entry =
+        (struct shim_popen_entry *)malloc(sizeof(struct shim_popen_entry));
+    if (!entry) {
+        fclose(fp);
+        return NULL;
+    }
+    entry->fp = fp;
+    entry->pid = pid;
+    entry->next = g_popen_list;
+    g_popen_list = entry;
+    return fp;
+}
+
+__attribute__((visibility("default")))
+int pclose(FILE *fp) {
+    struct shim_popen_entry *prev = NULL;
+    struct shim_popen_entry *cur = g_popen_list;
+    pid_t pid = -1;
+    while (cur) {
+        if (cur->fp == fp) {
+            pid = cur->pid;
+            if (prev) {
+                prev->next = cur->next;
+            } else {
+                g_popen_list = cur->next;
+            }
+            free(cur);
+            break;
+        }
+        prev = cur;
+        cur = cur->next;
+    }
+    fclose(fp);
+    if (pid < 0) {
+        errno = ECHILD;
+        return -1;
+    }
+    int status = -1;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return status;
 }
 
 static void mark_tty_fd(int fd, int on);
@@ -827,6 +948,7 @@ static void starshell_guest_env_init(void) {
         snprintf(preload, sizeof(preload), "%s/lib/libfs_shim_glibc.so", root);
         setenv("LD_PRELOAD", preload, 0);
     }
+    rt_env_snapshot();
 }
 
 static int env_has(const char *const envp[], const char *key) {
@@ -838,49 +960,63 @@ static int env_has(const char *const envp[], const char *key) {
     return 0;
 }
 
-/* Some tools (dpkg maintainer scripts, sudo-style wrappers) exec with a
-   hand-built environment. Append the runtime variables the ELF loader needs so
-   the child can still resolve its interpreter and guest libraries. */
-static char **augment_env(char *const envp[]) {
+/* Runtime-environment baseline, snapshotted once in the constructor. Guest
+   programs may call clearenv() or exec with a hand-built envp (dpkg maintainer
+   scripts, env -i, subprocess(env=...), npm lifecycle scripts); the snapshot
+   lets every exec entry point merge these back in. */
+#define RT_ENV_COUNT 6
+static const char *const RT_ENV_KEYS[RT_ENV_COUNT] = {
+    "STARSHELL_SYSROOT=",
+    "LD_PRELOAD=",
+    "LD_LIBRARY_PATH=",
+    "LOCPATH=",
+    "TMPDIR=",
+    "SSL_CERT_FILE=",
+};
+static char g_rt_env[RT_ENV_COUNT][PATH_MAX * 4];
+static int g_rt_env_have[RT_ENV_COUNT];
+
+static void rt_env_snapshot(void) {
+    for (int i = 0; i < RT_ENV_COUNT; i++) {
+        const char *key = RT_ENV_KEYS[i];
+        size_t key_len = strlen(key);
+        char name[64];
+        snprintf(name, sizeof(name), "%s", key);
+        name[key_len - 1] = '\0';
+        const char *value = getenv(name);
+        g_rt_env_have[i] = (value && *value) ? 1 : 0;
+        if (g_rt_env_have[i]) {
+            snprintf(g_rt_env[i], sizeof(g_rt_env[i]), "%s%s", key, value);
+        }
+    }
+}
+
+/* Returns envp unchanged when every snapshotted variable is present, otherwise
+   a new array = envp + the missing snapshotted entries. The array is leaked on
+   purpose: exec consumes it and the process image is replaced. */
+char **starshell_env_merge(const char *const envp[]) {
     int n = 0;
     if (envp) {
         while (envp[n]) n++;
     }
-    int need_sysroot = !env_has(envp, "STARSHELL_SYSROOT=");
-    int need_libs = !env_has(envp, "LD_LIBRARY_PATH=");
-    int need_preload = !env_has(envp, "LD_PRELOAD=");
-    int extra = need_sysroot + need_libs + need_preload;
+    int missing[RT_ENV_COUNT];
+    int extra = 0;
+    for (int i = 0; i < RT_ENV_COUNT; i++) {
+        missing[i] = g_rt_env_have[i] && !env_has(envp, RT_ENV_KEYS[i]);
+        extra += missing[i];
+    }
     if (extra == 0) return (char **)envp;
 
     char **out = (char **)calloc((size_t)n + (size_t)extra + 1, sizeof(char *));
     if (!out) return (char **)envp;
     for (int i = 0; i < n; i++) out[i] = envp[i];
-    const char *root = guest_root();
-    char *item;
     int j = n;
-    if (need_sysroot) {
-        item = (char *)malloc(PATH_MAX + 32);
-        if (item) {
-            snprintf(item, PATH_MAX + 32, "STARSHELL_SYSROOT=%s", root);
-            out[j++] = item;
-        }
-    }
-    if (need_libs) {
-        item = (char *)malloc(PATH_MAX * 4 + 64);
-        if (item) {
-            snprintf(item, PATH_MAX * 4 + 64,
-                     "LD_LIBRARY_PATH=%s/lib:%s/lib64:%s/lib/" GUEST_LIB_ARCH
-                     ":%s/usr/lib:%s/usr/lib/" GUEST_LIB_ARCH,
-                     root, root, root, root, root);
-            out[j++] = item;
-        }
-    }
-    if (need_preload) {
-        item = (char *)malloc(PATH_MAX + 32);
-        if (item) {
-            snprintf(item, PATH_MAX + 32, "LD_PRELOAD=%s/lib/libfs_shim_glibc.so", root);
-            out[j++] = item;
-        }
+    for (int i = 0; i < RT_ENV_COUNT; i++) {
+        if (!missing[i]) continue;
+        char *item = (char *)malloc(strlen(g_rt_env[i]) + 1);
+        if (!item) continue;
+        strcpy(item, g_rt_env[i]);
+        out[j++] = item;
     }
     out[j] = NULL;
     return out;

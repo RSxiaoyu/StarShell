@@ -40,6 +40,19 @@ static void flush_icache_range(uintptr_t start, size_t len) {
 #endif
 }
 
+/* The guest shim provides the runtime-environment merge. Weak so the same
+   loader links into the host procmgr where that shim is absent. */
+extern char **starshell_env_merge(const char *const envp[]) __attribute__((weak));
+
+static const char *env_lookup(const char *const envp[], const char *key) {
+    if (!envp) return NULL;
+    size_t key_len = strlen(key);
+    for (int i = 0; envp[i]; i++) {
+        if (strncmp(envp[i], key, key_len) == 0) return envp[i] + key_len;
+    }
+    return NULL;
+}
+
 static int elf_prot_to_mmap(uint32_t p_flags) {
     int prot = 0;
     if (p_flags & PF_R) prot |= PROT_READ;
@@ -205,6 +218,13 @@ int starshell_elf_load_and_exec(const char *elf_path,
                                 int argc,
                                 char *const argv[],
                                 char *const envp[]) {
+    /* Defense in depth: even if a caller bypassed the shim's exec wrappers
+       (clearenv, hand-built envp, direct loader use), restore the runtime
+       baseline before resolving the interpreter and building the guest env. */
+    if (starshell_env_merge) {
+        char **merged = starshell_env_merge(envp ? envp : environ);
+        if (merged) envp = (char *const *)merged;
+    }
     starshell_elf_info_t main_info = {0};
     char interp[PATH_MAX] = {0};
     void *main_base = NULL;
@@ -224,7 +244,8 @@ int starshell_elf_load_and_exec(const char *elf_path,
         /* Use the raw syscall: the guest shim interposes access()/stat() and would otherwise
            report the sysroot-rebased path as accessible, skipping the prefix below. */
         if (interp[0] == '/' && syscall(SYS_faccessat, AT_FDCWD, interp, R_OK, 0) != 0) {
-            const char *sysroot = getenv("STARSHELL_SYSROOT");
+            const char *sysroot = env_lookup(envp, "STARSHELL_SYSROOT=");
+            if (!sysroot) sysroot = getenv("STARSHELL_SYSROOT");
             if (!sysroot || !*sysroot) {
                 dprintf(STDERR_FILENO,
                         "[elfloader] interp %s missing and STARSHELL_SYSROOT unset for %s\n",
