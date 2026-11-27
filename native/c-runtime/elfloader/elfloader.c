@@ -276,9 +276,20 @@ int starshell_elf_load_and_exec(const char *elf_path,
     if (interp[0] != '\0') {
         char resolved_interp[PATH_MAX] = {0};
         const char *interp_to_load = interp;
+        const char *base = strrchr(interp, '/');
+        base = base ? base + 1 : interp;
+        const char *glibc_dir = env_lookup(envp, "STARSHELL_GLIBC_DIR=");
+        if (!glibc_dir || !*glibc_dir) glibc_dir = getenv("STARSHELL_GLIBC_DIR");
+        if (strcmp(base, "ld-linux-aarch64.so.1") == 0 && glibc_dir && *glibc_dir) {
+            snprintf(resolved_interp, sizeof(resolved_interp), "%s/ld-linux-aarch64.so.1", glibc_dir);
+            if (syscall(SYS_faccessat, AT_FDCWD, resolved_interp, R_OK, 0) == 0) {
+                interp_to_load = resolved_interp;
+            }
+        }
         /* Use the raw syscall: the guest shim interposes access()/stat() and would otherwise
            report the sysroot-rebased path as accessible, skipping the prefix below. */
-        if (interp[0] == '/' && syscall(SYS_faccessat, AT_FDCWD, interp, R_OK, 0) != 0) {
+        if (interp_to_load == interp && interp[0] == '/' &&
+            syscall(SYS_faccessat, AT_FDCWD, interp, R_OK, 0) != 0) {
             const char *sysroot = env_lookup(envp, "STARSHELL_SYSROOT=");
             if (!sysroot) sysroot = getenv("STARSHELL_SYSROOT");
             if (!sysroot || !*sysroot) {

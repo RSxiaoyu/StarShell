@@ -435,16 +435,19 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
     if (pid == 0) {
         close(sv[0]);
         session_child_setup(sv[1], cols, rows, ws_file, elf_path, files_dir, sysroot_dir);
-        /* Guest rootfs binaries load through the patched glibc + fs shim. */
+        /* Guest rootfs binaries load through the isolated patched glibc + fs shim. */
+        char glibc_dir[PATH_MAX];
         char ld_path[PATH_MAX * 4];
         char ld_preload[PATH_MAX];
+        snprintf(glibc_dir, sizeof(glibc_dir), "%s/glibc-ohos", files_dir);
+        setenv("STARSHELL_GLIBC_DIR", glibc_dir, 1);
         snprintf(ld_path, sizeof(ld_path),
-                 "%s/lib:%s/lib64:%s/lib/aarch64-linux-gnu:%s/lib/x86_64-linux-gnu:"
+                 "%s:%s/lib:%s/lib64:%s/lib/aarch64-linux-gnu:%s/lib/x86_64-linux-gnu:"
                  "%s/usr/lib:%s/usr/lib/aarch64-linux-gnu:%s/usr/lib/x86_64-linux-gnu",
-                 sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir,
+                 glibc_dir, sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir,
                  sysroot_dir, sysroot_dir, sysroot_dir);
         setenv("LD_LIBRARY_PATH", ld_path, 1);
-        snprintf(ld_preload, sizeof(ld_preload), "%s/lib/libfs_shim_glibc.so", sysroot_dir);
+        snprintf(ld_preload, sizeof(ld_preload), "%s/libfs_shim_glibc.so", glibc_dir);
         setenv("LD_PRELOAD", ld_preload, 1);
 
         extern char **environ;

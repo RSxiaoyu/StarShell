@@ -33,21 +33,48 @@ static void starshell_cache_env_flags(void) {
 __attribute__((constructor))
 static void starshell_guest_env_init(void) {
     const char *root = starshell_guest_root();
+    const char *glibc_dir = getenv("STARSHELL_GLIBC_DIR");
     if (root[0] && !getenv("STARSHELL_SYSROOT")) setenv("STARSHELL_SYSROOT", root, 0);
     if (!getenv("PATH")) {
         setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 0);
     }
-    if (root[0] && !getenv("LD_LIBRARY_PATH")) {
-        char libs[PATH_MAX * 4];
-        snprintf(libs, sizeof(libs),
-                 "%s/lib:%s/lib64:%s/lib/" GUEST_LIB_ARCH ":%s/usr/lib:%s/usr/lib/" GUEST_LIB_ARCH,
-                 root, root, root, root, root);
-        setenv("LD_LIBRARY_PATH", libs, 0);
-    }
-    if (root[0] && !getenv("LD_PRELOAD")) {
-        char preload[PATH_MAX];
-        snprintf(preload, sizeof(preload), "%s/lib/libfs_shim_glibc.so", root);
-        setenv("LD_PRELOAD", preload, 0);
+    if (glibc_dir && glibc_dir[0]) {
+        const char *cur_ld = getenv("LD_LIBRARY_PATH");
+        size_t gdir_len = strlen(glibc_dir);
+        if (!cur_ld || !*cur_ld) {
+            char libs[PATH_MAX * 4];
+            if (root[0]) {
+                snprintf(libs, sizeof(libs),
+                         "%s:%s/lib:%s/lib64:%s/lib/" GUEST_LIB_ARCH ":%s/usr/lib:%s/usr/lib/" GUEST_LIB_ARCH,
+                         glibc_dir, root, root, root, root, root);
+            } else {
+                snprintf(libs, sizeof(libs), "%s", glibc_dir);
+            }
+            setenv("LD_LIBRARY_PATH", libs, 1);
+        } else if (strncmp(cur_ld, glibc_dir, gdir_len) != 0 ||
+                   (cur_ld[gdir_len] != ':' && cur_ld[gdir_len] != '\0')) {
+            char libs[PATH_MAX * 4];
+            snprintf(libs, sizeof(libs), "%s:%s", glibc_dir, cur_ld);
+            setenv("LD_LIBRARY_PATH", libs, 1);
+        }
+        if (!getenv("LD_PRELOAD")) {
+            char preload[PATH_MAX];
+            snprintf(preload, sizeof(preload), "%s/libfs_shim_glibc.so", glibc_dir);
+            setenv("LD_PRELOAD", preload, 0);
+        }
+    } else {
+        if (root[0] && !getenv("LD_LIBRARY_PATH")) {
+            char libs[PATH_MAX * 4];
+            snprintf(libs, sizeof(libs),
+                     "%s/lib:%s/lib64:%s/lib/" GUEST_LIB_ARCH ":%s/usr/lib:%s/usr/lib/" GUEST_LIB_ARCH,
+                     root, root, root, root, root);
+            setenv("LD_LIBRARY_PATH", libs, 0);
+        }
+        if (root[0] && !getenv("LD_PRELOAD")) {
+            char preload[PATH_MAX];
+            snprintf(preload, sizeof(preload), "%s/lib/libfs_shim_glibc.so", root);
+            setenv("LD_PRELOAD", preload, 0);
+        }
     }
     starshell_cache_env_flags();
     starshell_rt_env_snapshot();

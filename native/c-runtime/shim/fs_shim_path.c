@@ -1255,6 +1255,24 @@ void *dlopen(const char *filename, int flags) {
     static void *(*real)(const char *, int);
     if (!real) real = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
     if (!filename || filename[0] != '/') return real ? real(filename, flags) : NULL;
+    const char *glibc_dir = getenv("STARSHELL_GLIBC_DIR");
+    if (glibc_dir && glibc_dir[0]) {
+        const char *name = NULL;
+        if (strncmp(filename, "/lib/aarch64-linux-gnu/", 23) == 0) {
+            name = filename + 23;
+        } else if (strncmp(filename, "/usr/lib/aarch64-linux-gnu/", 27) == 0) {
+            name = filename + 27;
+        } else if (strcmp(filename, "/lib/ld-linux-aarch64.so.1") == 0) {
+            name = "ld-linux-aarch64.so.1";
+        }
+        if (name && *name && strchr(name, '/') == NULL) {
+            char glibc_cand[PATH_MAX];
+            snprintf(glibc_cand, sizeof(glibc_cand), "%s/%s", glibc_dir, name);
+            if (syscall(SYS_faccessat, AT_FDCWD, glibc_cand, R_OK, 0) == 0) {
+                return real ? real(glibc_cand, flags) : NULL;
+            }
+        }
+    }
     char mapped[PATH_MAX];
     return real ? real(starshell_remap_sys_path(filename, mapped, sizeof(mapped)), flags) : NULL;
 }

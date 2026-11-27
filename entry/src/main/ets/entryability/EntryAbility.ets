@@ -76,19 +76,22 @@ export default class EntryAbility extends UIAbility {
     try {
       const filesDir = this.context.filesDir;
       const sysroot = `${filesDir}/sysroot`;
-      const libDir = `${sysroot}/lib`;
-      const gnuDir = this.isX86(abi) ? `${libDir}/x86_64-linux-gnu` : `${libDir}/aarch64-linux-gnu`;
+      const glibcDir = `${filesDir}/glibc-ohos`;
       const localeDir = `${sysroot}/usr/lib/locale/C.utf8`;
-      for (const dir of [`${filesDir}/home`, `${filesDir}/tmp`, sysroot, `${sysroot}/bin`, libDir, gnuDir, `${sysroot}/usr`, `${sysroot}/usr/local`, `${sysroot}/usr/local/bin`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`, localeDir, `${sysroot}/tmp`, `${sysroot}/etc`, `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`, `${sysroot}/etc/apt`, `${sysroot}/etc/apt/preferences.d`]) {
+      for (const dir of [`${filesDir}/home`, `${filesDir}/tmp`, glibcDir, sysroot, `${sysroot}/bin`, `${sysroot}/usr`, `${sysroot}/usr/local`, `${sysroot}/usr/local/bin`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`, localeDir, `${sysroot}/tmp`, `${sysroot}/etc`, `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
         if (!fileIo.accessSync(dir)) {
           fileIo.mkdirSync(dir, true);
         }
       }
       const rm = this.context.resourceManager;
-      const buildTagPath = `${sysroot}/.glibc-build`;
+      const expectedTag = `${GLIBC_BUILD_TAG}:${abi}`;
+      const buildTagPath = `${glibcDir}/.glibc-build`;
       let refreshGlibc = true;
       try {
-        refreshGlibc = !fileIo.accessSync(buildTagPath);
+        if (fileIo.accessSync(buildTagPath)) {
+          const currentTag = fileIo.readTextSync(buildTagPath).trim();
+          refreshGlibc = currentTag !== expectedTag;
+        }
       } catch (err) {
         refreshGlibc = true;
       }
@@ -108,34 +111,32 @@ export default class EntryAbility extends UIAbility {
       await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);
       await installRaw('scripts/vt_visual_check.sh', `${sysroot}/usr/local/bin/vt_visual_check.sh`, true);
       if (!this.isX86(abi)) {
-        await installRaw('glibc/ld-linux-aarch64.so.1', `${libDir}/ld-linux-aarch64.so.1`, true);
-        await installRaw('glibc/libfs_shim_glibc.so', `${libDir}/libfs_shim_glibc.so`, true);
-        await installRaw('glibc/sh', `${sysroot}/bin/sh`, true);
+        await installRaw('glibc/ld-linux-aarch64.so.1', `${glibcDir}/ld-linux-aarch64.so.1`, true);
+        await installRaw('glibc/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, true);
+        await installRaw('glibc/sh', `${sysroot}/bin/sh`, false);
         for (const lib of ['libc.so.6', 'libm.so.6', 'libresolv.so.2', 'libpthread.so.0', 'libdl.so.2', 'librt.so.1', 'libnss_dns.so.2', 'libnss_files.so.2']) {
-          await installRaw(`glibc/${lib}`, `${gnuDir}/${lib}`, refreshGlibc || lib === 'libc.so.6');
+          await installRaw(`glibc/${lib}`, `${glibcDir}/${lib}`, refreshGlibc || lib === 'libc.so.6');
         }
       }
       if (refreshGlibc) {
-        const tagBytes = new util.TextEncoder().encodeInto(GLIBC_BUILD_TAG + ':' + abi);
+        const tagBytes = new util.TextEncoder().encodeInto(expectedTag);
         const tagFd = fileIo.openSync(buildTagPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         try {
           await fileIo.write(tagFd.fd, tagBytes.buffer);
         } finally {
           fileIo.closeSync(tagFd);
         }
-        hilog.info(DOMAIN, 'testTag', 'runtime build refreshed: %{public}s:%{public}s', GLIBC_BUILD_TAG, abi);
+        hilog.info(DOMAIN, 'testTag', 'runtime build refreshed: %{public}s', expectedTag);
       }
-      if (!this.isX86(abi)) {
-        // Keep apt from replacing the rootfs libc: the runtime links against the
-        // patched glibc staged above, and an apt libc6 upgrade would mix versions.
-        const hold = 'Package: libc6 libc-bin\nPin: version *\nPin-Priority: -1\n';
-        const holdBytes = new util.TextEncoder().encodeInto(hold);
-        const holdFd = fileIo.openSync(`${sysroot}/etc/apt/preferences.d/99starshell-hold`, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-        try {
-          await fileIo.write(holdFd.fd, holdBytes.buffer);
-        } finally {
-          fileIo.closeSync(holdFd);
+      // Clean up legacy apt hold file so users can install/upgrade any package freely.
+      const legacyHold = `${sysroot}/etc/apt/preferences.d/99starshell-hold`;
+      try {
+        if (fileIo.accessSync(legacyHold)) {
+          fileIo.unlinkSync(legacyHold);
+          hilog.info(DOMAIN, 'testTag', 'removed legacy 99starshell-hold');
         }
+      } catch (_e) {
+        // Ignore cleanup errors if not present.
       }
       for (const lc of ['LC_ADDRESS', 'LC_COLLATE', 'LC_CTYPE', 'LC_IDENTIFICATION', 'LC_MEASUREMENT', 'LC_MONETARY', 'LC_NAME', 'LC_NUMERIC', 'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME']) {
         await installRaw(`locale/C.utf8/${lc}`, `${localeDir}/${lc}`);
