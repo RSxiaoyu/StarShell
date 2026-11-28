@@ -268,6 +268,17 @@ def main():
     if MARK not in text:
         text = text.replace("#include <sys/rseq.h>", "#include <sys/rseq.h>\n\n/* OHOS_PATCHED: disable rseq registration. */\n#undef RSEQ_SIG", 1)
         p.write_text(text)
+    dl_bti = root / "sysdeps/aarch64/dl-bti.c"
+    if dl_bti.exists():
+        bti_text = dl_bti.read_text()
+        if MARK not in bti_text:
+            bti_text = bti_text.replace("#include <sys/mman.h>", "#include <sys/mman.h>\n#include <sysdep.h>", 1)
+            old_bti = "\tif (fd == -1)\n\t  /* Ignore failures for kernel mapped binaries.  */\n\t  __mprotect (start, len, prot);\n\telse\n\t  map->l_mach.bti_fail = __mmap (start, len, prot,\n\t\t\t\t\t MAP_FIXED|MAP_COPY|MAP_FILE,\n\t\t\t\t\t fd, off) == MAP_FAILED;"
+            new_bti = "\t/* OHOS_PATCHED: avoid file-backed PROT_EXEC mmap(MAP_FIXED) in sandbox. */\n\t(void) fd; (void) off;\n\tINTERNAL_SYSCALL_CALL (prctl, 0x6a6974L, 0, 0, 0, 0);\n\tif (__mprotect (start, len, prot) < 0)\n\t  __mprotect (start, len, prot & ~PROT_BTI);\n\tINTERNAL_SYSCALL_CALL (prctl, 0x6a6974L, 0, 1, 0, 0);"
+            if old_bti not in bti_text:
+                sys.exit("dl-bti mmap pattern not found")
+            bti_text = bti_text.replace(old_bti, new_bti, 1)
+            dl_bti.write_text(bti_text)
     print("glibc OHOS patches applied to", root)
 
 

@@ -23,8 +23,8 @@ import termBridge from 'libterm_bridge.so';
 import { RuntimeShellState } from '../state/AppShellState';
 
 const DOMAIN = 0x0000;
-const GLIBC_BUILD_TAG = 'ohos-2.43-r1';
-const ROOTFS_VERSION = 'ubuntu-26.04-r1';
+const GLIBC_BUILD_TAG = 'ohos-2.43-r2';
+const ROOTFS_VERSION = 'ubuntu-26.04-r2';
 const ABI_ARM64 = 'arm64-v8a';
 const ABI_X86_64 = 'x86_64';
 
@@ -61,13 +61,17 @@ export default class EntryAbility extends UIAbility {
       versionMatch = false;
     }
     if (!versionMatch) {
+      const oldSysroot = `${filesDir}/sysroot.old-${Date.now()}`;
       try {
         if (fileIo.accessSync(sysroot)) {
-          fileIo.rmdirSync(sysroot);
-          hilog.info(DOMAIN, 'testTag', 'cleared old sysroot for rootfs upgrade -> %{public}s', ROOTFS_VERSION);
+          fileIo.renameSync(sysroot, oldSysroot);
+          hilog.info(DOMAIN, 'testTag', 'moved old sysroot for rootfs upgrade -> %{public}s', ROOTFS_VERSION);
+          fileIo.rmdir(oldSysroot).catch((err: Error) => {
+            hilog.warn(DOMAIN, 'testTag', 'async rmdir old sysroot failed: %{public}s', JSON.stringify(err));
+          });
         }
       } catch (err) {
-        hilog.warn(DOMAIN, 'testTag', 'clear old sysroot failed: %{public}s', JSON.stringify(err));
+        hilog.warn(DOMAIN, 'testTag', 'move old sysroot failed: %{public}s', JSON.stringify(err));
       }
       const archive = `${filesDir}/rootfs-${abi}.tar.gz`;
       try {
@@ -131,12 +135,14 @@ export default class EntryAbility extends UIAbility {
           return;
         }
         const data = await rm.getRawFileContent(rawPath);
-        const fd = fileIo.openSync(dest, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        const tmpDest = `${dest}.tmp`;
+        const fd = fileIo.openSync(tmpDest, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         try {
           await fileIo.write(fd.fd, data.buffer);
         } finally {
           fileIo.closeSync(fd);
         }
+        fileIo.renameSync(tmpDest, dest);
       };
       await installRaw('ssl/cacert.pem', `${sysroot}/etc/ssl/certs/ca-certificates.crt`, true);
       await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);

@@ -38,6 +38,7 @@ char **starshell_env_merge(const char *const envp[]);
 void starshell_mark_tty_fd(int fd, int on);
 int starshell_open_dev_tty_fd(void);
 int starshell_fake_root(void);
+const char *starshell_self_exe(void);
 #endif
 
 #endif /* STARSHELL_FS_SHIM_INTERNAL_H */

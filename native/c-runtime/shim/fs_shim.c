@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <link.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <ucontext.h>
@@ -18,6 +19,7 @@
 static int g_fake_root = -1;
 static int g_jit_dbg = -1;
 static int g_crash_dbg = -1;
+static char g_self_exe[PATH_MAX];
 
 static int parse_env_bool(const char *name) {
     const char *v = getenv(name);
@@ -28,6 +30,12 @@ static void starshell_cache_env_flags(void) {
     if (g_fake_root < 0) g_fake_root = parse_env_bool("STARSHELL_FAKE_ROOT");
     if (g_jit_dbg < 0) g_jit_dbg = parse_env_bool("STARSHELL_JIT_DBG");
     if (g_crash_dbg < 0) g_crash_dbg = parse_env_bool("STARSHELL_CRASH_DBG");
+    const char *se = getenv("STARSHELL_SELF_EXE");
+    if (se && *se) snprintf(g_self_exe, sizeof(g_self_exe), "%s", se);
+}
+
+const char *starshell_self_exe(void) {
+    return g_self_exe[0] ? g_self_exe : getenv("STARSHELL_SELF_EXE");
 }
 
 __attribute__((constructor))
@@ -80,6 +88,28 @@ static void starshell_guest_env_init(void) {
     starshell_rt_env_snapshot();
 }
 
+__attribute__((visibility("default")))
+long syscall(long number, ...) {
+    if (number == 425 /* io_uring_setup */ ||
+        number == 426 /* io_uring_enter */ ||
+        number == 427 /* io_uring_register */) {
+        errno = ENOSYS;
+        return -1;
+    }
+    static long (*real)(long, ...);
+    if (!real) real = (long (*)(long, ...))dlsym(RTLD_NEXT, "syscall");
+    va_list ap;
+    va_start(ap, number);
+    long a0 = va_arg(ap, long);
+    long a1 = va_arg(ap, long);
+    long a2 = va_arg(ap, long);
+    long a3 = va_arg(ap, long);
+    long a4 = va_arg(ap, long);
+    long a5 = va_arg(ap, long);
+    va_end(ap);
+    return real ? real(number, a0, a1, a2, a3, a4, a5) : -1;
+}
+
 #define STARSHELL_PRCTL_JIT 0x6a6974L
 
 static void starshell_jit_enable(void) {
@@ -100,6 +130,33 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
     p = real ? real(addr, length, prot, flags, fd, offset)
              : (void *)syscall(SYS_mmap, addr, length, prot, flags, fd, offset);
     int retry_errno = errno;
+    if (p == MAP_FAILED && (retry_errno == EACCES || retry_errno == EPERM) &&
+        fd >= 0 && (flags & MAP_ANONYMOUS) == 0 && (prot & PROT_WRITE) == 0) {
+        int anon_flags = MAP_PRIVATE | MAP_ANONYMOUS | (flags & MAP_FIXED);
+        void *anon = real ? real(addr, length, PROT_READ | PROT_WRITE, anon_flags, -1, 0)
+                          : (void *)syscall(SYS_mmap, addr, length, PROT_READ | PROT_WRITE, anon_flags, -1, 0);
+        if (anon != MAP_FAILED) {
+            size_t done = 0;
+            while (done < length) {
+                ssize_t r = pread(fd, (char *)anon + done, length - done, offset + (off_t)done);
+                if (r <= 0) {
+                    if (r < 0 && errno == EINTR) continue;
+                    break;
+                }
+                done += (size_t)r;
+            }
+            __builtin___clear_cache((char *)anon, (char *)anon + length);
+            static int (*real_mprotect)(void *, size_t, int);
+            if (!real_mprotect) real_mprotect = (int (*)(void *, size_t, int))dlsym(RTLD_NEXT, "mprotect");
+            int mrc = real_mprotect ? real_mprotect(anon, length, prot)
+                                    : (int)syscall(SYS_mprotect, anon, length, prot);
+            if (mrc == 0) {
+                errno = saved;
+                return anon;
+            }
+            munmap(anon, length);
+        }
+    }
     errno = (p == MAP_FAILED) ? retry_errno : saved;
     return p;
 }
@@ -310,8 +367,9 @@ static void starshell_crash_handler(int sig, siginfo_t *si, void *uctx) {
     dl_iterate_phdr(crash_phdr_cb, &cl);
     char buf[640];
     int len = snprintf(buf, sizeof(buf),
-            "[SIG%d] code=%d addr=%p pc=0x%lx(%s+0x%lx) lr=0x%lx(%s+0x%lx)\n",
-            sig, si ? si->si_code : -1, si ? si->si_addr : NULL,
+            "[SIG%d] code=%d sys=%d addr=%p pc=0x%lx(%s+0x%lx) lr=0x%lx(%s+0x%lx)\n",
+            sig, si ? si->si_code : -1, si ? si->si_syscall : -1,
+            si ? si->si_addr : NULL,
             (unsigned long)pc, cl.pc_mod ? cl.pc_mod : "?", (unsigned long)cl.pc_off,
             (unsigned long)lr, cl.lr_mod ? cl.lr_mod : "?", (unsigned long)cl.lr_off);
     if (len > 0) {
@@ -357,30 +415,55 @@ static void starshell_install_crash_handlers(void) {
     }
 }
 
-static void starshell_sigsys_handler(int sig, siginfo_t *si, void *uctx) {
-    (void)sig;
-    ucontext_t *uc = (ucontext_t *)uctx;
-    int sysno = si ? si->si_syscall : -1;
-    dprintf(STDERR_FILENO, "[SIGSYS] blocked syscall=%d -> ENOSYS\n", sysno);
-    if (uc) {
-        OHOS_UC_SET_SYSRET(uc, -ENOSYS);
-        if (si && si->si_call_addr) {
-            OHOS_UC_SET_PC(uc, (uintptr_t)si->si_call_addr + OHOS_SYSCALL_INSN_LEN);
-        } else {
-            OHOS_UC_PC_ADD(uc, OHOS_SYSCALL_INSN_LEN);
-        }
-    }
-}
-
 __attribute__((constructor))
 static void starshell_crash_dbg_init(void) {
-    struct sigaction sys_sa;
-    memset(&sys_sa, 0, sizeof(sys_sa));
-    sys_sa.sa_sigaction = starshell_sigsys_handler;
-    sys_sa.sa_flags = SA_SIGINFO;
-    sigaction(SIGSYS, &sys_sa, NULL);
     starshell_cache_env_flags();
     if (g_crash_dbg <= 0) return;
     starshell_install_crash_handlers();
+}
+
+static int shim_readdir_filter_name(DIR *dirp, char *d_name, unsigned char *d_type) {
+    size_t nlen = strlen(d_name);
+    size_t slen = sizeof(SYM_SUFFIX) - 1;
+    if (nlen <= slen || strcmp(d_name + nlen - slen, SYM_SUFFIX) != 0) {
+        return 1;
+    }
+    char base[256];
+    size_t blen = nlen - slen;
+    if (blen >= sizeof(base)) return 1;
+    memcpy(base, d_name, blen);
+    base[blen] = '\0';
+    int dfd = dirfd(dirp);
+    struct stat st;
+    if (dfd >= 0 && syscall(SYS_newfstatat, dfd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        return 0; /* Real entry exists; hide duplicate sidecar. */
+    }
+    d_name[blen] = '\0';
+    *d_type = DT_LNK;
+    return 1;
+}
+
+__attribute__((visibility("default")))
+struct dirent *readdir(DIR *dirp) {
+    static struct dirent *(*real)(DIR *);
+    if (!real) real = (struct dirent *(*)(DIR *))dlsym(RTLD_NEXT, "readdir");
+    if (!real) return NULL;
+    struct dirent *de;
+    while ((de = real(dirp)) != NULL) {
+        if (shim_readdir_filter_name(dirp, de->d_name, &de->d_type)) return de;
+    }
+    return NULL;
+}
+
+__attribute__((visibility("default")))
+struct dirent64 *readdir64(DIR *dirp) {
+    static struct dirent64 *(*real)(DIR *);
+    if (!real) real = (struct dirent64 *(*)(DIR *))dlsym(RTLD_NEXT, "readdir64");
+    if (!real) return NULL;
+    struct dirent64 *de;
+    while ((de = real(dirp)) != NULL) {
+        if (shim_readdir_filter_name(dirp, de->d_name, &de->d_type)) return de;
+    }
+    return NULL;
 }
 #endif

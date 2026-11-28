@@ -337,16 +337,44 @@ int starshell_elf_load_and_exec(const char *elf_path,
         while (envp[envc]) envc++;
     }
 
-    /* Like the kernel's execve(), copy the argv/env strings onto the guest stack
+    char self_exe_env[PATH_MAX + 32];
+    const char *guest_execfn = elf_path;
+    {
+        const char *sysroot = env_lookup(envp, "STARSHELL_SYSROOT=");
+        if (!sysroot || !*sysroot) sysroot = getenv("STARSHELL_SYSROOT");
+        if (sysroot && *sysroot) {
+            size_t slen = strlen(sysroot);
+            if (strncmp(elf_path, sysroot, slen) == 0 && elf_path[slen] == '/') {
+                guest_execfn = elf_path + slen;
+            }
+        }
+        const char *execfn_env = env_lookup(envp, "STARSHELL_EXECFN=");
+        if (execfn_env && *execfn_env) guest_execfn = execfn_env;
+        snprintf(self_exe_env, sizeof(self_exe_env), "STARSHELL_SELF_EXE=%s", guest_execfn);
+    }
+    int has_self_exe = 0;
+    for (int i = 0; i < envc; i++) {
+        if (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) {
+            has_self_exe = 1;
+            break;
+        }
+    }
+    int out_envc = envc + (has_self_exe ? 0 : 1);
+
+    /* Like the kernel's execve(), copy the argv/env/execfn strings onto the guest stack
        in ascending contiguous order: some runtimes (libuv's uv_setup_args, the
        classic process-title trick) assume argv[0]..argv[n-1] occupy one writable
        span, which is not true when the pointers refer to the parent process. */
-    size_t str_area = 0;
+    size_t str_area = strlen(guest_execfn) + 1;
     for (int i = 0; i < argc; i++) str_area += strlen(argv[i]) + 1;
-    for (int i = 0; i < envc; i++) str_area += strlen(envp[i]) + 1;
+    for (int i = 0; i < envc; i++) {
+        const char *e = (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env : envp[i];
+        str_area += strlen(e) + 1;
+    }
+    if (!has_self_exe) str_area += strlen(self_exe_env) + 1;
     sp -= str_area;
     char *str_cursor = (char *)sp;
-    uintptr_t *guest_argv = (uintptr_t *)malloc(sizeof(uintptr_t) * (size_t)(argc + envc + 2));
+    uintptr_t *guest_argv = (uintptr_t *)malloc(sizeof(uintptr_t) * (size_t)(argc + out_envc + 2));
     if (!guest_argv) return -ENOMEM;
     for (int i = 0; i < argc; i++) {
         size_t len = strlen(argv[i]) + 1;
@@ -356,11 +384,23 @@ int starshell_elf_load_and_exec(const char *elf_path,
     }
     uintptr_t *guest_envp = guest_argv + argc;
     for (int i = 0; i < envc; i++) {
-        size_t len = strlen(envp[i]) + 1;
-        memcpy(str_cursor, envp[i], len);
+        const char *e = (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env : envp[i];
+        size_t len = strlen(e) + 1;
+        memcpy(str_cursor, e, len);
         guest_envp[i] = (uintptr_t)str_cursor;
         str_cursor += len;
     }
+    if (!has_self_exe) {
+        size_t len = strlen(self_exe_env) + 1;
+        memcpy(str_cursor, self_exe_env, len);
+        guest_envp[envc] = (uintptr_t)str_cursor;
+        str_cursor += len;
+    }
+    size_t execfn_len = strlen(guest_execfn) + 1;
+    memcpy(str_cursor, guest_execfn, execfn_len);
+    uintptr_t guest_execfn_ptr = (uintptr_t)str_cursor;
+    str_cursor += execfn_len;
+    envc = out_envc;
 
     /* Push auxv, envp, argv, argc onto guest stack */
     uintptr_t auxv[] = {
@@ -374,7 +414,7 @@ int starshell_elf_load_and_exec(const char *elf_path,
         AT_BASE,   interp_base,
         AT_ENTRY,  main_info.entry,
         AT_RANDOM, random_ptr,
-        AT_EXECFN, argc > 0 ? guest_argv[0] : 0,
+        AT_EXECFN, guest_execfn_ptr,
         AT_UID,    (uintptr_t)getuid(),
         AT_EUID,   (uintptr_t)geteuid(),
         AT_GID,    (uintptr_t)getgid(),
@@ -397,7 +437,7 @@ int starshell_elf_load_and_exec(const char *elf_path,
     }
     *slot++ = 0;
     memcpy((void *)slot, auxv, sizeof(auxv));
-    for (int i = 0; i < envc; i++) {
+    for (int i = 0; envp && envp[i]; i++) {
         if (strncmp(envp[i], "STARSHELL_CRASH_DBG=", 20) == 0 && envp[i][20] != '0') {
             struct sigaction sa;
             memset(&sa, 0, sizeof(sa));

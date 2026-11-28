@@ -209,7 +209,28 @@ static void guest_to_host_merged(const char *path, char *out, size_t cap) {
     snprintf(out, cap, "%s%s", root, path);
 }
 
+static int check_proc_self_exe(const char *path, char *out, size_t cap) {
+#ifdef STARSHELL_GLIBC_EXEC
+    if (!path || !out || cap == 0) return 0;
+    int match = (strcmp(path, "/proc/self/exe") == 0);
+    if (!match && strncmp(path, "/proc/", 6) == 0) {
+        char self_proc[64];
+        snprintf(self_proc, sizeof(self_proc), "/proc/%d/exe", (int)getpid());
+        match = (strcmp(path, self_proc) == 0);
+    }
+    if (!match) return 0;
+    const char *self_exe = starshell_self_exe();
+    if (!self_exe || !*self_exe) return 0;
+    snprintf(out, cap, "%s", self_exe);
+    return 1;
+#else
+    (void)path; (void)out; (void)cap;
+    return 0;
+#endif
+}
+
 static int read_link_or_sidecar_host(const char *host_cand, char *target, size_t cap) {
+    if (check_proc_self_exe(host_cand, target, cap)) return 0;
     if (starshell_read_sidecar_host(host_cand, target, cap) == 0) return 0;
     long n = syscall(SYS_readlinkat, AT_FDCWD, host_cand, target, cap - 1);
     if (n >= 0) {
@@ -448,6 +469,13 @@ int symlinkat(const char *target, int newdirfd, const char *linkpath) {
 
 static ssize_t shim_readlink_impl(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
     if (!pathname || !buf) { errno = EFAULT; return -1; }
+    char self_target[PATH_MAX];
+    if (check_proc_self_exe(pathname, self_target, sizeof(self_target))) {
+        size_t slen = strlen(self_target);
+        size_t copy_len = slen < bufsiz ? slen : bufsiz;
+        memcpy(buf, self_target, copy_len);
+        return (ssize_t)copy_len;
+    }
     char host_link[PATH_MAX];
     if (host_path_no_follow_last(dirfd, pathname, host_link, sizeof(host_link)) != 0) {
         return -1;
@@ -482,6 +510,18 @@ ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
 __attribute__((visibility("default")))
 ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
     return shim_readlink_impl(dirfd, pathname, buf, bufsiz);
+}
+
+__attribute__((visibility("default")))
+ssize_t __readlink_chk(const char *pathname, char *buf, size_t len, size_t buflen) {
+    (void)buflen;
+    return shim_readlink_impl(AT_FDCWD, pathname, buf, len);
+}
+
+__attribute__((visibility("default")))
+ssize_t __readlinkat_chk(int dirfd, const char *pathname, char *buf, size_t len, size_t buflen) {
+    (void)buflen;
+    return shim_readlink_impl(dirfd, pathname, buf, len);
 }
 
 #ifdef STARSHELL_GLIBC_EXEC
