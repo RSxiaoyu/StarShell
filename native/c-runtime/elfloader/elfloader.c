@@ -326,8 +326,18 @@ int starshell_elf_load_and_exec(const char *elf_path,
     }
 
     uintptr_t sp = ((uintptr_t)stack_mem + stack_sz) & ~15UL;
-    uint8_t random_bytes[16] = {0x53, 0x74, 0x61, 0x72, 0x53, 0x68, 0x65, 0x6c,
-                                0x6c, 0x45, 0x4c, 0x46, 0x36, 0x34, 0x01, 0x02};
+    uint8_t random_bytes[16] = {0};
+    ssize_t rnd_got = syscall(SYS_getrandom, random_bytes, sizeof(random_bytes), 0);
+    if (rnd_got != (ssize_t)sizeof(random_bytes)) {
+        /* Fallback entropy if SYS_getrandom is unavailable/interrupted */
+        uint64_t seed = ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)stack_mem ^ 0x9e3779b97f4a7c15ULL;
+        for (size_t i = 0; i < sizeof(random_bytes); i++) {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            random_bytes[i] = (uint8_t)((seed * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+    }
     sp -= sizeof(random_bytes);
     uintptr_t random_ptr = sp;
     memcpy((void *)random_ptr, random_bytes, sizeof(random_bytes));

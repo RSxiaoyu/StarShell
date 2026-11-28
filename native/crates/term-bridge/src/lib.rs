@@ -3,6 +3,7 @@
 mod render_loop;
 mod rootfs;
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -20,7 +21,8 @@ use term_transport::{SessionDriver, SoftPtyDriver};
 use term_vt::{VtTerminal, cell_flags};
 
 use render_loop::{
-    AppState, TabSession, ensure_render_thread, finish_mutation, wake_render_thread,
+    AppState, TabSession, ensure_render_thread, finish_mutation, wait_render_flight_idle,
+    wake_render_thread,
 };
 
 pub(crate) const ATLAS_SIZE: u32 = 2048;
@@ -901,6 +903,8 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         last_blink: Instant::now(),
         pending_resize_until: None,
         force_render: true,
+        surface_gen: 0,
+        known_kitty_images: HashMap::new(),
         last_error,
     })
 }
@@ -934,9 +938,12 @@ fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
     let mut guard = STATE
         .lock()
         .map_err(|_| bridge_error("terminal state lock poisoned"))?;
+    let mut old_renderer = None;
     match guard.as_mut() {
         Some(state) => {
-            state.renderer = renderer;
+            state.surface_gen = state.surface_gen.wrapping_add(1);
+            state.known_kitty_images.clear();
+            old_renderer = std::mem::replace(&mut state.renderer, renderer);
             state.width = width;
             state.height = height;
             state.cursor_visible = true;
@@ -962,6 +969,7 @@ fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
         }
     }
     drop(guard);
+    drop(old_renderer);
     ensure_render_thread();
     wake_render_thread();
     Ok(())
@@ -991,10 +999,13 @@ fn on_surface_changed(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
 }
 
 fn on_surface_destroyed(_xcomponent: XComponentRaw, _win: WindowRaw) -> Result<()> {
+    let mut destroyed = None;
     if let Ok(mut guard) = STATE.lock()
         && let Some(state) = guard.as_mut()
     {
-        state.renderer = None;
+        state.surface_gen = state.surface_gen.wrapping_add(1);
+        state.known_kitty_images.clear();
+        destroyed = state.renderer.take();
         state.force_render = false;
         shell_log!(
             LOG_INFO,
@@ -1002,6 +1013,8 @@ fn on_surface_destroyed(_xcomponent: XComponentRaw, _win: WindowRaw) -> Result<(
             state.tabs.len()
         );
     }
+    drop(destroyed);
+    wait_render_flight_idle();
     wake_render_thread();
     Ok(())
 }

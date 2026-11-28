@@ -102,13 +102,19 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
                     dprintf(STDERR_FILENO, "[exec_shim] exec %s jit=%d\n", pathname, cached_jit);
                 }
                 {
-                    char ld_path[1024];
+                    const char *glibc_dir = getenv("STARSHELL_GLIBC_DIR");
+                    char glibc_fallback[PATH_MAX];
+                    if (!glibc_dir || !*glibc_dir) {
+                        snprintf(glibc_fallback, sizeof(glibc_fallback), "%s/../glibc-ohos", sysroot);
+                        glibc_dir = glibc_fallback;
+                    }
+                    char ld_path[2048];
                     char ld_preload[512];
                     snprintf(ld_path, sizeof(ld_path),
-                             "LD_LIBRARY_PATH=%s/lib:%s/lib/aarch64-linux-gnu:%s/usr/lib:%s/usr/lib/aarch64-linux-gnu",
-                             sysroot, sysroot, sysroot, sysroot);
+                             "LD_LIBRARY_PATH=%s:%s/lib:%s/lib/aarch64-linux-gnu:%s/usr/lib:%s/usr/lib/aarch64-linux-gnu",
+                             glibc_dir, sysroot, sysroot, sysroot, sysroot);
                     snprintf(ld_preload, sizeof(ld_preload),
-                             "LD_PRELOAD=%s/lib/libfs_shim_glibc.so", sysroot);
+                             "LD_PRELOAD=%s/libfs_shim_glibc.so", glibc_dir);
                     char *const *src_env = envp ? envp : environ;
                     int envc = 0;
                     while (src_env && src_env[envc]) envc++;

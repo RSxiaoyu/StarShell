@@ -478,8 +478,8 @@ pub struct VtTerminal {
     #[cfg(not(feature = "ghostty-ffi"))]
     cursor_row: u16,
     cells: Vec<VtCell>,
-    row_semantic: Vec<u8>,
     dirty: bool,
+    needs_sync: bool,
     #[cfg(feature = "ghostty-ffi")]
     raw: ffi::GhosttyTerminal,
     #[cfg(feature = "ghostty-ffi")]
@@ -597,8 +597,8 @@ impl VtTerminal {
             #[cfg(not(feature = "ghostty-ffi"))]
             cursor_row: 0,
             cells: vec![VtCell::default(); len],
-            row_semantic: vec![0; rows as usize],
             dirty: true,
+            needs_sync: false,
             #[cfg(feature = "ghostty-ffi")]
             raw,
             #[cfg(feature = "ghostty-ffi")]
@@ -623,13 +623,18 @@ impl VtTerminal {
     }
 
     /// Feeds raw VT/ANSI byte stream into the terminal parser.
+    /// Defers `sync_render_state()` until frame synthesis (`build_frame`) so bursty
+    /// reads coalesce into a single render-state update per frame.
     pub fn write_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         #[cfg(feature = "ghostty-ffi")]
         {
             unsafe {
                 ffi::ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
             }
-            self.sync_render_state();
+            self.needs_sync = true;
         }
 
         #[cfg(not(feature = "ghostty-ffi"))]
@@ -922,9 +927,15 @@ impl VtTerminal {
         lines.join("\n")
     }
 
+    #[cfg(not(feature = "ghostty-ffi"))]
+    pub fn sync_render_state(&mut self) {
+        self.needs_sync = false;
+    }
+
     #[cfg(feature = "ghostty-ffi")]
-    fn sync_render_state(&mut self) {
+    pub fn sync_render_state(&mut self) {
         use core::ffi::c_void;
+        self.needs_sync = false;
         unsafe {
             let update_rc = ffi::ghostty_render_state_update(self.render_state, self.raw);
             if update_rc != ffi::GHOSTTY_SUCCESS {
@@ -1016,23 +1027,6 @@ impl VtTerminal {
             while ffi::ghostty_render_state_row_iterator_next(self.row_iter)
                 && row_idx < self.rows as usize
             {
-                let mut raw_row: ffi::GhosttyRow = 0;
-                if ffi::ghostty_render_state_row_get(
-                    self.row_iter,
-                    ffi::GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
-                    (&mut raw_row as *mut ffi::GhosttyRow).cast::<c_void>(),
-                ) == ffi::GHOSTTY_SUCCESS
-                {
-                    let mut sem: i32 = ffi::GHOSTTY_ROW_SEMANTIC_NONE;
-                    let _ = ffi::ghostty_row_get(
-                        raw_row,
-                        ffi::GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
-                        (&mut sem as *mut i32).cast::<c_void>(),
-                    );
-                    if row_idx < self.row_semantic.len() {
-                        self.row_semantic[row_idx] = sem as u8;
-                    }
-                }
                 let mut row_dirty = true;
                 let _ = ffi::ghostty_render_state_row_get(
                     self.row_iter,
@@ -1205,7 +1199,6 @@ impl VtTerminal {
         }
         self.cells
             .resize((cols as usize) * (rows as usize), VtCell::default());
-        self.row_semantic.resize(rows as usize, 0);
         #[cfg(feature = "ghostty-ffi")]
         self.sync_render_state();
         self.dirty = true;
@@ -1225,7 +1218,11 @@ impl VtTerminal {
     }
 
     pub fn has_dirty_rows(&self) -> bool {
-        self.dirty
+        self.dirty || self.needs_sync
+    }
+
+    pub fn needs_sync(&self) -> bool {
+        self.needs_sync
     }
 
     pub fn clear_dirty_rows(&mut self) {
@@ -1557,44 +1554,6 @@ impl VtTerminal {
             }
             utf8.as_bytes().to_vec()
         }
-    }
-
-    /// Extracts the OSC 133 semantic command block (or contiguous non-empty lines if
-    /// no semantic prompt markers are present) around `row`.
-    pub fn get_command_block_at(&self, row: u16) -> String {
-        if row >= self.rows {
-            return String::new();
-        }
-        let has_osc133 = self.row_semantic.iter().any(|&s| s != 0);
-        let is_boundary = |r: u16| -> bool {
-            if has_osc133 {
-                self.row_semantic.get(r as usize).copied().unwrap_or(0) != 0
-            } else {
-                self.row_text(r).is_empty()
-            }
-        };
-        let mut start = row;
-        while start > 0 {
-            if is_boundary(start - 1) {
-                break;
-            }
-            start -= 1;
-        }
-        let mut end = row;
-        while end + 1 < self.rows {
-            if is_boundary(end + 1) {
-                break;
-            }
-            end += 1;
-        }
-        let mut lines = Vec::new();
-        for r in start..=end {
-            let line = self.row_text(r);
-            if !line.is_empty() {
-                lines.push(line);
-            }
-        }
-        lines.join("\n")
     }
 }
 

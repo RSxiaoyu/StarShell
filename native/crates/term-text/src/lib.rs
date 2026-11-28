@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight,
@@ -125,6 +126,10 @@ impl ShelfPacker {
 /// written since the last upload.
 pub type AtlasDirty<'a> = (&'a [u8], (u32, u32, u32, u32));
 
+type StyleKey = (u32, bool, bool);
+type RunCacheBucket = HashMap<Box<str>, Arc<[ShapedGlyph]>>;
+type RunCache = HashMap<StyleKey, RunCacheBucket>;
+
 /// Pure-Rust shaping and rasterization engine (`cosmic-text` = `rustybuzz` + `swash`).
 pub struct TextEngine {
     pub font_system: FontSystem,
@@ -140,8 +145,8 @@ pub struct TextEngine {
     pub atlas_reset_happened: bool,
     atlas_size: u32,
     rgba8_atlas_size: u32,
-    cache: HashMap<(u32, u32, bool, bool), Option<CachedGlyph>>,
-    run_cache: HashMap<(String, u32, bool, bool), Vec<ShapedGlyph>>,
+    run_cache: RunCache,
+    run_cache_count: usize,
 }
 
 impl TextEngine {
@@ -174,8 +179,8 @@ impl TextEngine {
             atlas_reset_happened: false,
             atlas_size,
             rgba8_atlas_size: rgba8_size,
-            cache: HashMap::new(),
             run_cache: HashMap::new(),
+            run_cache_count: 0,
         }
     }
 
@@ -191,8 +196,8 @@ impl TextEngine {
         self.rgba8_dirty = true;
         self.rgba8_dirty_rect = Some((0, 0, self.rgba8_atlas_size, self.rgba8_atlas_size));
 
-        self.cache.clear();
         self.run_cache.clear();
+        self.run_cache_count = 0;
         self.atlas_reset_happened = true;
     }
 
@@ -341,47 +346,6 @@ impl TextEngine {
         })
     }
 
-    /// Rasterizes a single `codepoint` at `font_px` on demand.
-    pub fn get_or_rasterize(
-        &mut self,
-        codepoint: u32,
-        font_px: f32,
-        bold: bool,
-        italic: bool,
-    ) -> Option<CachedGlyph> {
-        let ch = char::from_u32(codepoint)?;
-        if ch == ' ' || ch.is_control() {
-            return None;
-        }
-        let size_key = font_px.round() as u32;
-        if let Some(&cached) = self.cache.get(&(codepoint, size_key, bold, italic)) {
-            return cached;
-        }
-
-        let line_h = (font_px * 1.32).ceil();
-        let metrics = Metrics::new(font_px, line_h);
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        let mut s = [0u8; 4];
-        let text = ch.encode_utf8(&mut s);
-        let attrs = Attrs::new()
-            .family(Family::Name("JetBrains Mono"))
-            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if italic { Style::Italic } else { Style::Normal });
-        buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut self.font_system, false);
-
-        let mut result = None;
-        if let Some(run) = buffer.layout_runs().next()
-            && let Some(glyph) = run.glyphs.first()
-        {
-            let phys = glyph.physical((0.0, 0.0), 1.0);
-            result = self.rasterize_phys_glyph(phys.cache_key);
-        }
-
-        self.cache.insert((codepoint, size_key, bold, italic), result);
-        result
-    }
-
     /// Shapes a contiguous same-style text run (activating programming ligatures like `->`, `!==`, `>=`)
     /// and returns positioned glyphs relative to the start of the run.
     pub fn shape_run(
@@ -390,14 +354,14 @@ impl TextEngine {
         font_px: f32,
         bold: bool,
         italic: bool,
-    ) -> Vec<ShapedGlyph> {
+    ) -> Arc<[ShapedGlyph]> {
         if text.is_empty() {
-            return Vec::new();
+            return Arc::from([]);
         }
         let size_key = font_px.round() as u32;
-        let key = (text.to_string(), size_key, bold, italic);
-        if let Some(cached) = self.run_cache.get(&key) {
-            return cached.clone();
+        let style_key = (size_key, bold, italic);
+        if let Some(cached) = self.run_cache.get(&style_key).and_then(|m| m.get(text)) {
+            return Arc::clone(cached);
         }
 
         let line_h = (font_px * 1.32).ceil();
@@ -428,11 +392,16 @@ impl TextEngine {
             }
         }
 
-        if self.run_cache.len() > 4096 {
+        if self.run_cache_count > 4096 {
             self.run_cache.clear();
+            self.run_cache_count = 0;
         }
-        self.run_cache.insert(key, out.clone());
-        out
+        let arc: Arc<[ShapedGlyph]> = Arc::from(out);
+        let bucket = self.run_cache.entry(style_key).or_default();
+        if bucket.insert(text.into(), Arc::clone(&arc)).is_none() {
+            self.run_cache_count += 1;
+        }
+        arc
     }
 
     /// Returns the full `R8` atlas plus the dirty bounding box `(x, y, w, h)` since last upload.

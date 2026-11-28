@@ -1,7 +1,8 @@
 //! Dedicated Vulkan render loop, `eventfd` + `poll` multiplexer, and `FrameBuild` staging.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Once;
+use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use term_render_vk::{CellInstance, KittyDrawQuad, VkError, VkRenderer};
@@ -16,6 +17,40 @@ use crate::{
 
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 static RENDER_THREAD_ONCE: Once = Once::new();
+static RENDER_FLIGHT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+const MAX_PUMP_BYTES_PER_TAB: usize = 256 * 1024;
+
+struct RenderFlightGuard;
+
+impl RenderFlightGuard {
+    fn enter() -> Self {
+        if let Ok(mut in_flight) = RENDER_FLIGHT.0.lock() {
+            *in_flight = true;
+        }
+        Self
+    }
+}
+
+impl Drop for RenderFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = RENDER_FLIGHT.0.lock() {
+            *in_flight = false;
+            RENDER_FLIGHT.1.notify_all();
+        }
+    }
+}
+
+pub fn wait_render_flight_idle() {
+    if let Ok(mut in_flight) = RENDER_FLIGHT.0.lock() {
+        while *in_flight {
+            match RENDER_FLIGHT.1.wait(in_flight) {
+                Ok(guard) => in_flight = guard,
+                Err(poisoned) => in_flight = poisoned.into_inner(),
+            }
+        }
+    }
+}
 
 pub fn wake_render_thread() {
     let fd = WAKE_FD.load(Ordering::Acquire);
@@ -109,6 +144,8 @@ pub struct AppState {
     pub last_blink: Instant,
     pub pending_resize_until: Option<Instant>,
     pub force_render: bool,
+    pub surface_gen: u64,
+    pub known_kitty_images: HashMap<u32, (u64, u32, u32)>,
     pub last_error: Option<String>,
 }
 
@@ -143,7 +180,9 @@ impl AppState {
         }
     }
 
-    pub fn pump_all_tabs(&mut self) {
+    pub fn pump_all_tabs(&mut self) -> bool {
+        let mut has_more = false;
+        let mut normalized = Vec::with_capacity(4096 + 32);
         for idx in 0..self.tabs.len() {
             if self.tabs[idx].dead {
                 continue;
@@ -154,11 +193,17 @@ impl AppState {
                 let vt = &mut tab.vt;
                 let mut buf = [0u8; 4096];
                 let mut prev_cr = false;
+                let mut total_read = 0usize;
                 loop {
+                    if total_read >= MAX_PUMP_BYTES_PER_TAB {
+                        has_more = true;
+                        break;
+                    }
                     match driver.read_output(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let mut normalized = Vec::with_capacity(n + 32);
+                            total_read += n;
+                            normalized.clear();
                             for &b in &buf[..n] {
                                 if b == b'\n' && !prev_cr {
                                     normalized.push(b'\r');
@@ -183,6 +228,7 @@ impl AppState {
                 notify_event(EVENT_SESSION_CHANGED, &format!("session {tab_id} exited"));
             }
         }
+        has_more
     }
 
     pub fn reap_dead_tabs(&mut self) {
@@ -199,6 +245,9 @@ impl AppState {
     pub fn build_frame(&mut self, force: bool) -> Option<FrameBuild> {
         let extent = (self.width.max(1), self.height.max(1));
         let tab = &mut self.tabs[self.active_tab];
+        if tab.vt.needs_sync() {
+            tab.vt.sync_render_state();
+        }
         if !force && !tab.vt.has_dirty_rows() {
             return Some(FrameBuild::empty(extent));
         }
@@ -367,7 +416,7 @@ impl AppState {
                     let shaped = self.text.shape_run(&run_text, font_px, is_bold, is_italic);
                     let run_x_px = SIDE_PAD_PX + (start_col as f32) * self.cell_w_px;
                     let row_y_px = TOP_PAD_PX + (r as f32) * self.cell_h_px;
-                    for sg in shaped {
+                    for sg in shaped.iter() {
                         let gx_px = run_x_px + sg.x_px + sg.glyph.left as f32;
                         let gy_px =
                             row_y_px + self.baseline_y_px - sg.glyph.top as f32 - sg.y_offset_px;
@@ -403,6 +452,12 @@ impl AppState {
         }
 
         let placements = tab.vt.image_placements();
+        if placements.is_empty() {
+            self.known_kitty_images.clear();
+        } else {
+            let active_ids: HashSet<u32> = placements.iter().map(|p| p.image_id).collect();
+            self.known_kitty_images.retain(|id, _| active_ids.contains(id));
+        }
         let mut images: Vec<OwnedQuad> = Vec::with_capacity(placements.len());
         for p in &placements {
             if images
@@ -411,10 +466,19 @@ impl AppState {
             {
                 continue;
             }
-            let pixels = tab
-                .vt
-                .kitty_image_rgba(p.image_id)
-                .map(|px| (px.width, px.height, px.rgba));
+            let already_uploaded = self
+                .known_kitty_images
+                .get(&p.image_id)
+                .is_some_and(|&(img_gen, _, _)| img_gen == p.generation);
+            let pixels = if already_uploaded {
+                None
+            } else {
+                tab.vt.kitty_image_rgba(p.image_id).map(|px| {
+                    self.known_kitty_images
+                        .insert(p.image_id, (p.generation, px.width, px.height));
+                    (px.width, px.height, px.rgba)
+                })
+            };
             let x_px =
                 SIDE_PAD_PX + (p.viewport_col as f32) * self.cell_w_px + p.cell_offset_x as f32;
             let y_px =
@@ -492,7 +556,6 @@ impl AppState {
 }
 
 pub fn finish_mutation(state: &mut AppState, force: bool) -> bool {
-    state.pump_all_tabs();
     state.force_render |= force;
     state.renderer.is_some()
 }
@@ -620,7 +683,8 @@ fn render_thread_main() {
             unsafe { libc::read(fds[0].fd, (&mut buf as *mut u64).cast(), 8) };
         }
 
-        let (frame, renderer, allow_resize) = {
+        let _flight_guard = RenderFlightGuard::enter();
+        let (frame, renderer, allow_resize, captured_gen, more_pty) = {
             let Ok(mut guard) = STATE.lock() else {
                 log_message(
                     LOG_ERROR,
@@ -632,7 +696,7 @@ fn render_thread_main() {
                 drop(guard);
                 continue;
             };
-            state.pump_all_tabs();
+            let more_pty = state.pump_all_tabs();
             let mut force = std::mem::take(&mut state.force_render);
             if let Some(deadline) = state.pending_resize_until
                 && Instant::now() >= deadline
@@ -650,54 +714,76 @@ fn render_thread_main() {
                 force = true;
             }
             let allow_resize = state.pending_resize_until.is_none();
+            let captured_gen = state.surface_gen;
             let renderer = state.renderer.take();
             let frame = if renderer.is_some() {
                 state.build_frame(force)
             } else {
                 None
             };
-            (frame, renderer, allow_resize)
+            (frame, renderer, allow_resize, captured_gen, more_pty)
         };
 
-        if let (Some(mut renderer), Some(frame)) = (renderer, frame) {
-            let result = submit_frame(&mut renderer, &frame, allow_resize);
-            let mut need_retry = false;
-            let Ok(mut guard) = STATE.lock() else {
-                log_message(
-                    LOG_ERROR,
-                    "terminal state lock poisoned; render thread stopped",
-                );
-                break;
-            };
-            if let Some(state) = guard.as_mut() {
-                state.renderer = Some(renderer);
-                match result {
-                    Ok(rendered) => {
-                        state.apply_frame_result(rendered);
-                        if !rendered && !frame.empty {
-                            state.force_render = true;
-                            need_retry = true;
+        match (renderer, frame) {
+            (Some(mut renderer), Some(frame)) => {
+                let result = submit_frame(&mut renderer, &frame, allow_resize);
+                let mut need_retry = false;
+                let Ok(mut guard) = STATE.lock() else {
+                    log_message(
+                        LOG_ERROR,
+                        "terminal state lock poisoned; render thread stopped",
+                    );
+                    break;
+                };
+                if let Some(state) = guard.as_mut() {
+                    if state.surface_gen == captured_gen {
+                        state.renderer = Some(renderer);
+                        match result {
+                            Ok(rendered) => {
+                                state.apply_frame_result(rendered);
+                                if !rendered && !frame.empty {
+                                    state.force_render = true;
+                                    need_retry = true;
+                                }
+                            }
+                            Err(err) => {
+                                state.known_kitty_images.clear();
+                                let message = format!("renderer submit failed: {err}");
+                                shell_log!(LOG_ERROR, "{message}");
+                                notify_event(EVENT_RENDER_ERROR, &message);
+                                state.last_error = Some(message);
+                            }
+                        }
+                    } else {
+                        drop(renderer);
+                    }
+                    state.reap_dead_tabs();
+                } else {
+                    drop(renderer);
+                }
+                drop(guard);
+                drop(_flight_guard);
+                if need_retry || more_pty {
+                    wake_render_thread();
+                }
+            }
+            (renderer, _) => {
+                if let Ok(mut guard) = STATE.lock()
+                    && let Some(state) = guard.as_mut()
+                {
+                    if let Some(renderer) = renderer {
+                        if state.surface_gen == captured_gen {
+                            state.renderer = Some(renderer);
+                        } else {
+                            drop(renderer);
                         }
                     }
-                    Err(err) => {
-                        let message = format!("renderer submit failed: {err}");
-                        shell_log!(LOG_ERROR, "{message}");
-                        notify_event(EVENT_RENDER_ERROR, &message);
-                        state.last_error = Some(message);
-                    }
+                    state.reap_dead_tabs();
                 }
-                state.reap_dead_tabs();
-            }
-            drop(guard);
-            if need_retry {
-                wake_render_thread();
-            }
-        } else {
-            let Ok(mut guard) = STATE.lock() else {
-                break;
-            };
-            if let Some(state) = guard.as_mut() {
-                state.reap_dead_tabs();
+                drop(_flight_guard);
+                if more_pty {
+                    wake_render_thread();
+                }
             }
         }
     }

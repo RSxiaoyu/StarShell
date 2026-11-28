@@ -126,7 +126,7 @@ struct AtlasTexture {
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     sampler: vk::Sampler,
-    staging: AllocatedBuffer,
+    staging: [AllocatedBuffer; FRAMES_IN_FLIGHT],
 }
 
 /// Minimal Vulkan 1.1 2-Pass Instanced renderer bound to an `OHNativeWindow*`.
@@ -498,14 +498,32 @@ impl VkRenderer {
                 None,
             )?
         };
-        let staging = Self::create_buffer(
-            instance,
-            device,
-            physical_device,
-            (size * size * bpp) as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
+        let staging = [
+            Self::create_buffer(
+                instance,
+                device,
+                physical_device,
+                (size * size * bpp) as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?,
+            Self::create_buffer(
+                instance,
+                device,
+                physical_device,
+                (size * size * bpp) as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?,
+            Self::create_buffer(
+                instance,
+                device,
+                physical_device,
+                (size * size * bpp) as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?,
+        ];
         Ok(AtlasTexture {
             size,
             bpp,
@@ -1197,6 +1215,7 @@ impl VkRenderer {
         device: &ash::Device,
         cb: vk::CommandBuffer,
         atlas: &AtlasTexture,
+        frame_idx: usize,
         initialized: &mut bool,
         pixels: &[u8],
         dirty_rect: (u32, u32, u32, u32),
@@ -1211,7 +1230,8 @@ impl VkRenderer {
         {
             return Err(VkError::AtlasRegionTooLarge);
         }
-        let dst = atlas.staging.mapped;
+        let staging = &atlas.staging[frame_idx];
+        let dst = staging.mapped;
         for row in 0..rh {
             let src_row = (row * row_bytes) as usize;
             let dst_row = (row * row_stride_bytes) as usize;
@@ -1225,7 +1245,7 @@ impl VkRenderer {
         }
         unsafe {
             device.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
-                .memory(atlas.staging.memory)
+                .memory(staging.memory)
                 .offset(0)
                 .size(staging_bytes as u64)])?;
         }
@@ -1282,7 +1302,7 @@ impl VkRenderer {
         unsafe {
             device.cmd_copy_buffer_to_image(
                 cb,
-                atlas.staging.buffer,
+                staging.buffer,
                 atlas.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &region,
@@ -1477,6 +1497,7 @@ impl VkRenderer {
                     &self.device,
                     cb,
                     &self.atlas,
+                    idx,
                     &mut self.atlas_initialized,
                     pixels,
                     dirty_rect,
@@ -1487,6 +1508,7 @@ impl VkRenderer {
                     &self.device,
                     cb,
                     &self.rgba_atlas,
+                    idx,
                     &mut self.rgba_atlas_initialized,
                     pixels,
                     dirty_rect,
@@ -1741,17 +1763,21 @@ impl Drop for VkRenderer {
             self.device.destroy_buffer(self.instance_buffer.buffer, None);
             self.device.free_memory(self.instance_buffer.memory, None);
 
-            self.device.unmap_memory(self.atlas.staging.memory);
-            self.device.destroy_buffer(self.atlas.staging.buffer, None);
-            self.device.free_memory(self.atlas.staging.memory, None);
+            for buf in &self.atlas.staging {
+                self.device.unmap_memory(buf.memory);
+                self.device.destroy_buffer(buf.buffer, None);
+                self.device.free_memory(buf.memory, None);
+            }
             self.device.destroy_sampler(self.atlas.sampler, None);
             self.device.destroy_image_view(self.atlas.view, None);
             self.device.destroy_image(self.atlas.image, None);
             self.device.free_memory(self.atlas.memory, None);
 
-            self.device.unmap_memory(self.rgba_atlas.staging.memory);
-            self.device.destroy_buffer(self.rgba_atlas.staging.buffer, None);
-            self.device.free_memory(self.rgba_atlas.staging.memory, None);
+            for buf in &self.rgba_atlas.staging {
+                self.device.unmap_memory(buf.memory);
+                self.device.destroy_buffer(buf.buffer, None);
+                self.device.free_memory(buf.memory, None);
+            }
             self.device.destroy_sampler(self.rgba_atlas.sampler, None);
             self.device.destroy_image_view(self.rgba_atlas.view, None);
             self.device.destroy_image(self.rgba_atlas.image, None);
