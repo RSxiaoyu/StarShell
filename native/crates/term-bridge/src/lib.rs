@@ -215,9 +215,15 @@ pub fn write_input(data: String) -> Result<bool> {
             .driver
             .as_mut()
             .ok_or_else(|| bridge_error("active session has no shell process"))?;
-        driver
-            .write_input(data.as_bytes())
-            .map_err(|err| bridge_error(format!("write_input failed: {err}")))?;
+        if data == "\x03" {
+            driver
+                .send_signal(2)
+                .map_err(|err| bridge_error(format!("send_signal(2) failed: {err}")))?;
+        } else {
+            driver
+                .write_input(data.as_bytes())
+                .map_err(|err| bridge_error(format!("write_input failed: {err}")))?;
+        }
     }
     state.cursor_visible = true;
     state.last_blink = Instant::now();

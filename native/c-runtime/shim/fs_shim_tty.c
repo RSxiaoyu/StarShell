@@ -23,6 +23,22 @@ static struct termios g_glibc_termios = {
     .c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN,
 };
 
+static void sync_tty_flags(const struct termios *t) {
+    const char *tty_file = getenv("STARSHELL_TTY_FILE");
+    if (!tty_file || !*tty_file || !t) return;
+    uint32_t flags = 0;
+    if (t->c_lflag & ICANON) flags |= 1u;
+    if (t->c_lflag & ECHO)   flags |= 2u;
+    if (t->c_lflag & ISIG)   flags |= 4u;
+    if (t->c_iflag & ICRNL)  flags |= 8u;
+    int tfd = (int)syscall(SYS_openat, AT_FDCWD, tty_file,
+                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (tfd >= 0) {
+        (void)write(tfd, &flags, sizeof(flags));
+        close(tfd);
+    }
+}
+
 static void tty_fds_init(void) {
     if (g_tty_inited) return;
     g_tty_inited = 1;
@@ -187,7 +203,11 @@ __attribute__((visibility("default")))
 int tcsetattr(int fd, int optional_actions, const struct termios *termios_p) {
     (void)optional_actions;
     if (!termios_p) { errno = EFAULT; return -1; }
-    if (is_stdio_fd(fd)) { g_glibc_termios = *termios_p; return 0; }
+    if (is_stdio_fd(fd)) {
+        g_glibc_termios = *termios_p;
+        sync_tty_flags(&g_glibc_termios);
+        return 0;
+    }
     errno = ENOTTY;
     return -1;
 }
@@ -276,6 +296,7 @@ int ioctl(int fd, unsigned long req, ...) {
             return 0;
         } else if ((req == 0x5402 || req == 0x5403 || req == 0x5404) && arg) {
             memcpy(&g_glibc_termios, arg, 36);
+            sync_tty_flags(&g_glibc_termios);
             return 0;
         }
     }

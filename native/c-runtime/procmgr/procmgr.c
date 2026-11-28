@@ -208,6 +208,7 @@ struct starshell_session {
     uint16_t cols;
     uint16_t rows;
     char winsize_file[128];
+    char tty_file[140];
 };
 
 
@@ -295,6 +296,11 @@ static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
     setenv("COLUMNS", cols_buf, 1);
     setenv("LINES", rows_buf, 1);
     setenv("STARSHELL_WINSIZE_FILE", ws_file, 1);
+    {
+        char tty_file[PATH_MAX];
+        snprintf(tty_file, sizeof(tty_file), "%s.tty", ws_file);
+        setenv("STARSHELL_TTY_FILE", tty_file, 1);
+    }
     /* Enable the sandbox JIT toggle once for the whole guest process tree so
        V8 and other JIT runtimes never race on mprotect(PROT_EXEC). */
     syscall(SYS_prctl, 0x6a6974L, 0, 0, 0, 0);
@@ -310,6 +316,15 @@ static void make_winsize_file(const char *files_dir, char *out, size_t cap, uint
         uint16_t dims[2] = {cols, rows};
         (void)write(wfd, dims, sizeof(dims));
         close(wfd);
+    }
+    char tty_path[PATH_MAX];
+    snprintf(tty_path, sizeof(tty_path), "%s.tty", out);
+    int tfd = open(tty_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (tfd >= 0) {
+        /* Default cooked mode: ICANON(1) | ECHO(2) | ISIG(4) | ICRNL(8) */
+        uint32_t default_flags = 1u | 2u | 4u | 8u;
+        (void)write(tfd, &default_flags, sizeof(default_flags));
+        close(tfd);
     }
 }
 
@@ -333,6 +348,7 @@ static starshell_session_t *session_parent_adopt(int master_fd, pid_t pid, uint1
     sess->cols = cols;
     sess->rows = rows;
     snprintf(sess->winsize_file, sizeof(sess->winsize_file), "%s", ws_file);
+    snprintf(sess->tty_file, sizeof(sess->tty_file), "%s.tty", ws_file);
     return sess;
 }
 
@@ -479,34 +495,79 @@ ssize_t starshell_session_read(starshell_session_t *sess, uint8_t *buf, size_t c
     return n;
 }
 
+static uint32_t read_tty_flags(starshell_session_t *sess) {
+    uint32_t flags = 1u | 2u | 4u | 8u;
+    if (!sess || !sess->tty_file[0]) return flags;
+    int tfd = open(sess->tty_file, O_RDONLY | O_CLOEXEC);
+    if (tfd >= 0) {
+        uint32_t v = 0;
+        if (read(tfd, &v, sizeof(v)) == (ssize_t)sizeof(v)) {
+            flags = v;
+        }
+        close(tfd);
+    }
+    return flags;
+}
+
 ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, size_t len) {
     if (!sess || sess->master_fd < 0 || !buf) {
         return -1;
     }
+    uint32_t tty_flags = read_tty_flags(sess);
+    int isig = (tty_flags & 4u) != 0;
+    int icrnl = (tty_flags & 1u) != 0 && (tty_flags & 8u) != 0;
+
+    uint8_t stack_buf[256];
+    uint8_t *out_buf = (uint8_t *)buf;
+    size_t out_len = len;
+    uint8_t *heap_buf = NULL;
+    if (isig || icrnl) {
+        uint8_t *tmp = (len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(len);
+        if (tmp) {
+            if (len > sizeof(stack_buf)) heap_buf = tmp;
+            size_t j = 0;
+            for (size_t i = 0; i < len; i++) {
+                uint8_t b = buf[i];
+                if (isig && b == 0x03) {
+                    starshell_session_signal(sess, SIGINT);
+                    continue;
+                }
+                if (icrnl && b == '\r') {
+                    b = '\n';
+                }
+                tmp[j++] = b;
+            }
+            out_buf = tmp;
+            out_len = j;
+        }
+    }
+
     size_t written = 0;
-    while (written < len) {
-        ssize_t n = write(sess->master_fd, buf + written, len - written);
+    while (written < out_len) {
+        ssize_t n = write(sess->master_fd, out_buf + written, out_len - written);
         if (n > 0) {
             written += (size_t)n;
         } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
             continue;
         } else {
+            free(heap_buf);
             return -1;
         }
     }
-    return (ssize_t)written;
+    free(heap_buf);
+    return (ssize_t)len;
 }
 
-/* Deliver SIGWINCH to every process in the shell session (the sandbox has no real pty,
-   so kernel job-control signals never reach the foreground group). */
-static int winch_session(pid_t sid) {
+/* Deliver signal to every process in the shell session (because bash job control
+   puts foreground children like apt/dpkg in separate process groups). */
+static int signal_session(pid_t sid, int sig) {
     if (sid <= 0) return 0;
+    int delivered = 0;
+    if (kill(-sid, sig) == 0) delivered++;
     DIR *dir = opendir("/proc");
     if (!dir) {
-        kill(-sid, SIGWINCH);
-        return 1;
+        return delivered;
     }
-    int delivered = 0;
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
         if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
@@ -527,10 +588,16 @@ static int winch_session(pid_t sid) {
         if (session != (int)sid) continue;
         int pid = atoi(ent->d_name);
         if (pid <= 1 || pid == (int)getpid()) continue;
-        if (kill(pid, SIGWINCH) == 0) delivered++;
+        if (kill(pid, sig) == 0) delivered++;
     }
     closedir(dir);
     return delivered;
+}
+
+/* Deliver SIGWINCH to every process in the shell session (the sandbox has no real pty,
+   so kernel job-control signals never reach the foreground group). */
+static int winch_session(pid_t sid) {
+    return signal_session(sid, SIGWINCH);
 }
 
 int starshell_session_resize(starshell_session_t *sess, uint16_t cols, uint16_t rows) {
@@ -558,7 +625,7 @@ int starshell_session_signal(starshell_session_t *sess, int sig) {
     if (!sess || sess->child_pid <= 0) {
         return -EINVAL;
     }
-    return kill(-sess->child_pid, sig) == 0 ? 0 : -errno;
+    return signal_session(sess->child_pid, sig) > 0 ? 0 : -errno;
 }
 
 int starshell_session_fd(starshell_session_t *sess) {
@@ -616,6 +683,9 @@ void starshell_session_close(starshell_session_t *sess) {
     }
     if (sess->winsize_file[0]) {
         unlink(sess->winsize_file);
+    }
+    if (sess->tty_file[0]) {
+        unlink(sess->tty_file);
     }
     free(sess);
 }
