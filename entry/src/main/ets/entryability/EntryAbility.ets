@@ -17,7 +17,7 @@ import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.Ab
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { AppStorageV2, display, KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { AppStorageV2, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import termBridge from 'libterm_bridge.so';
 import { RuntimeShellState } from '../state/AppShellState';
@@ -29,6 +29,10 @@ const ABI_ARM64 = 'arm64-v8a';
 const ABI_X86_64 = 'x86_64';
 
 export default class EntryAbility extends UIAbility {
+  private mainWin: window.Window | undefined = undefined;
+  private avoidAreaCallback: (() => void) | undefined = undefined;
+  private keyboardHeightCallback: ((height: number) => void) | undefined = undefined;
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
@@ -54,8 +58,8 @@ export default class EntryAbility extends UIAbility {
     const versionPath = `${sysroot}/.starshell-rootfs-version`;
     let versionMatch = false;
     try {
-      if (fileIo.accessSync(versionPath)) {
-        versionMatch = fileIo.readTextSync(versionPath).trim() === ROOTFS_VERSION;
+      if (await fileIo.access(versionPath)) {
+        versionMatch = (await fileIo.readText(versionPath)).trim() === ROOTFS_VERSION;
       }
     } catch (_e) {
       versionMatch = false;
@@ -63,8 +67,8 @@ export default class EntryAbility extends UIAbility {
     if (!versionMatch) {
       const oldSysroot = `${filesDir}/sysroot.old-${Date.now()}`;
       try {
-        if (fileIo.accessSync(sysroot)) {
-          fileIo.renameSync(sysroot, oldSysroot);
+        if (await fileIo.access(sysroot)) {
+          await fileIo.rename(sysroot, oldSysroot);
           hilog.info(DOMAIN, 'testTag', 'moved old sysroot for rootfs upgrade -> %{public}s', ROOTFS_VERSION);
           fileIo.rmdir(oldSysroot).catch((err: Error) => {
             hilog.warn(DOMAIN, 'testTag', 'async rmdir old sysroot failed: %{public}s', JSON.stringify(err));
@@ -75,8 +79,8 @@ export default class EntryAbility extends UIAbility {
       }
       const archive = `${filesDir}/rootfs-${abi}.tar.gz`;
       try {
-        if (fileIo.accessSync(archive)) {
-          fileIo.unlinkSync(archive);
+        if (await fileIo.access(archive)) {
+          await fileIo.unlink(archive);
         }
       } catch (_e) {
         // Ignore if archive does not exist.
@@ -114,8 +118,8 @@ export default class EntryAbility extends UIAbility {
       const glibcDir = `${filesDir}/glibc-ohos`;
       const localeDir = `${sysroot}/usr/lib/locale/C.utf8`;
       for (const dir of [`${filesDir}/home`, `${filesDir}/tmp`, glibcDir, sysroot, `${sysroot}/bin`, `${sysroot}/usr`, `${sysroot}/usr/local`, `${sysroot}/usr/local/bin`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`, localeDir, `${sysroot}/tmp`, `${sysroot}/etc`, `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
-        if (!fileIo.accessSync(dir)) {
-          fileIo.mkdirSync(dir, true);
+        if (!(await fileIo.access(dir))) {
+          await fileIo.mkdir(dir, true);
         }
       }
       const rm = this.context.resourceManager;
@@ -123,26 +127,26 @@ export default class EntryAbility extends UIAbility {
       const buildTagPath = `${glibcDir}/.glibc-build`;
       let refreshGlibc = true;
       try {
-        if (fileIo.accessSync(buildTagPath)) {
-          const currentTag = fileIo.readTextSync(buildTagPath).trim();
+        if (await fileIo.access(buildTagPath)) {
+          const currentTag = (await fileIo.readText(buildTagPath)).trim();
           refreshGlibc = currentTag !== expectedTag;
         }
       } catch (err) {
         refreshGlibc = true;
       }
       const installRaw = async (rawPath: string, dest: string, force: boolean = false): Promise<void> => {
-        if (!force && fileIo.accessSync(dest)) {
+        if (!force && (await fileIo.access(dest))) {
           return;
         }
         const data = await rm.getRawFileContent(rawPath);
         const tmpDest = `${dest}.tmp`;
-        const fd = fileIo.openSync(tmpDest, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        const fd = await fileIo.open(tmpDest, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         try {
           await fileIo.write(fd.fd, data.buffer);
         } finally {
-          fileIo.closeSync(fd);
+          await fileIo.close(fd);
         }
-        fileIo.renameSync(tmpDest, dest);
+        await fileIo.rename(tmpDest, dest);
       };
       await installRaw('ssl/cacert.pem', `${sysroot}/etc/ssl/certs/ca-certificates.crt`, true);
       await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);
@@ -157,19 +161,19 @@ export default class EntryAbility extends UIAbility {
       }
       if (refreshGlibc) {
         const tagBytes = new util.TextEncoder().encodeInto(expectedTag);
-        const tagFd = fileIo.openSync(buildTagPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        const tagFd = await fileIo.open(buildTagPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         try {
           await fileIo.write(tagFd.fd, tagBytes.buffer);
         } finally {
-          fileIo.closeSync(tagFd);
+          await fileIo.close(tagFd);
         }
         hilog.info(DOMAIN, 'testTag', 'runtime build refreshed: %{public}s', expectedTag);
       }
       // Clean up legacy apt hold file so users can install/upgrade any package freely.
       const legacyHold = `${sysroot}/etc/apt/preferences.d/99starshell-hold`;
       try {
-        if (fileIo.accessSync(legacyHold)) {
-          fileIo.unlinkSync(legacyHold);
+        if (await fileIo.access(legacyHold)) {
+          await fileIo.unlink(legacyHold);
           hilog.info(DOMAIN, 'testTag', 'removed legacy 99starshell-hold');
         }
       } catch (_e) {
@@ -195,13 +199,13 @@ export default class EntryAbility extends UIAbility {
       const versionPath = `${sysroot}/.starshell-rootfs-version`;
       let versionMatch = false;
       try {
-        if (fileIo.accessSync(versionPath)) {
-          versionMatch = fileIo.readTextSync(versionPath).trim() === ROOTFS_VERSION;
+        if (await fileIo.access(versionPath)) {
+          versionMatch = (await fileIo.readText(versionPath)).trim() === ROOTFS_VERSION;
         }
       } catch (_e) {
         versionMatch = false;
       }
-      if (fileIo.accessSync(marker) && versionMatch) {
+      if ((await fileIo.access(marker)) && versionMatch) {
         hilog.info(DOMAIN, 'testTag', 'rootfs already staged (%{public}s)', ROOTFS_VERSION);
         this.runtimeState().rootfsStaged = true;
         return;
@@ -209,7 +213,7 @@ export default class EntryAbility extends UIAbility {
       const archive = `${filesDir}/rootfs-${abi}.tar.gz`;
       let needsCopy = true;
       try {
-        needsCopy = !versionMatch || fileIo.statSync(archive).size < 28000000;
+        needsCopy = !versionMatch || (await fileIo.stat(archive)).size < 28000000;
       } catch (err) {
         needsCopy = true;
       }
@@ -217,11 +221,11 @@ export default class EntryAbility extends UIAbility {
         await this.copyRootfsAsync('rootfs/ubuntu-base.tar.gz', archive);
         hilog.info(DOMAIN, 'testTag', 'rootfs archive copied');
       }
-      const verFd = fileIo.openSync(versionPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      const verFd = await fileIo.open(versionPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
       try {
         await fileIo.write(verFd.fd, new util.TextEncoder().encodeInto(`${ROOTFS_VERSION}\n`).buffer);
       } finally {
-        fileIo.closeSync(verFd);
+        await fileIo.close(verFd);
       }
       this.startRootfsStage(archive, sysroot);
     } catch (err) {
@@ -231,11 +235,11 @@ export default class EntryAbility extends UIAbility {
 
   private async copyRootfsAsync(rawPath: string, archive: string): Promise<void> {
     const bytes = await this.context.resourceManager.getRawFileContent(rawPath);
-    const fd = fileIo.openSync(archive, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+    const fd = await fileIo.open(archive, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
     try {
       await fileIo.write(fd.fd, bytes.buffer);
     } finally {
-      fileIo.closeSync(fd);
+      await fileIo.close(fd);
     }
   }
 
@@ -250,15 +254,23 @@ export default class EntryAbility extends UIAbility {
    *  and key bar never render underneath the system bars. */
   private applySafeArea(win: window.Window): void {
     try {
-      const density = display.getDefaultDisplaySync().densityPixels;
+      const uiContext = win.getUIContext();
       const system = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const navigation = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-      const top = Math.ceil(system.topRect.height / density);
-      const bottom = Math.ceil(Math.max(navigation.bottomRect.height, system.bottomRect.height) / density);
+      const cutout = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
+      const top = Math.ceil(uiContext.px2vp(Math.max(system.topRect.height, cutout.topRect.height)));
+      const bottom = Math.ceil(uiContext.px2vp(
+        Math.max(navigation.bottomRect.height, system.bottomRect.height, cutout.bottomRect.height)
+      ));
+      const left = Math.ceil(uiContext.px2vp(Math.max(system.leftRect.width, cutout.leftRect.width)));
+      const right = Math.ceil(uiContext.px2vp(Math.max(system.rightRect.width, cutout.rightRect.width)));
       const rt = this.runtimeState();
       rt.safeTop = top;
       rt.safeBottom = bottom;
-      hilog.info(DOMAIN, 'testTag', 'safe area top=%{public}d bottom=%{public}d', top, bottom);
+      rt.safeLeft = left;
+      rt.safeRight = right;
+      hilog.info(DOMAIN, 'testTag', 'safe area top=%{public}d bottom=%{public}d left=%{public}d right=%{public}d',
+        top, bottom, left, right);
     } catch (err) {
       hilog.warn(DOMAIN, 'testTag', 'applySafeArea failed: %{public}s', JSON.stringify(err));
     }
@@ -279,6 +291,7 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       windowStage.getMainWindow().then((win) => {
+        this.mainWin = win;
         win.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
         win.setWindowLayoutFullScreen(true);
         win.setWindowSystemBarProperties({
@@ -288,17 +301,20 @@ export default class EntryAbility extends UIAbility {
           navigationBarContentColor: '#E5E9F0'
         });
         this.applySafeArea(win);
-        win.on('avoidAreaChange', () => {
+        this.avoidAreaCallback = () => {
           this.applySafeArea(win);
-        });
-        win.on('keyboardHeightChange', (height: number) => {
+        };
+        this.keyboardHeightCallback = (height: number) => {
           const visible = height > 0;
           const rt = this.runtimeState();
           if (rt.keyboardVisible !== visible) {
             rt.keyboardVisible = visible;
           }
-        });
-
+        };
+        win.on('avoidAreaChange', this.avoidAreaCallback);
+        win.on('keyboardHeightChange', this.keyboardHeightCallback);
+      }).catch((err: Error) => {
+        hilog.warn(DOMAIN, 'testTag', 'getMainWindow failed: %{public}s', JSON.stringify(err));
       });
       hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
     });
@@ -306,6 +322,21 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     // Main window is destroyed, release UI related resources
+    if (this.mainWin !== undefined) {
+      try {
+        if (this.avoidAreaCallback !== undefined) {
+          this.mainWin.off('avoidAreaChange', this.avoidAreaCallback);
+        }
+        if (this.keyboardHeightCallback !== undefined) {
+          this.mainWin.off('keyboardHeightChange', this.keyboardHeightCallback);
+        }
+      } catch (_e) {
+        // Window may already be destroyed.
+      }
+      this.mainWin = undefined;
+      this.avoidAreaCallback = undefined;
+      this.keyboardHeightCallback = undefined;
+    }
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageDestroy');
   }
 

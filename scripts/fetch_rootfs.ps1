@@ -7,12 +7,12 @@ $root = Split-Path $PSScriptRoot -Parent
 
 $assets = @{
     'arm64' = @{
-        Url  = 'https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-arm64.tar.gz'
+        Url  = 'https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-arm64.tar.gz'
         Sha  = '7b2dced6dd56ad5e4a813fa25c8de307b655fdabc6ea9213175a92c48dabb048'
         Dest = 'entry\src\main\resources\rawfile\rootfs\ubuntu-base.tar.gz'
     }
     'x86_64' = @{
-        Url  = 'https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-amd64.tar.gz'
+        Url  = 'https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-amd64.tar.gz'
         Sha  = '6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9'
         Dest = 'entry\src\main\resources\rawfile\rootfs-x86_64\ubuntu-base.tar.gz'
     }

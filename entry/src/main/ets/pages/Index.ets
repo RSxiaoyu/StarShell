@@ -35,6 +35,11 @@ struct Index {
   private imeClient: ImeClient | undefined = undefined;
   private panAccumY: number = 0;
   private panFlingTimer: number = -1;
+  private startupCheckTimer: number = -1;
+  private cachedCellHeight: number = 45;
+  private cachedDensity: number = 2.5;
+  private boundWindow: window.Window | undefined = undefined;
+  private windowEventCallback: ((event: window.WindowEventType) => void) | undefined = undefined;
   private lastPinchMs: number = 0;
   private pinchStartScale: number = 1.0;
   private lastTabsSignature: string = '';
@@ -71,9 +76,28 @@ struct Index {
       this.useSentinel = true;
     }
     this.bindWindowFocus();
-    setTimeout(() => {
+    this.startupCheckTimer = setTimeout(() => {
+      this.startupCheckTimer = -1;
       this.checkBridgeStatus();
     }, 1500);
+  }
+
+  aboutToDisappear(): void {
+    this.stopPanFling();
+    if (this.startupCheckTimer !== -1) {
+      clearTimeout(this.startupCheckTimer);
+      this.startupCheckTimer = -1;
+    }
+    if (this.boundWindow !== undefined && this.windowEventCallback !== undefined) {
+      try {
+        this.boundWindow.off('windowEvent', this.windowEventCallback);
+      } catch (_e) {
+        // Window may already be destroyed.
+      }
+      this.boundWindow = undefined;
+      this.windowEventCallback = undefined;
+    }
+    this.imeClient?.detach();
   }
 
   onPageShow(): void {
@@ -227,7 +251,7 @@ struct Index {
         return;
       }
       const win: window.Window = await window.getLastWindow(host);
-      win.on('windowEvent', (event: window.WindowEventType) => {
+      const onWindowEvent = (event: window.WindowEventType) => {
         const active = event !== window.WindowEventType.WINDOW_INACTIVE
           && event !== window.WindowEventType.WINDOW_HIDDEN;
         try {
@@ -238,9 +262,25 @@ struct Index {
         if (!active) {
           this.imeClient?.hideKeyboard();
         }
-      });
+      };
+      this.boundWindow = win;
+      this.windowEventCallback = onWindowEvent;
+      win.on('windowEvent', onWindowEvent);
     } catch (err) {
       // Window focus binding is best effort.
+    }
+  }
+
+  private refreshGestureMetrics(): void {
+    try {
+      this.cachedCellHeight = Math.max(20, termBridge.getCellHeight());
+    } catch (_e) {
+      this.cachedCellHeight = 45;
+    }
+    try {
+      this.cachedDensity = Math.max(0.5, this.getUIContext().vp2px(1));
+    } catch (_e) {
+      this.cachedDensity = 2.5;
     }
   }
 
@@ -602,6 +642,14 @@ struct Index {
           .focusable(true)
           .defaultFocus(true)
           .onKeyEvent((event: KeyEvent): boolean => this.handlePhysicalKey(event))
+          .onAxisEvent((event: AxisEvent) => {
+            if (event.action === AxisAction.UPDATE) {
+              const vertical = event.getVerticalAxisValue();
+              if (vertical !== 0) {
+                this.scrollTerminal(vertical > 0 ? -3 : 3);
+              }
+            }
+          })
           .gesture(
             GestureGroup(GestureMode.Exclusive,
               PinchGesture({ fingers: 2, distance: 1 })
@@ -633,6 +681,7 @@ struct Index {
               PanGesture({ direction: PanDirection.All, distance: 4, fingers: 1 })
                 .onActionStart(() => {
                   this.stopPanFling();
+                  this.refreshGestureMetrics();
                   this.panAccumY = 0;
                 })
                 .onActionUpdate((event: GestureEvent) => {
@@ -640,18 +689,8 @@ struct Index {
                     this.extendSelection(event);
                     return;
                   }
-                  let cellHeight = 45;
-                  try {
-                    cellHeight = Math.max(20, termBridge.getCellHeight());
-                  } catch (err) {
-                    cellHeight = 45;
-                  }
-                  let offsetPx = event.offsetY * 2.5;
-                  try {
-                    offsetPx = this.getUIContext().vp2px(event.offsetY);
-                  } catch (err) {
-                    offsetPx = event.offsetY * 2.5;
-                  }
+                  const cellHeight = this.cachedCellHeight;
+                  const offsetPx = event.offsetY * this.cachedDensity;
                   const delta = offsetPx - this.panAccumY;
                   const rows = Math.trunc(delta / cellHeight);
                   if (rows !== 0) {
@@ -663,21 +702,11 @@ struct Index {
                   if (this.selecting) {
                     return;
                   }
-                  let velocityPx = event.velocityY * 2.5;
-                  try {
-                    velocityPx = this.getUIContext().vp2px(event.velocityY);
-                  } catch (err) {
-                    velocityPx = event.velocityY * 2.5;
-                  }
+                  let velocityPx = event.velocityY * this.cachedDensity;
                   if (Math.abs(velocityPx) < 180) {
                     return;
                   }
-                  let cellHeight = 45;
-                  try {
-                    cellHeight = Math.max(20, termBridge.getCellHeight());
-                  } catch (err) {
-                    cellHeight = 45;
-                  }
+                  const cellHeight = this.cachedCellHeight;
                   let carryPx = 0;
                   this.stopPanFling();
                   this.panFlingTimer = setInterval(() => {
@@ -822,7 +851,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .padding({ top: this.runtime.safeTop })
+    .padding({ top: this.runtime.safeTop, left: this.runtime.safeLeft, right: this.runtime.safeRight })
     .backgroundColor('#000000')
     .bindSheet(this.showSettings!!, this.SettingsSheetBuilder(), {
       height: 360,

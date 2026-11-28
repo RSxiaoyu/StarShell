@@ -26,7 +26,8 @@
 # External reference checkouts (not build dependencies)
 /reference/
 
-# Local experiments / captures
+# Local experiments / captures / agent config
+/.agents/
 /1/
 /ss_*.png
 /verify_*.png
