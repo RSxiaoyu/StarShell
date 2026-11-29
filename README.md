@@ -52,6 +52,13 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
   → tcgetattr/tcsetattr/isatty` 全 0/1，且规范读被无 `SA_RESTART` 的 SIGALRM 打断时返回
   `-1/EINTR`（不再 poll 重试吞信号）。真机验证输出 `VPty_DUP ... isatty=1/0`、
   `EINTR_READ rc=-1 errno=4`。
+- 渲染并发重构：`TextEngine` 与字形/图集缓存移出全局 `STATE`，由渲染线程独占；UI 只读缓存
+  的 `cell_w/h/baseline`。每帧在短锁内抓取 VT 快照与每行 revision，锁外只对变更行整形；
+  `term-render-vk::RowInstanceCache` 按行缓存 bg/glyph/color 实例，支持命中、局部脏行、
+  atlas reset/布局变更全量失效（3 个单测）。光标改为独立叠加实例，闪烁不再触发全屏重排。
+  `TabSession.driver` 改为 `Option<Box<dyn SessionDriver>>`，`raw_fd()` 收进 trait。
+- 真机渲染验收：`seq 1 50000 | tail`、`===`/`-> !==`、设置页字体 60%→135% 切换均无残影/
+  花屏/崩溃；`e2e_journey.sh` 全绿，最终干净 HAP `Smoke: PASS`。
 - 新增 `scripts/e2e_journey.sh`（merged 软链、stty erase、dpkg configure、自建 .deb 安装/卸载）
   并随 HAP 安装到 `/usr/local/bin`；真机软链接/包管理/交互/渲染/OSC52/后台保活验收全绿。
 - 运行时去包特化 / 单层化：`fs_shim_exec.c` 删除 21 项工具白名单与 dpkg 清树逻辑；procmgr
@@ -63,7 +70,7 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
   OSC 52 与后台长时任务无回退。已知限制：静态链接程序绕过 gate（静态 `ldconfig` 会看到宿主
   `/lib`、`/etc`，`ldconfig -N` 正常）；清空应用数据后基础 rootfs 不含 gcc/python3/node/git，
   需按需 apt 安装。
-- 仍在收敛：真增量帧 / 拆锁、recovery 内置二进制的可复现重建；真机回归还缺 IME 提交、
+- 仍在收敛：recovery 内置二进制的可复现重建；真机回归还缺 IME 提交、
   大段粘贴压测、旋转/分屏 resize、x86_64 模拟器整链路（物理键盘需真实蓝牙/USB 键盘验证）。
 - 本仓库不包含 release 签名材料（`.sign/` 已从 git 移出）；`devecocli build --build-mode release`
   可产出 `buildMode=release` 的 HAP（本地仍用调试证书签名）。`scripts/build_hap_release.ps1`
