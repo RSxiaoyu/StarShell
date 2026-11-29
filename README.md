@@ -44,8 +44,14 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
   getpeername/accept` 地址重映射；`openat2` NULL→`-EFAULT`；`close_range` 关闭 fd 前触发
   vpty close hook；mount/handle/新 mount API 明确 `-EPERM/-ENOSYS`；merged 折叠改为布局感知，
   与 sidecar 单一表示共存。
-- 渲染长行网格修复：shaped run 内按字形 delta 量化为整数列，`x = 列号 * cell_w_px`，
-  长路径/URL 不再出现 `ba se-files`/`Us rMerge` 幽灵空格。
+- 渲染长行网格修复：glyph 列号改由 `cosmic-text` 原生 `LayoutGlyph.start`（cluster 首字节）
+  推导，不再用浮点 advance 取整；连字 `===`/`->!==` 与 300 字符 ASCII run 均严格落在
+  整数格。`term-text` 新增真实 `JetBrainsMono-Regular.ttf` 单测（`ligature_clusters_anchor_to_native_start`、
+  `long_ascii_run_never_skips_a_cell`），真机截图 `root@localhost:~# ===` / `-> !==` 不再左移压字。
+- vpty 改按底层 socketpair `(st_dev, st_ino)` 识别 master/slave，天然覆盖 `dup/dup2/dup3/F_DUPFD_CLOEXEC` 与任意高 fd；`scripts/vpty_dup_test.c` 复现 `openpty → F_DUPFD_CLOEXEC(61)
+  → tcgetattr/tcsetattr/isatty` 全 0/1，且规范读被无 `SA_RESTART` 的 SIGALRM 打断时返回
+  `-1/EINTR`（不再 poll 重试吞信号）。真机验证输出 `VPty_DUP ... isatty=1/0`、
+  `EINTR_READ rc=-1 errno=4`。
 - 新增 `scripts/e2e_journey.sh`（merged 软链、stty erase、dpkg configure、自建 .deb 安装/卸载）
   并随 HAP 安装到 `/usr/local/bin`；真机软链接/包管理/交互/渲染/OSC52/后台保活验收全绿。
 - 运行时去包特化 / 单层化：`fs_shim_exec.c` 删除 21 项工具白名单与 dpkg 清树逻辑；procmgr
