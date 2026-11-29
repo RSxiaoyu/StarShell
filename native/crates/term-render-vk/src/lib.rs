@@ -52,6 +52,114 @@ pub struct CellInstance {
     pub _pad: u32,
 }
 
+
+/// Per-row instance cache used by the renderer to avoid re-shaping clean rows.
+///
+/// Geometry is already in NDC, so a cached row is valid as long as its source
+/// row revision, the grid layout epoch and the font/atlas epoch are unchanged.
+/// The render thread owns this cache; it never lives behind the UI state lock.
+#[derive(Default)]
+pub struct RowInstanceCache {
+    rows: usize,
+    layout_epoch: u64,
+    row_epochs: Vec<Option<u64>>,
+    bg: Vec<Vec<CellInstance>>,
+    glyph: Vec<Vec<CellInstance>>,
+    color_glyph: Vec<Vec<CellInstance>>,
+}
+
+impl RowInstanceCache {
+    pub fn new(rows: usize, layout_epoch: u64) -> Self {
+        Self {
+            rows,
+            layout_epoch,
+            row_epochs: vec![None; rows],
+            bg: vec![Vec::new(); rows],
+            glyph: vec![Vec::new(); rows],
+            color_glyph: vec![Vec::new(); rows],
+        }
+    }
+
+    /// Resets the cache when the grid or layout epoch changed. Returns true when
+    /// every row must be rebuilt.
+    pub fn ensure_layout(&mut self, rows: usize, layout_epoch: u64) -> bool {
+        if self.rows == rows && self.layout_epoch == layout_epoch {
+            return false;
+        }
+        self.rows = rows;
+        self.layout_epoch = layout_epoch;
+        self.row_epochs.clear();
+        self.row_epochs.resize(rows, None);
+        self.bg.clear();
+        self.bg.resize_with(rows, Vec::new);
+        self.glyph.clear();
+        self.glyph.resize_with(rows, Vec::new);
+        self.color_glyph.clear();
+        self.color_glyph.resize_with(rows, Vec::new);
+        true
+    }
+
+    pub fn layout_epoch(&self) -> u64 {
+        self.layout_epoch
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn row_is_cached(&self, row: usize, revision: u64) -> bool {
+        self.row_epochs.get(row).copied().flatten() == Some(revision)
+    }
+
+    pub fn set_row(
+        &mut self,
+        row: usize,
+        revision: u64,
+        bg: Vec<CellInstance>,
+        glyph: Vec<CellInstance>,
+        color_glyph: Vec<CellInstance>,
+    ) {
+        if row >= self.rows {
+            return;
+        }
+        self.row_epochs[row] = Some(revision);
+        self.bg[row] = bg;
+        self.glyph[row] = glyph;
+        self.color_glyph[row] = color_glyph;
+    }
+
+    /// Invalidates every row, e.g. after an atlas reset or a font-metric change.
+    pub fn invalidate_all(&mut self) {
+        self.row_epochs.fill(None);
+        for row in &mut self.bg {
+            row.clear();
+        }
+        for row in &mut self.glyph {
+            row.clear();
+        }
+        for row in &mut self.color_glyph {
+            row.clear();
+        }
+    }
+
+    /// Appends the cached rows in row-major order into flat GPU instance buffers.
+    pub fn append_to(
+        &self,
+        bg: &mut Vec<CellInstance>,
+        glyph: &mut Vec<CellInstance>,
+        color_glyph: &mut Vec<CellInstance>,
+    ) {
+        for row in 0..self.rows {
+            bg.extend_from_slice(&self.bg[row]);
+            glyph.extend_from_slice(&self.glyph[row]);
+            color_glyph.extend_from_slice(&self.color_glyph[row]);
+        }
+    }
+
+    pub fn cached_row_count(&self) -> usize {
+        self.row_epochs.iter().filter(|epoch| epoch.is_some()).count()
+    }
+}
 /// Dirty atlas region: full R8 buffer plus the (x, y, w, h) bounding box to upload.
 pub type AtlasUpdate<'a> = (&'a [u8], (u32, u32, u32, u32));
 
@@ -2080,6 +2188,53 @@ impl Drop for VkRenderer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn row_cache_hits_clean_rows_and_rebuilds_only_dirty_rows() {
+        let mut cache = RowInstanceCache::new(3, 1);
+        let inst = CellInstance::default();
+        cache.set_row(0, 10, vec![inst], vec![inst], vec![]);
+        cache.set_row(1, 10, vec![inst], vec![inst], vec![]);
+        cache.set_row(2, 10, vec![inst], vec![], vec![]);
+        assert!(cache.row_is_cached(0, 10));
+        assert!(cache.row_is_cached(1, 10));
+        assert!(cache.row_is_cached(2, 10));
+        assert!(!cache.row_is_cached(0, 11));
+        // Only the changed row is re-shaped; the other two revisions stay valid.
+        cache.set_row(1, 11, vec![inst, inst], vec![inst], vec![]);
+        assert!(cache.row_is_cached(0, 10));
+        assert!(cache.row_is_cached(1, 11));
+        assert!(cache.row_is_cached(2, 10));
+        let mut bg = Vec::new();
+        let mut glyph = Vec::new();
+        let mut color = Vec::new();
+        cache.append_to(&mut bg, &mut glyph, &mut color);
+        assert_eq!(bg.len(), 4);
+        assert_eq!(glyph.len(), 2);
+        assert!(color.is_empty());
+    }
+
+    #[test]
+    fn row_cache_invalidates_all_after_atlas_reset() {
+        let mut cache = RowInstanceCache::new(2, 1);
+        let inst = CellInstance::default();
+        cache.set_row(0, 7, vec![inst], vec![inst], vec![]);
+        cache.set_row(1, 7, vec![inst], vec![inst], vec![]);
+        assert_eq!(cache.cached_row_count(), 2);
+        cache.invalidate_all();
+        assert_eq!(cache.cached_row_count(), 0);
+        assert!(!cache.row_is_cached(0, 7));
+        assert!(!cache.row_is_cached(1, 7));
+    }
+
+    #[test]
+    fn row_cache_layout_epoch_change_invalidates_everything() {
+        let mut cache = RowInstanceCache::new(2, 3);
+        cache.set_row(0, 1, vec![CellInstance::default()], vec![], vec![]);
+        assert!(!cache.ensure_layout(2, 3));
+        assert!(cache.ensure_layout(4, 4));
+        assert_eq!(cache.rows(), 4);
+        assert_eq!(cache.cached_row_count(), 0);
+    }
     #[test]
     fn cell_instance_layout_matches_shader_stride() {
         assert_eq!(core::mem::size_of::<CellInstance>(), 48);

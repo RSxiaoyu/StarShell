@@ -572,6 +572,9 @@ pub struct VtTerminal {
     #[cfg(not(feature = "ghostty-ffi"))]
     cursor_row: u16,
     cells: Vec<VtCell>,
+    /// Monotonic per-row revision, bumped whenever visible row content changes.
+    /// Render caches compare this instead of re-shaping the whole screen.
+    row_revisions: Vec<u64>,
     dirty: bool,
     needs_sync: bool,
     #[cfg(feature = "ghostty-ffi")]
@@ -820,6 +823,7 @@ impl VtTerminal {
             #[cfg(not(feature = "ghostty-ffi"))]
             cursor_row: 0,
             cells: vec![VtCell::default(); len],
+            row_revisions: vec![0; rows as usize],
             dirty: true,
             needs_sync: false,
             #[cfg(feature = "ghostty-ffi")]
@@ -1420,6 +1424,8 @@ impl VtTerminal {
                     };
                     col_idx += 1;
                 }
+                self.row_revisions[row_idx] =
+                    self.row_revisions[row_idx].wrapping_add(1);
                 row_idx += 1;
             }
             if let Some((nx, ny)) = cur_pos
@@ -1467,6 +1473,8 @@ impl VtTerminal {
         }
         self.cells
             .resize((cols as usize) * (rows as usize), VtCell::default());
+        self.row_revisions.clear();
+        self.row_revisions.resize(rows as usize, 0);
         #[cfg(feature = "ghostty-ffi")]
         self.sync_render_state();
         self.dirty = true;
@@ -1483,6 +1491,11 @@ impl VtTerminal {
 
     pub fn cells(&self) -> &[VtCell] {
         &self.cells
+    }
+
+    /// Per-row content revision used by the renderer's row-level instance cache.
+    pub fn row_revisions(&self) -> &[u64] {
+        &self.row_revisions
     }
 
     pub fn has_dirty_rows(&self) -> bool {
