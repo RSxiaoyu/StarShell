@@ -50,6 +50,10 @@ pub trait SessionDriver: Send {
     fn flush_pending(&mut self) -> Result<(), TransportError> {
         Ok(())
     }
+    /// Pollable descriptor for the render loop, when the backend has a local fd.
+    fn raw_fd(&self) -> Option<i32> {
+        None
+    }
 }
 
 #[cfg(feature = "softpty")]
@@ -244,6 +248,10 @@ impl SoftPtyDriver {
 
 #[cfg(feature = "softpty")]
 impl SessionDriver for SoftPtyDriver {
+    fn raw_fd(&self) -> Option<i32> {
+        SoftPtyDriver::raw_fd(self)
+    }
+
     fn write_input(&mut self, data: &[u8]) -> Result<usize, TransportError> {
         self.write_bytes(data)
     }
