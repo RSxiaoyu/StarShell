@@ -65,155 +65,6 @@ static const char *starshell_sysroot_dir(void) {
     return NULL;
 }
 
-static void ensure_sysroot_applets(const char *files_dir, const char *sysroot_dir) {
-    char home_dir[PATH_MAX];
-    char tmp_dir[PATH_MAX];
-    char bin_dir[PATH_MAX];
-    char usr_dir[PATH_MAX];
-    char usr_bin[PATH_MAX];
-    char sys_tmp[PATH_MAX];
-    char etc_dir[PATH_MAX];
-    snprintf(home_dir, sizeof(home_dir), "%s/home", files_dir);
-    snprintf(tmp_dir, sizeof(tmp_dir), "%s/tmp", files_dir);
-    snprintf(bin_dir, sizeof(bin_dir), "%s/bin", sysroot_dir);
-    snprintf(usr_dir, sizeof(usr_dir), "%s/usr", sysroot_dir);
-    snprintf(usr_bin, sizeof(usr_bin), "%s/usr/bin", sysroot_dir);
-    snprintf(sys_tmp, sizeof(sys_tmp), "%s/tmp", sysroot_dir);
-    snprintf(etc_dir, sizeof(etc_dir), "%s/etc", sysroot_dir);
-
-    mkdir(home_dir, 0700);
-    chmod(home_dir, 0700);
-    mkdir(tmp_dir, 0700);
-    chmod(tmp_dir, 0700);
-    mkdir(sysroot_dir, 0755);
-    mkdir(bin_dir, 0755);
-    mkdir(usr_dir, 0755);
-    mkdir(usr_bin, 0755);
-    mkdir(sys_tmp, 0777);
-    mkdir(etc_dir, 0755);
-    {
-        /* apt/dpkg expect these state directories to exist (normally created by postinst). */
-        static const char *const subdirs[] = {
-            "var",
-            "var/lib",
-            "var/lib/apt",
-            "var/lib/apt/lists",
-            "var/lib/apt/lists/partial",
-            "var/cache",
-            "var/cache/apt",
-            "var/cache/apt/archives",
-            "var/cache/apt/archives/partial",
-            "var/lib/dpkg",
-            "var/lib/dpkg/updates",
-            "var/log",
-            "var/log/apt",
-            "var/tmp",
-            NULL,
-        };
-        char dir_buf[PATH_MAX];
-        for (int i = 0; subdirs[i]; i++) {
-            snprintf(dir_buf, sizeof(dir_buf), "%s/%s", sysroot_dir, subdirs[i]);
-            mkdir(dir_buf, 0755);
-        }
-    }
-    {
-        char cfg_path[PATH_MAX];
-        snprintf(cfg_path, sizeof(cfg_path), "%s/etc/resolv.conf", sysroot_dir);
-        if (access(cfg_path, R_OK) != 0) {
-            int rfd = open(cfg_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (rfd >= 0) {
-                dprintf(rfd, "nameserver 223.5.5.5\nnameserver 8.8.8.8\n");
-                close(rfd);
-            }
-        }
-        snprintf(cfg_path, sizeof(cfg_path), "%s/etc/hosts", sysroot_dir);
-        if (access(cfg_path, R_OK) != 0) {
-            int hfd = open(cfg_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (hfd >= 0) {
-                dprintf(hfd, "127.0.0.1 localhost\n::1 localhost\n");
-                close(hfd);
-            }
-        }
-        snprintf(cfg_path, sizeof(cfg_path), "%s/etc/npmrc", sysroot_dir);
-        if (access(cfg_path, R_OK) != 0) {
-            int nfd = open(cfg_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (nfd >= 0) {
-                dprintf(nfd, "foreground-scripts=true\n");
-                close(nfd);
-            }
-        }
-        {
-            char sbin_dir[PATH_MAX];
-            snprintf(sbin_dir, sizeof(sbin_dir), "%s/usr/sbin", sysroot_dir);
-            mkdir(sbin_dir, 0755);
-            snprintf(cfg_path, sizeof(cfg_path), "%s/usr/sbin/policy-rc.d", sysroot_dir);
-            if (access(cfg_path, X_OK) != 0) {
-                int pfd = open(cfg_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
-                if (pfd >= 0) {
-                    dprintf(pfd, "#!/bin/sh\nexit 101\n");
-                    close(pfd);
-                }
-                chmod(cfg_path, 0755);
-            }
-        }
-        char bashrc_path[PATH_MAX];
-        snprintf(bashrc_path, sizeof(bashrc_path), "%s/home/.bashrc", files_dir);
-        int need_osc133 = 1;
-        int bfd_r = open(bashrc_path, O_RDONLY | O_CLOEXEC);
-        if (bfd_r >= 0) {
-            char rbuf[4096];
-            ssize_t rn = read(bfd_r, rbuf, sizeof(rbuf) - 1);
-            close(bfd_r);
-            if (rn > 0) {
-                rbuf[rn] = '\0';
-                if (strstr(rbuf, "133;A") != NULL) {
-                    need_osc133 = 0;
-                }
-            }
-        }
-        if (need_osc133) {
-            int bfd_w = open(bashrc_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-            if (bfd_w >= 0) {
-                dprintf(bfd_w,
-                        "\n# StarShell OSC 133 semantic prompt integration\n"
-                        "__starshell_osc133_precmd() {\n"
-                        "  printf '\\033]133;D;%%d\\007\\033]133;A\\007' \"$?\"\n"
-                        "}\n"
-                        "if [[ \"${PROMPT_COMMAND:-}\" != *\"__starshell_osc133_precmd\"* ]]; then\n"
-                        "  PROMPT_COMMAND=\"__starshell_osc133_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}\"\n"
-                        "fi\n"
-                        "if [[ \"${PS1:-}\" != *\"133;B\"* ]]; then\n"
-                        "  PS1=\"${PS1:-}\\[\\033]133;B\\007\\]\"\n"
-                        "fi\n"
-                        "if [[ \"${PS0:-}\" != *\"133;C\"* ]]; then\n"
-                        "  PS0=\"${PS0:-}\\[\\033]133;C\\007\\]\"\n"
-                        "fi\n");
-                close(bfd_w);
-            }
-        }
-    }
-
-    static const char *const applets[] = {
-        "apt", "apt-get", "ssh", "dbclient", "ls", "cat", "grep", "ps", "env",
-        "mkdir", "rm", "cp", "mv", "ln", "chmod", "touch", "head", "tail", "wc",
-        "sort", "uniq", "cut", "tr", "sed", "find", "which", "uname", "id",
-        "date", "sleep", "clear", "reset", "stat", "readlink", "tar", "gzip",
-        "base64", "free", "df", "du", "kill", "seq", "hostname",
-        "printf", "awk", "tee", "test", "[", "expr", NULL
-    };
-    /* P0-6: stale zero-byte applet stubs shadowed the real rootfs binaries and broke PATH
-       lookups inside the guest (e.g. cat/dpkg). Remove them; toybox dispatch happens by
-       basename in exec_shim and does not need placeholder files. */
-    char path[PATH_MAX];
-    struct stat st;
-    for (int i = 0; applets[i]; i++) {
-        snprintf(path, sizeof(path), "%s/%s", bin_dir, applets[i]);
-        if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) {
-            unlink(path);
-        }
-    }
-}
-
 typedef int (*starshell_entry_fn)(int argc, char **argv);
 
 struct starshell_session {
@@ -245,11 +96,12 @@ static void install_guest_seccomp(void) {
 }
 
 /* Shared child-process setup for every session backend: detach, wire stdio to
-   the SoftPTY socketpair, prepare the sysroot and export the guest environment.
-   `shell_path` is what `SHELL` points at (recovery mksh or the rootfs bash). */
+   the SoftPTY socketpair and export the standard Guest environment. Every
+   exported path is Guest-absolute; the syscall gate translates it to the
+   staged sysroot. Host paths appear only in the internal STARSHELL_* variables
+   consumed by the guest-side shims as implementation detail. */
 static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
-                                const char *ws_file, const char *shell_path,
-                                const char *files_dir, const char *sysroot_dir) {
+                                const char *ws_file, const char *sysroot_dir) {
     setsid();
 
     if (dup2(master_fd, STDIN_FILENO) < 0 ||
@@ -271,45 +123,39 @@ static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
         }
     }
 
-    ensure_sysroot_applets(files_dir, sysroot_dir);
-    char home_buf[PATH_MAX];
-    char tmp_buf[PATH_MAX];
-    char buf[PATH_MAX * 2];
-    snprintf(home_buf, sizeof(home_buf), "%s/home", files_dir);
-    snprintf(tmp_buf, sizeof(tmp_buf), "%s/tmp", files_dir);
-    (void)chdir(home_buf);
+    /* The Guest home is /root; chdir() needs its host-side location, which
+       stays internal to this process. Nothing is created per fork: the staged
+       rootfs layout is produced once, outside the process manager. */
+    char root_dir[PATH_MAX];
+    snprintf(root_dir, sizeof(root_dir), "%s/root", sysroot_dir);
+    if (chdir(root_dir) != 0) {
+        (void)chdir("/");
+    }
 
+    setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", 1);
+    setenv("HOME", "/root", 1);
+    setenv("PWD", "/root", 1);
+    setenv("TMPDIR", "/tmp", 1);
+    setenv("TMUX_TMPDIR", "/tmp", 1);
+    setenv("SHELL", "/bin/bash", 1);
+    setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", 1);
+    setenv("LANG", "C.UTF-8", 1);
+    /* HarmonyOS seals the raw rseq(2) syscall.  The patched dynamic glibc
+       returns ENOSYS through the gate, but a statically linked guest libc
+       issues rseq directly and would die with SIGSYS; disable it generically. */
+    setenv("GLIBC_TUNABLES", "glibc.pthread.rseq=0", 1);
     setenv("TERM", "xterm-256color", 1);
     setenv("COLORTERM", "truecolor", 1);
-    snprintf(buf, sizeof(buf), "%s/lib/terminfo:%s/usr/share/terminfo", sysroot_dir, sysroot_dir);
-    setenv("TERMINFO_DIRS", buf, 1);
-    setenv("STARSHELL_SYSROOT", sysroot_dir, 1);
-    setenv("SHELL", shell_path, 1);
-    setenv("HOME", home_buf, 1);
-    setenv("PWD", home_buf, 1);
-    setenv("TMPDIR", tmp_buf, 1);
-    setenv("TMUX_TMPDIR", tmp_buf, 1);
-    snprintf(buf, sizeof(buf), "%s/usr/lib/locale", sysroot_dir);
-    setenv("LOCPATH", buf, 1);
-    setenv("LANG", "C.UTF-8", 1);
-    snprintf(buf, sizeof(buf), "%s/usr/lib/git-core", sysroot_dir);
-    setenv("GIT_EXEC_PATH", buf, 1);
-    snprintf(buf, sizeof(buf), "%s/usr/share/git-core/templates", sysroot_dir);
-    setenv("GIT_TEMPLATE_DIR", buf, 1);
-    snprintf(buf, sizeof(buf), "%s/etc/ssl/certs/ca-certificates.crt", sysroot_dir);
-    setenv("GIT_SSL_CAINFO", buf, 1);
-    setenv("CURL_CA_BUNDLE", buf, 1);
-    setenv("SSL_CERT_FILE", buf, 1);
-    setenv("DPKG_PAGER", "cat", 1);
-    setenv("STARSHELL_FAKE_ROOT", "1", 1);
-    snprintf(buf, sizeof(buf), "%s/usr/local/bin:%s/usr/bin:%s/bin:%s/usr/sbin:%s/sbin",
-             sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir);
-    setenv("PATH", buf, 1);
     char cols_buf[16], rows_buf[16];
     snprintf(cols_buf, sizeof(cols_buf), "%u", (unsigned)cols);
     snprintf(rows_buf, sizeof(rows_buf), "%u", (unsigned)rows);
     setenv("COLUMNS", cols_buf, 1);
     setenv("LINES", rows_buf, 1);
+
+    /* Internal implementation variables: host paths and private side-channels,
+       consumed by the guest shims, never by guest programs. */
+    setenv("STARSHELL_SYSROOT", sysroot_dir, 1);
+    setenv("STARSHELL_FAKE_ROOT", "1", 1);
     setenv("STARSHELL_WINSIZE_FILE", ws_file, 1);
     {
         char tty_file[PATH_MAX];
@@ -404,7 +250,7 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
         close(sv[0]);
         char sh_path[PATH_MAX];
         snprintf(sh_path, sizeof(sh_path), "%s/bin/sh", sysroot_dir);
-        session_child_setup(sv[1], cols, rows, ws_file, sh_path, files_dir, sysroot_dir);
+        session_child_setup(sv[1], cols, rows, ws_file, sysroot_dir);
         chmod(sh_path, 0755);
         setenv("STARSHELL_RECOVERY", "1", 1);
 
@@ -465,7 +311,7 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
 
     if (pid == 0) {
         close(sv[0]);
-        session_child_setup(sv[1], cols, rows, ws_file, elf_path, files_dir, sysroot_dir);
+        session_child_setup(sv[1], cols, rows, ws_file, sysroot_dir);
         /* Guest rootfs binaries load through the isolated patched glibc + fs shim. */
         char glibc_dir[PATH_MAX];
         char ld_path[PATH_MAX * 4];
@@ -639,7 +485,7 @@ ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, s
 }
 
 /* Deliver signal to every process in the shell session (because bash job control
-   puts foreground children like apt/dpkg in separate process groups). */
+   puts foreground children in separate process groups). */
 static int signal_session(pid_t sid, int sig) {
     if (sid <= 0) return 0;
     int delivered = 0;
@@ -677,10 +523,10 @@ static int signal_session(pid_t sid, int sig) {
 
 /* Line-discipline signals must stop the foreground job without stopping the
    interactive shell itself. There is no real tty/process group here, so SIGINT
-   keeps the historical whole-session delivery (that is what makes apt/dpkg
-   children interruptible), but SIGTSTP/SIGQUIT skip the session leader: if bash
-   is stopped too, nothing can run fg/bg to resume the job (no tcsetpgrp and no
-   SIGCONT recovery path in the soft PTY). */
+   keeps the historical whole-session delivery (that is what makes long-running
+   foreground children interruptible), but SIGTSTP/SIGQUIT skip the session leader:
+   if bash is stopped too, nothing can run fg/bg to resume the job (no tcsetpgrp
+   and no SIGCONT recovery path in the soft PTY). */
 static int tty_signal_session(starshell_session_t *sess, int sig) {
     pid_t sid = sess->child_pid;
     if (sid <= 0) return 0;
