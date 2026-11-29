@@ -31,6 +31,23 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
   正常生成 `/usr/bin/vim` → `/etc/alternatives/vim` 链接（真机验证 `vim 9.1` 可执行）。
   SoftPTY 下 Vim 的退格也已修复：UI 发送 DEL(0x7f) 而该会话 Vim 的 kbs 解析为 `^H`，procmgr
   现在把 DEL 归一化为 BS（真机验证 `iabc<BS>X` 得到 `abX`）。
+- SoftPTY 行规程改为宿主侧 n_tty：`ICANON/ECHO/ECHOE/ICRNL/ISIG` 状态机、行缓冲与
+  `VERASE/VKILL/VEOF/VINTR/VQUIT/VSUSP` 默认 c_cc（`VERASE=^?`），`ECHO=0` 绝不回显；
+  VEOF 空行通过专用 event socketpair 让 guest `read` 返回一次瞬态 0（不关闭会话），
+  移除了 procmgr 无条件 `0x7f→0x08` 的改写。真机交互用例覆盖退格回显/擦除、密码不回显、
+  Ctrl-C/D/Z；`stty -a` 显示 `erase = ^?; rows 40; columns 120`。
+- Rootfs 软链单层化：解包期所有文件/目录软链（含 merged-`/usr` 的 `/bin`、`/sbin`、`/lib`）
+  统一写成 `.starshell_sym` sidecar，不再物化目录/副本；EntryAbility 不再预建 `${sysroot}/bin`
+  或写 `bin/sh`，`ROOTFS_VERSION=ubuntu-26.04-r3`。真机 `test -L /bin /lib /sbin`、
+  `readlink /bin=usr/bin`、`dpkg -i/-r` 全部通过，`/bin is a directory` 类错误消失。
+- 对照 proot/qemu-user 补 gate：xattr 八项、`fanotify_mark`、AF_UNIX `sendto/getsockname/
+  getpeername/accept` 地址重映射；`openat2` NULL→`-EFAULT`；`close_range` 关闭 fd 前触发
+  vpty close hook；mount/handle/新 mount API 明确 `-EPERM/-ENOSYS`；merged 折叠改为布局感知，
+  与 sidecar 单一表示共存。
+- 渲染长行网格修复：shaped run 内按字形 delta 量化为整数列，`x = 列号 * cell_w_px`，
+  长路径/URL 不再出现 `ba se-files`/`Us rMerge` 幽灵空格。
+- 新增 `scripts/e2e_journey.sh`（merged 软链、stty erase、dpkg configure、自建 .deb 安装/卸载）
+  并随 HAP 安装到 `/usr/local/bin`；真机软链接/包管理/交互/渲染/OSC52/后台保活验收全绿。
 - 运行时去包特化 / 单层化：`fs_shim_exec.c` 删除 21 项工具白名单与 dpkg 清树逻辑；procmgr
   不再每 fork 创建 apt/dpkg/npmrc/policy-rc.d/.bashrc 或注入 GIT_*/DPKG_*/CURL_*，Guest 环境
   固定为标准 Linux 路径（PATH、HOME=/root、TMPDIR=/tmp、SHELL、SSL_CERT_FILE）；gate 统一接管
