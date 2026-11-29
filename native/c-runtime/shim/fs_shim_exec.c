@@ -234,7 +234,6 @@ static int is_fake_ok_tool(const char *p) {
         "groupmod", "usermod", "chgrp", "chown", "update-ca-certificates", "install-info",
         "addgroup", "adduser", "delgroup", "deluser",
         "py3compile", "pycompile", "py3clean", "pypy3compile",
-        "update-alternatives",
     };
     for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
         if (strcmp(base, tools[i]) == 0) return 1;

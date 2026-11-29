@@ -27,6 +27,8 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
 - `apt-get update` 进程本身已不挂死/无权限错误（`rc=0`，约 145s）；设备当前 VPN 代理的
   `198.18.0.0/15` fake-IP 导致所有 InRelease 拉取连接失败，apt 使用旧索引返回 0，属网络环境
   问题而非 gate 回归；非代理网络下需再验一次真实拉取。
+- `vim` / `vi` 等 alternatives：shim 不再把 `update-alternatives` 当 no-op 伪造；apt 安装后
+  正常生成 `/usr/bin/vim` → `/etc/alternatives/vim` 链接（真机验证 `vim 9.1` 可执行）。
 - 仍在收敛：真增量帧 / 拆锁、recovery 内置二进制的可复现重建；真机回归还缺 IME 提交、
   大段粘贴压测、旋转/分屏 resize、x86_64 模拟器整链路（物理键盘需真实蓝牙/USB 键盘验证）。
 - 本仓库不包含 release 签名材料（`.sign/` 已从 git 移出）；`devecocli build --build-mode release`
