@@ -69,17 +69,123 @@ pub fn rootfs_shell() -> Option<PathBuf> {
     (shim_isolated || shim_legacy).then_some(bash)
 }
 
+const DEFAULT_GUEST_IDENTITY: &str = "Linux";
+const DEFAULT_RESOLV_CONF: &str = "nameserver 8.8.8.8\nnameserver 1.1.1.1\n";
+const DEFAULT_HOSTS: &str = "127.0.0.1 localhost\n::1 localhost\n";
+
 /// Human-readable guest runtime description for logs and the bridge banner.
+///
+/// The identity is read from the staged `etc/os-release`; the glibc build tag
+/// comes from the `glibc-ohos/.glibc-build` sidecar installed next to the sysroot.
 pub fn runtime_description(arch: &str) -> String {
-    let glibc_tag = sysroot_path()
-        .and_then(|sysroot| sysroot.parent().map(|p| p.to_path_buf()))
+    let sysroot = sysroot_path();
+    let identity = sysroot
+        .as_deref()
+        .map(os_release_identity)
+        .unwrap_or_else(|| DEFAULT_GUEST_IDENTITY.to_string());
+    let glibc_tag = sysroot
+        .as_deref()
+        .and_then(|sysroot| sysroot.parent())
         .and_then(|files_dir| std::fs::read_to_string(files_dir.join("glibc-ohos/.glibc-build")).ok())
         .map(|tag| tag.trim().to_string())
-        .filter(|tag| !tag.is_empty())
-        .map(|tag| format!(" ({tag})"))
-        .unwrap_or_default();
-    format!("Ubuntu 26.04.1 {arch} / glibc 2.43{glibc_tag}")
+        .filter(|tag| !tag.is_empty());
+    match glibc_tag {
+        Some(tag) => format!("{identity} {arch} / {tag}"),
+        None => format!("{identity} {arch}"),
+    }
 }
+
+/// Reads the guest identity from `etc/os-release`: PRETTY_NAME, else NAME +
+/// VERSION, else a generic "Linux" fallback.
+fn os_release_identity(sysroot: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(sysroot.join("etc/os-release")) else {
+        return DEFAULT_GUEST_IDENTITY.to_string();
+    };
+    let mut name = None;
+    let mut version = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, raw_value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = raw_value
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "PRETTY_NAME" => return value.to_string(),
+            "NAME" => name = Some(value.to_string()),
+            "VERSION" => version = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    match (name, version) {
+        (Some(name), Some(version)) => format!("{name} {version}"),
+        (Some(name), None) => name,
+        (None, _) => DEFAULT_GUEST_IDENTITY.to_string(),
+    }
+}
+
+/// Creates the guest POSIX base layout under `dest` and seeds generic DNS/hosts
+/// defaults when they are missing or empty. Idempotent, so it runs both on every
+/// start (cheap mkdir/chmod) and once after rootfs extraction.
+pub fn ensure_guest_layout(dest: &str) -> bool {
+    let root = Path::new(dest);
+    if let Err(err) = std::fs::create_dir_all(root) {
+        log_message(LOG_ERROR, &format!("create {}: {err}", root.display()));
+        return false;
+    }
+    let dirs = [
+        (root.join("root"), 0o700),
+        (root.join("tmp"), 0o1777),
+        (root.join("var/tmp"), 0o1777),
+        (root.join("usr/local/bin"), 0o755),
+        (root.join("usr/sbin"), 0o755),
+        (root.join("etc/ssl/certs"), 0o755),
+    ];
+    set_guest_mode(root, 0o755);
+    for (dir, mode) in &dirs {
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            log_message(LOG_ERROR, &format!("create {}: {err}", dir.display()));
+            return false;
+        }
+        set_guest_mode(dir, *mode);
+    }
+    ensure_guest_file(&root.join("etc/resolv.conf"), DEFAULT_RESOLV_CONF);
+    ensure_guest_file(&root.join("etc/hosts"), DEFAULT_HOSTS);
+    true
+}
+
+/// Writes `contents` only when the file is absent or empty, so guest edits win.
+fn ensure_guest_file(path: &Path, contents: &str) {
+    let existing = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if existing > 0 {
+        return;
+    }
+    if let Err(err) = std::fs::write(path, contents) {
+        log_message(LOG_WARN, &format!("seed {}: {err}", path.display()));
+    }
+}
+
+#[cfg(unix)]
+fn set_guest_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        log_message(
+            LOG_WARN,
+            &format!("chmod {} {mode:o}: {err}", path.display()),
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn set_guest_mode(_path: &Path, _mode: u32) {}
 
 /// Prepares the staged runtime directory for a specific ABI.
 pub fn prepare_runtime_abi(dest: &str, abi: &str) -> bool {
@@ -114,7 +220,7 @@ pub fn prepare_runtime_abi(dest: &str, abi: &str) -> bool {
     if abi.starts_with("x86_64") {
         materialize_x86_64_interp(dest);
     }
-    true
+    ensure_guest_layout(dest)
 }
 
 fn detect_staged_abi(root: &Path) -> Option<String> {
@@ -358,6 +464,10 @@ fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
     );
     std::fs::write(dest.join(".starshell-rootfs"), &summary)?;
     log_message(LOG_INFO, &format!("rootfs staged: {summary}"));
+    let dest_text = dest.to_string_lossy();
+    if !ensure_guest_layout(&dest_text) {
+        shell_log!(LOG_WARN, "guest layout incomplete under {}", dest.display());
+    }
     Ok(summary)
 }
 

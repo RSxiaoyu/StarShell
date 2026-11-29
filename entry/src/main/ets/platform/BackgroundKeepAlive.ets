@@ -5,7 +5,6 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const DOMAIN = 0x0000;
 const TAG = 'testTag';
-const BUNDLE_NAME = 'com.starshell.app';
 const ENTRY_ABILITY = 'EntryAbility';
 /** Minimum delay between two failed requests, so a failing device logs once instead of spamming. */
 const RETRY_DELAY_MS = 30000;
@@ -22,6 +21,7 @@ const RETRY_DELAY_MS = 30000;
  */
 export class BackgroundKeepAlive {
   private static context: common.UIAbilityContext | undefined = undefined;
+  private static bundleName: string = '';
   private static agent: WantAgent | undefined = undefined;
   private static cancelCallback: ((info: backgroundTaskManager.ContinuousTaskCancelInfo) => void) | undefined = undefined;
   private static inBackground: boolean = false;
@@ -33,8 +33,21 @@ export class BackgroundKeepAlive {
   /** Wires the ability context once and starts watching for system cancellations. */
   static init(context: common.UIAbilityContext): void {
     BackgroundKeepAlive.context = context;
+    BackgroundKeepAlive.bundleName = BackgroundKeepAlive.resolveBundleName(context);
     BackgroundKeepAlive.registerCancelListener();
     BackgroundKeepAlive.reconcile();
+  }
+
+  /** The bundle name comes from the ability context instead of being hard-coded. */
+  private static resolveBundleName(context: common.UIAbilityContext): string {
+    try {
+      return context.abilityInfo.bundleName;
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'bundle name lookup failed: code=%{public}d message=%{public}s',
+        error.code, error.message);
+      return '';
+    }
   }
 
   static setBackground(inBackground: boolean): void {
@@ -55,6 +68,7 @@ export class BackgroundKeepAlive {
     BackgroundKeepAlive.running = false;
     BackgroundKeepAlive.offCancelListener();
     BackgroundKeepAlive.context = undefined;
+    BackgroundKeepAlive.bundleName = '';
     BackgroundKeepAlive.agent = undefined;
   }
 
@@ -95,12 +109,18 @@ export class BackgroundKeepAlive {
   /** Requests the task once; the notification's want agent (built once) reopens EntryAbility. */
   private static async request(context: common.UIAbilityContext): Promise<void> {
     try {
+      const bundleName = BackgroundKeepAlive.bundleName;
+      if (bundleName.length === 0) {
+        BackgroundKeepAlive.nextRetryAt = Date.now() + RETRY_DELAY_MS;
+        hilog.error(DOMAIN, TAG, 'continuous task skipped: bundle name unavailable');
+        return;
+      }
       let agent = BackgroundKeepAlive.agent;
       if (agent === undefined) {
         const info: wantAgent.WantAgentInfo = {
           wants: [
             {
-              bundleName: BUNDLE_NAME,
+              bundleName: bundleName,
               abilityName: ENTRY_ABILITY
             }
           ],

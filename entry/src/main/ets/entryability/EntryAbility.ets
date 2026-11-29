@@ -124,7 +124,7 @@ export default class EntryAbility extends UIAbility {
       const sysroot = `${filesDir}/sysroot`;
       const glibcDir = `${filesDir}/glibc-ohos`;
       const localeDir = `${sysroot}/usr/lib/locale/C.utf8`;
-      for (const dir of [`${filesDir}/home`, `${filesDir}/tmp`, glibcDir, sysroot, `${sysroot}/bin`, `${sysroot}/usr`, `${sysroot}/usr/local`, `${sysroot}/usr/local/bin`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`, localeDir, `${sysroot}/tmp`, `${sysroot}/etc`, `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
+      for (const dir of [`${filesDir}/tmp`, glibcDir, sysroot, `${sysroot}/root`, `${sysroot}/bin`, `${sysroot}/usr`, `${sysroot}/usr/local`, `${sysroot}/usr/local/bin`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`, localeDir, `${sysroot}/tmp`, `${sysroot}/var/tmp`, `${sysroot}/usr/sbin`, `${sysroot}/etc`, `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
         if (!(await fileIo.access(dir))) {
           await fileIo.mkdir(dir, true);
         }
@@ -175,16 +175,6 @@ export default class EntryAbility extends UIAbility {
           await fileIo.close(tagFd);
         }
         hilog.info(DOMAIN, 'testTag', 'runtime build refreshed: %{public}s', expectedTag);
-      }
-      // Clean up legacy apt hold file so users can install/upgrade any package freely.
-      const legacyHold = `${sysroot}/etc/apt/preferences.d/99starshell-hold`;
-      try {
-        if (await fileIo.access(legacyHold)) {
-          await fileIo.unlink(legacyHold);
-          hilog.info(DOMAIN, 'testTag', 'removed legacy 99starshell-hold');
-        }
-      } catch (_e) {
-        // Ignore cleanup errors if not present.
       }
       for (const lc of ['LC_ADDRESS', 'LC_COLLATE', 'LC_CTYPE', 'LC_IDENTIFICATION', 'LC_MEASUREMENT', 'LC_MONETARY', 'LC_NAME', 'LC_NUMERIC', 'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME']) {
         await installRaw(`locale/C.utf8/${lc}`, `${localeDir}/${lc}`);
