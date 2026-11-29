@@ -57,9 +57,6 @@ export declare function selectionAll(): boolean
 /** Clears the selection. */
 export declare function selectionClear(): boolean
 
-/** Whether a selection is active. */
-export declare function selectionActive(): boolean
-
 /** Plain text of the current selection. */
 export declare function selectionText(): string
 
@@ -69,16 +66,13 @@ export declare function getCursorRect(): CursorRect
 /** Returns the current cell height in pixels for gesture row conversion. */
 export declare function getCellHeight(): number
 
-/** Extracts the visible viewport text for the native HarmonyOS selection overlay. */
-export declare function getViewportText(): string
-
 /** Returns a snapshot of all sessions; ArkTS must render the session strip from this. */
 export declare function listTabs(): TabInfo[]
 
 /** Resets the screen of the active terminal. */
 export declare function resetTerminal(): boolean
 
-/** Returns the current background rootfs staging state. */
+/** Stages the runtime directory for a specific ABI and returns whether it is ready. */
 export declare function prepareRuntimeAbi(dest: string, abi: string): boolean
 
 /** Returns the current background rootfs staging state. */

@@ -1,8 +1,8 @@
 //! Dedicated Vulkan render loop, `eventfd` + `poll` multiplexer, and `FrameBuild` staging.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Condvar, Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use term_render_vk::{CellInstance, KittyDrawQuad, VkError, VkRenderer};
@@ -16,7 +16,8 @@ use crate::{
 };
 
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
-static RENDER_THREAD_ONCE: Once = Once::new();
+static RENDER_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
+static RENDER_THREAD_SPAWN: Mutex<()> = Mutex::new(());
 static RENDER_FLIGHT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 const MAX_PUMP_BYTES_PER_TAB: usize = 256 * 1024;
@@ -41,15 +42,29 @@ impl Drop for RenderFlightGuard {
     }
 }
 
-pub fn wait_render_flight_idle() {
-    if let Ok(mut in_flight) = RENDER_FLIGHT.0.lock() {
-        while *in_flight {
-            match RENDER_FLIGHT.1.wait(in_flight) {
-                Ok(guard) => in_flight = guard,
-                Err(poisoned) => in_flight = poisoned.into_inner(),
-            }
+/// Waits for the render thread to leave its in-flight section. Returns `false` on timeout
+/// so callers on the UI thread never block forever when the compositor is stuck.
+pub fn wait_render_flight_idle_timeout(timeout: Duration) -> bool {
+    let mut in_flight = RENDER_FLIGHT
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let deadline = Instant::now() + timeout;
+    while *in_flight {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (guard, result) = RENDER_FLIGHT
+            .1
+            .wait_timeout(in_flight, deadline - now)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        in_flight = guard;
+        if result.timed_out() && *in_flight {
+            return false;
         }
     }
+    true
 }
 
 pub fn wake_render_thread() {
@@ -62,10 +77,22 @@ pub fn wake_render_thread() {
     }
 }
 
+/// Starts the render thread if it is not running. Unlike `Once`, a thread that stopped
+/// (fatal error or panic storm) can be started again instead of disabling rendering forever.
 pub fn ensure_render_thread() {
-    RENDER_THREAD_ONCE.call_once(|| {
+    if RENDER_THREAD_RUNNING.load(Ordering::Acquire) {
+        return;
+    }
+    let _spawn_guard = RENDER_THREAD_SPAWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if RENDER_THREAD_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if WAKE_FD.load(Ordering::Acquire) < 0 {
         let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if efd < 0 {
+            RENDER_THREAD_RUNNING.store(false, Ordering::Release);
             log_message(
                 LOG_ERROR,
                 "eventfd creation failed; render thread unavailable",
@@ -73,10 +100,14 @@ pub fn ensure_render_thread() {
             return;
         }
         WAKE_FD.store(efd, Ordering::Release);
-        let _ = std::thread::Builder::new()
-            .name("starshell-render".to_string())
-            .spawn(render_thread_main);
-    });
+    }
+    let spawned = std::thread::Builder::new()
+        .name("starshell-render".to_string())
+        .spawn(render_thread_main);
+    if spawned.is_err() {
+        RENDER_THREAD_RUNNING.store(false, Ordering::Release);
+        log_message(LOG_ERROR, "render thread spawn failed");
+    }
 }
 
 /// Atlas region pixels (tightly packed rows) plus the `(x, y, w, h)` rect.
@@ -84,6 +115,7 @@ pub type AtlasPayload = (Vec<u8>, (u32, u32, u32, u32));
 
 /// GPU payload for one frame, built under the state lock and submitted without it.
 pub struct FrameBuild {
+    pub tab_id: u32,
     pub extent: (u32, u32),
     pub bg: Vec<CellInstance>,
     pub glyph: Vec<CellInstance>,
@@ -95,8 +127,9 @@ pub struct FrameBuild {
 }
 
 impl FrameBuild {
-    pub fn empty(extent: (u32, u32)) -> Self {
+    pub fn empty(extent: (u32, u32), tab_id: u32) -> Self {
         Self {
+            tab_id,
             extent,
             bg: Vec::new(),
             glyph: Vec::new(),
@@ -123,6 +156,10 @@ pub struct TabSession {
     pub vt: VtTerminal,
     pub driver: Option<SoftPtyDriver>,
     pub dead: bool,
+    /// True when this is the bundled recovery shell rather than the rootfs bash.
+    pub is_recovery: bool,
+    /// Set on the first user keystroke: only a pristine recovery session may be upgraded.
+    pub user_input_seen: bool,
 }
 
 pub struct AppState {
@@ -150,12 +187,18 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn recompute_grid(&mut self) {
+    /// Updates cell metrics after a font-size change. The VT/PTY reflow is deferred
+    /// (`pending_resize_until`) so a pinch gesture cannot flood the guest with TIOCSWINSZ.
+    pub fn recompute_grid_metrics(&mut self) {
         let font_px = (BASE_FONT_PX * self.font_scale).clamp(18.0, 68.0);
         let metrics = self.text.measure_cell_metrics(font_px);
         self.cell_w_px = metrics.cell_w;
         self.cell_h_px = metrics.cell_h;
         self.baseline_y_px = metrics.baseline_y;
+    }
+
+    pub fn recompute_grid(&mut self) {
+        self.recompute_grid_metrics();
 
         let usable_w = (self.width as f32 - SIDE_PAD_PX * 2.0).max(self.cell_w_px);
         let usable_h = (self.height as f32 - TOP_PAD_PX - 16.0).max(self.cell_h_px);
@@ -220,6 +263,8 @@ impl AppState {
                         }
                     }
                 }
+                // The guest may have drained the socket while we were reading: retry queued input.
+                let _ = driver.flush_pending();
             }
             if exited {
                 self.tabs[idx].dead = true;
@@ -244,12 +289,13 @@ impl AppState {
     /// Builds this frame's GPU payload; the render thread submits it after dropping `STATE`.
     pub fn build_frame(&mut self, force: bool) -> Option<FrameBuild> {
         let extent = (self.width.max(1), self.height.max(1));
+        let tab_id = self.tabs[self.active_tab].id;
         let tab = &mut self.tabs[self.active_tab];
         if tab.vt.needs_sync() {
             tab.vt.sync_render_state();
         }
         if !force && !tab.vt.has_dirty_rows() {
-            return Some(FrameBuild::empty(extent));
+            return Some(FrameBuild::empty(extent, tab_id));
         }
 
         let cols = tab.vt.cols() as usize;
@@ -257,6 +303,7 @@ impl AppState {
         let w_f = self.width.max(1) as f32;
         let h_f = self.height.max(1) as f32;
         let font_px = (BASE_FONT_PX * self.font_scale).clamp(18.0, 68.0);
+
 
         let mut bg_instances = Vec::with_capacity(cols * rows + 1);
         let mut glyph_instances = Vec::with_capacity(cols * rows);
@@ -414,10 +461,16 @@ impl AppState {
                     }
 
                     let shaped = self.text.shape_run(&run_text, font_px, is_bold, is_italic);
-                    let run_x_px = SIDE_PAD_PX + (start_col as f32) * self.cell_w_px;
                     let row_y_px = TOP_PAD_PX + (r as f32) * self.cell_h_px;
                     for sg in shaped.iter() {
-                        let gx_px = run_x_px + sg.x_px + sg.glyph.left as f32;
+                        // Snap glyphs to the cell grid: shaping advances use the font fractional
+                        // advance (20.4px) while cells are integral (20px), so un-snapped
+                        // positions drift by nearly half a cell across a long run.
+                        let snapped_cols =
+                            ((start_col as f32 * self.cell_w_px + sg.x_px) / self.cell_w_px)
+                                .round();
+                        let gx_px =
+                            SIDE_PAD_PX + snapped_cols * self.cell_w_px + sg.glyph.left as f32;
                         let gy_px =
                             row_y_px + self.baseline_y_px - sg.glyph.top as f32 - sg.y_offset_px;
                         let inst = CellInstance {
@@ -535,6 +588,7 @@ impl AppState {
         );
 
         Some(FrameBuild {
+            tab_id,
             extent,
             bg: bg_instances,
             glyph: glyph_instances,
@@ -546,11 +600,14 @@ impl AppState {
         })
     }
 
-    pub fn apply_frame_result(&mut self, rendered: bool) {
+    pub fn apply_frame_result(&mut self, rendered: bool, tab_id: u32) {
         if rendered {
             self.text.mark_atlas_uploaded();
             self.text.mark_rgba8_atlas_uploaded();
-            self.tabs[self.active_tab].vt.clear_dirty_rows();
+            // Clear by id, not by current active tab: the user may switch tabs mid-submit.
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.vt.clear_dirty_rows();
+            }
         }
     }
 }
@@ -620,19 +677,67 @@ fn submit_frame(
 
 /// Sole owner of Vulkan submission/presentation: UI threads only mutate state and wake this loop.
 fn render_thread_main() {
+    RENDER_THREAD_RUNNING.store(true, Ordering::Release);
+    let mut consecutive_panics = 0u32;
     loop {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(render_iteration)) {
+            Ok(true) => consecutive_panics = 0,
+            Ok(false) => break,
+            Err(payload) => {
+                consecutive_panics += 1;
+                let detail = panic_detail(payload.as_ref());
+                shell_log!(
+                    LOG_ERROR,
+                    "render iteration panicked ({consecutive_panics}/5): {detail}"
+                );
+                notify_event(
+                    EVENT_RENDER_ERROR,
+                    &format!("render frame failed and recovered: {detail}"),
+                );
+                recover_after_panic();
+                if consecutive_panics >= 5 {
+                    shell_log!(LOG_ERROR, "render thread stopping after repeated panics");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100 * u64::from(consecutive_panics)));
+            }
+        }
+    }
+    RENDER_THREAD_RUNNING.store(false, Ordering::Release);
+}
+
+fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// The state lock recovers from poisoning; a failed frame must not silently freeze the UI.
+fn recover_after_panic() {
+    if let Ok(mut guard) = STATE.lock()
+        && let Some(state) = guard.as_mut()
+    {
+        state.known_kitty_images.clear();
+        state.force_render = true;
+        state.last_error = Some("render thread recovered from a panic".to_string());
+    }
+}
+
+/// One poll + frame iteration. Returns `false` when the render thread must stop.
+fn render_iteration() -> bool {
         let (mut fds, timeout_ms) = {
             let Ok(guard) = STATE.lock() else {
-                log_message(
-                    LOG_ERROR,
-                    "terminal state lock poisoned; render thread stopped",
-                );
-                break;
+                log_message(LOG_ERROR, "terminal state lock is unavailable");
+                return false;
             };
             let Some(state) = guard.as_ref() else {
                 drop(guard);
                 std::thread::sleep(Duration::from_millis(50));
-                continue;
+                return true;
             };
             let mut fds = Vec::with_capacity(state.tabs.len() + 1);
             fds.push(libc::pollfd {
@@ -644,10 +749,16 @@ fn render_thread_main() {
                 if tab.dead {
                     continue;
                 }
-                if let Some(fd) = tab.driver.as_ref().and_then(|driver| driver.raw_fd()) {
+                if let Some(driver) = tab.driver.as_ref()
+                    && let Some(fd) = driver.raw_fd()
+                {
+                    let mut events = libc::POLLIN;
+                    if driver.has_pending_input() {
+                        events |= libc::POLLOUT;
+                    }
                     fds.push(libc::pollfd {
                         fd,
-                        events: libc::POLLIN,
+                        events,
                         revents: 0,
                     });
                 }
@@ -672,11 +783,11 @@ fn render_thread_main() {
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
+                return true;
             }
             shell_log!(LOG_ERROR, "render poll failed: {err}");
             std::thread::sleep(Duration::from_millis(20));
-            continue;
+            return true;
         }
         if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
             let mut buf = 0u64;
@@ -686,17 +797,22 @@ fn render_thread_main() {
         let _flight_guard = RenderFlightGuard::enter();
         let (frame, renderer, allow_resize, captured_gen, more_pty) = {
             let Ok(mut guard) = STATE.lock() else {
-                log_message(
-                    LOG_ERROR,
-                    "terminal state lock poisoned; render thread stopped",
-                );
-                break;
+                log_message(LOG_ERROR, "terminal state lock is unavailable");
+                return false;
             };
             let Some(state) = guard.as_mut() else {
                 drop(guard);
-                continue;
+                return true;
             };
             let more_pty = state.pump_all_tabs();
+            for tab in state.tabs.iter_mut() {
+                if tab.dead {
+                    continue;
+                }
+                if let Some(driver) = tab.driver.as_mut() {
+                    let _ = driver.flush_pending();
+                }
+            }
             let mut force = std::mem::take(&mut state.force_render);
             if let Some(deadline) = state.pending_resize_until
                 && Instant::now() >= deadline
@@ -729,18 +845,15 @@ fn render_thread_main() {
                 let result = submit_frame(&mut renderer, &frame, allow_resize);
                 let mut need_retry = false;
                 let Ok(mut guard) = STATE.lock() else {
-                    log_message(
-                        LOG_ERROR,
-                        "terminal state lock poisoned; render thread stopped",
-                    );
-                    break;
+                    log_message(LOG_ERROR, "terminal state lock is unavailable");
+                    return false;
                 };
                 if let Some(state) = guard.as_mut() {
                     if state.surface_gen == captured_gen {
                         state.renderer = Some(renderer);
                         match result {
                             Ok(rendered) => {
-                                state.apply_frame_result(rendered);
+                                state.apply_frame_result(rendered, frame.tab_id);
                                 if !rendered && !frame.empty {
                                     state.force_render = true;
                                     need_retry = true;
@@ -786,5 +899,5 @@ fn render_thread_main() {
                 }
             }
         }
-    }
+    true
 }

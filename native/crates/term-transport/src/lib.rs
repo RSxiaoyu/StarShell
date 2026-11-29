@@ -7,6 +7,11 @@ use std::ffi::CString;
 
 use thiserror::Error;
 
+/// Input accepted from the UI but not yet written to the session. Pasted text that the
+/// guest is not reading yet is buffered here instead of blocking the calling thread.
+#[cfg(feature = "softpty")]
+const MAX_PENDING_INPUT: usize = 8 * 1024 * 1024;
+
 /// Errors emitted by a session transport driver.
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -16,10 +21,15 @@ pub enum TransportError {
     SpawnFailed(String),
     #[error("i/o failure: {0}")]
     Io(#[from] std::io::Error),
+    /// The output side cannot accept more buffered input right now.
+    #[error("input backlog full")]
+    Backpressure,
 }
 
 /// Backend-agnostic terminal session driver trait.
 pub trait SessionDriver: Send {
+    /// Accepts input for the session. Implementations must not block the caller:
+    /// bytes that cannot be written immediately are queued.
     fn write_input(&mut self, data: &[u8]) -> Result<usize, TransportError>;
     fn read_output(&mut self, buf: &mut [u8]) -> Result<usize, TransportError>;
     fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TransportError>;
@@ -27,6 +37,18 @@ pub trait SessionDriver: Send {
     /// Reaps an already-exited child without blocking. Returns true when the child was collected.
     fn try_reap(&mut self) -> bool {
         false
+    }
+    /// True while accepted input is still waiting for the pty to become writable.
+    fn has_pending_input(&self) -> bool {
+        false
+    }
+    /// Number of buffered input bytes not yet written to the session.
+    fn pending_input_len(&self) -> usize {
+        0
+    }
+    /// Best-effort flush of queued input. Must never block.
+    fn flush_pending(&mut self) -> Result<(), TransportError> {
+        Ok(())
     }
 }
 
@@ -47,6 +69,8 @@ unsafe extern "C" {
         rows: u16,
     ) -> *mut c_void;
     fn starshell_session_read(sess: *mut c_void, buf: *mut u8, cap: usize) -> isize;
+    /// Returns the number of input bytes consumed (0 when the pty is currently not writable),
+    /// or a negative value with `errno` set for fatal errors. Never blocks.
     fn starshell_session_write(sess: *mut c_void, buf: *const u8, len: usize) -> isize;
     fn starshell_session_resize(sess: *mut c_void, cols: u16, rows: u16) -> c_int;
     fn starshell_session_signal(sess: *mut c_void, sig: c_int) -> c_int;
@@ -67,6 +91,8 @@ pub fn set_files_dir(files_dir: &str) {
 #[cfg(feature = "softpty")]
 pub struct SoftPtyDriver {
     raw: *mut c_void,
+    /// Input the guest has not accepted yet; flushed from the render thread via `POLLOUT`.
+    pending: Vec<u8>,
 }
 
 // SAFETY: `SoftPtyDriver` owns its `starshell_session_t*` exclusively and is guarded by `Mutex`.
@@ -111,7 +137,10 @@ impl SoftPtyDriver {
                 "fork/socketpair failed for {so_name}:{symbol_name}"
             )));
         }
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            pending: Vec::new(),
+        })
     }
 
     /// Spawns a staged guest ELF (e.g. the rootfs `/usr/bin/bash`) through the
@@ -148,7 +177,10 @@ impl SoftPtyDriver {
                 "fork/elfload failed for {elf_path}"
             )));
         }
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            pending: Vec::new(),
+        })
     }
 
     /// Returns the underlying SoftPTY master fd for `poll()`/`epoll()` event-driven wakeup.
@@ -156,17 +188,64 @@ impl SoftPtyDriver {
         let fd = unsafe { starshell_session_fd(self.raw) };
         if fd >= 0 { Some(fd) } else { None }
     }
+
+    /// Accepts input for the session without ever blocking the caller: tries a direct
+    /// write first, then queues the remainder for the render thread to flush on `POLLOUT`.
+    pub fn write_bytes(&mut self, data: &[u8]) -> Result<usize, TransportError> {
+        if self.pending.is_empty() {
+            let written = unsafe {
+                starshell_session_write(self.raw, data.as_ptr(), data.len())
+            };
+            if written < 0 {
+                return Err(TransportError::Closed);
+            }
+            let written = written as usize;
+            if written >= data.len() {
+                return Ok(written);
+            }
+            return self.queue_input(&data[written..]).map(|queued| written + queued);
+        }
+        self.flush_pending()?;
+        self.queue_input(data)
+    }
+
+    /// Flushes queued input without blocking. Returns `true` when the queue is drained.
+    pub fn flush_pending(&mut self) -> Result<bool, TransportError> {
+        while !self.pending.is_empty() {
+            let written = unsafe {
+                starshell_session_write(self.raw, self.pending.as_ptr(), self.pending.len())
+            };
+            if written < 0 {
+                self.pending.clear();
+                return Err(TransportError::Closed);
+            }
+            let written = written as usize;
+            if written == 0 {
+                return Ok(false);
+            }
+            if written >= self.pending.len() {
+                self.pending.clear();
+                return Ok(true);
+            }
+            self.pending.drain(..written);
+        }
+        Ok(true)
+    }
+
+    fn queue_input(&mut self, data: &[u8]) -> Result<usize, TransportError> {
+        let free = MAX_PENDING_INPUT.saturating_sub(self.pending.len());
+        if data.len() > free {
+            return Err(TransportError::Backpressure);
+        }
+        self.pending.extend_from_slice(data);
+        Ok(data.len())
+    }
 }
 
 #[cfg(feature = "softpty")]
 impl SessionDriver for SoftPtyDriver {
     fn write_input(&mut self, data: &[u8]) -> Result<usize, TransportError> {
-        let n = unsafe { starshell_session_write(self.raw, data.as_ptr(), data.len()) };
-        if n < 0 {
-            Err(TransportError::Closed)
-        } else {
-            Ok(n as usize)
-        }
+        self.write_bytes(data)
     }
 
     fn read_output(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
@@ -198,6 +277,18 @@ impl SessionDriver for SoftPtyDriver {
 
     fn try_reap(&mut self) -> bool {
         unsafe { starshell_session_reap(self.raw) > 0 }
+    }
+
+    fn has_pending_input(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn pending_input_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn flush_pending(&mut self) -> Result<(), TransportError> {
+        SoftPtyDriver::flush_pending(self).map(|_| ())
     }
 }
 

@@ -524,53 +524,86 @@ static uint32_t read_tty_flags(starshell_session_t *sess) {
     return flags;
 }
 
+/* The contract is "never block": the master fd is O_NONBLOCK and this function
+   makes at most one forward pass over the input, stopping as soon as the socket
+   buffer is full. It returns the number of *input* bytes consumed (0..len), so
+   the caller can keep the unconsumed tail queued and retry after POLLOUT. A
+   negative return is fatal with errno set (EPIPE/ECONNRESET/EBADF/...).
+   MSG_NOSIGNAL suppresses SIGPIPE when the guest side has already closed. */
 ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, size_t len) {
     if (!sess || sess->master_fd < 0 || !buf) {
         return -1;
     }
+
     uint32_t tty_flags = read_tty_flags(sess);
     int isig = (tty_flags & 4u) != 0;
     int icrnl = (tty_flags & 1u) != 0 && (tty_flags & 8u) != 0;
 
-    uint8_t stack_buf[256];
-    uint8_t *out_buf = (uint8_t *)buf;
-    size_t out_len = len;
-    uint8_t *heap_buf = NULL;
-    if (isig || icrnl) {
-        uint8_t *tmp = (len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(len);
-        if (tmp) {
-            if (len > sizeof(stack_buf)) heap_buf = tmp;
-            size_t j = 0;
-            for (size_t i = 0; i < len; i++) {
-                uint8_t b = buf[i];
-                if (isig && b == 0x03) {
-                    starshell_session_signal(sess, SIGINT);
-                    continue;
-                }
-                if (icrnl && b == '\r') {
-                    b = '\n';
-                }
-                tmp[j++] = b;
+    size_t pos = 0;
+    size_t consumed = 0;
+    if (!isig && !icrnl) {
+        /* Raw mode: verbatim write, one input byte per output byte. */
+        while (pos < len) {
+            ssize_t n = send(sess->master_fd, buf + pos, len - pos, MSG_NOSIGNAL);
+            if (n > 0) {
+                pos += (size_t)n;
+                consumed = pos;
+            } else if (n == 0) {
+                return (ssize_t)consumed; /* no progress: retry on POLLOUT */
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return (ssize_t)consumed;
+            } else {
+                return -1;
             }
-            out_buf = tmp;
-            out_len = j;
         }
+        return (ssize_t)consumed;
     }
 
-    size_t written = 0;
-    while (written < out_len) {
-        ssize_t n = write(sess->master_fd, out_buf + written, out_len - written);
-        if (n > 0) {
-            written += (size_t)n;
-        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
-            continue;
-        } else {
-            free(heap_buf);
-            return -1;
+    /* Cooked mode: translate a bounded chunk, flush it, repeat. Translation is
+       stateless across calls, so any unconsumed tail is re-translated
+       identically on the next attempt. in_after[i] is the 1-based input offset
+       that produced chunk[i]: a partial write still reports exactly the input
+       bytes whose translated form reached the socket. */
+    uint8_t chunk[256];
+    size_t in_after[256];
+    while (pos < len) {
+        size_t n_out = 0;
+        while (pos < len && n_out < sizeof(chunk)) {
+            uint8_t b = buf[pos];
+            if (isig && b == 0x03) {
+                starshell_session_signal(sess, SIGINT);
+                pos++;
+                continue;
+            }
+            if (icrnl && b == '\r') {
+                b = '\n';
+            }
+            chunk[n_out] = b;
+            in_after[n_out] = pos + 1;
+            n_out++;
+            pos++;
         }
+        size_t off = 0;
+        while (off < n_out) {
+            ssize_t n = send(sess->master_fd, chunk + off, n_out - off, MSG_NOSIGNAL);
+            if (n > 0) {
+                off += (size_t)n;
+                consumed = in_after[off - 1];
+            } else if (n == 0) {
+                return (ssize_t)consumed;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return (ssize_t)consumed;
+            } else {
+                return -1;
+            }
+        }
+        consumed = pos;
     }
-    free(heap_buf);
-    return (ssize_t)len;
+    return (ssize_t)consumed;
 }
 
 /* Deliver signal to every process in the shell session (because bash job control

@@ -20,6 +20,10 @@ const FRAMES_IN_FLIGHT: usize = 3;
 /// (240 cols x 120 rows = 28_800) plus decorations, split between the bg and
 /// glyph passes, so large tablet/2in1 grids are never silently truncated.
 const MAX_INSTANCES_PER_FRAME: usize = 65_536;
+/// Upper bound for waiting on already-submitted GPU work before touching a
+/// resource that may still be referenced by an in-flight frame. On timeout the
+/// resource is kept alive (leaked) instead of being destroyed under the GPU.
+const GPU_SYNC_TIMEOUT_NS: u64 = 1_000_000_000;
 
 #[repr(C)]
 struct VkSurfaceCreateInfoOhos {
@@ -129,6 +133,16 @@ struct AtlasTexture {
     staging: [AllocatedBuffer; FRAMES_IN_FLIGHT],
 }
 
+/// Surface/swapchain configuration resolved from the surface capabilities.
+struct SwapchainSettings {
+    format: vk::Format,
+    color_space: vk::ColorSpaceKHR,
+    min_image_count: u32,
+    extent: vk::Extent2D,
+    composite_alpha: vk::CompositeAlphaFlagsKHR,
+    pre_transform: vk::SurfaceTransformFlagsKHR,
+}
+
 /// Minimal Vulkan 1.1 2-Pass Instanced renderer bound to an `OHNativeWindow*`.
 pub struct VkRenderer {
     _entry: ash::Entry,
@@ -169,6 +183,7 @@ pub struct VkRenderer {
     in_flight: [vk::Fence; FRAMES_IN_FLIGHT],
     frame_index: usize,
     dirty: bool,
+    bg_truncation_logged: bool,
 }
 
 // SAFETY: `VkRenderer` owns all Vulkan handles exclusively and is synchronized by `Mutex` in `term-bridge`.
@@ -252,12 +267,14 @@ impl VkRenderer {
             width: width.max(1),
             height: height.max(1),
         };
-        let (swapchain, format, swap_extent) = Self::create_swapchain(
-            &surface_loader,
+        let swapchain_settings =
+            Self::pick_swapchain_settings(&surface_loader, physical_device, surface, extent)?;
+        let format = swapchain_settings.format;
+        let swap_extent = swapchain_settings.extent;
+        let swapchain = Self::create_swapchain(
             &swapchain_loader,
-            physical_device,
             surface,
-            extent,
+            &swapchain_settings,
             vk::SwapchainKHR::null(),
         )?;
         let render_pass = Self::create_render_pass(&device, format)?;
@@ -372,6 +389,7 @@ impl VkRenderer {
             in_flight,
             frame_index: 0,
             dirty: true,
+            bg_truncation_logged: false,
         })
     }
 
@@ -796,57 +814,120 @@ impl VkRenderer {
         Err(VkError::NoSuitableDevice)
     }
 
-    fn create_swapchain(
+    /// Picks an sRGB surface format when the surface offers one, falling back to
+    /// the first advertised format. An empty format list is a driver error, not
+    /// a panic.
+    fn pick_surface_format(
+        formats: &[vk::SurfaceFormatKHR],
+    ) -> Result<(vk::Format, vk::ColorSpaceKHR), VkError> {
+        fn is_srgb(format: vk::Format) -> bool {
+            matches!(
+                format,
+                vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB
+            )
+        }
+        const PREFERRED: [(vk::Format, vk::ColorSpaceKHR); 2] = [
+            (vk::Format::B8G8R8A8_SRGB, vk::ColorSpaceKHR::SRGB_NONLINEAR),
+            (vk::Format::R8G8B8A8_SRGB, vk::ColorSpaceKHR::SRGB_NONLINEAR),
+        ];
+        for (format, color_space) in PREFERRED {
+            if formats
+                .iter()
+                .any(|f| f.format == format && f.color_space == color_space)
+            {
+                return Ok((format, color_space));
+            }
+        }
+        if let Some(chosen) = formats
+            .iter()
+            .find(|f| is_srgb(f.format) && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .or_else(|| formats.iter().find(|f| is_srgb(f.format)))
+        {
+            return Ok((chosen.format, chosen.color_space));
+        }
+        formats
+            .first()
+            .map(|f| (f.format, f.color_space))
+            .ok_or(VkError::Vk(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))
+    }
+
+    /// Picks the first composite-alpha mode the surface supports, preferring
+    /// OPAQUE (the previous hard-coded value; not all surfaces support it).
+    fn pick_composite_alpha(supported: vk::CompositeAlphaFlagsKHR) -> vk::CompositeAlphaFlagsKHR {
+        const CANDIDATES: [vk::CompositeAlphaFlagsKHR; 4] = [
+            vk::CompositeAlphaFlagsKHR::OPAQUE,
+            vk::CompositeAlphaFlagsKHR::INHERIT,
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        ];
+        CANDIDATES
+            .into_iter()
+            .find(|flags| supported.contains(*flags))
+            .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE)
+    }
+
+    fn pick_swapchain_settings(
         surface_loader: &khr::surface::Instance,
-        swapchain_loader: &khr::swapchain::Device,
         physical_device: vk::PhysicalDevice,
         surface: vk::SurfaceKHR,
-        extent: vk::Extent2D,
-        old_swapchain: vk::SwapchainKHR,
-    ) -> Result<(vk::SwapchainKHR, vk::Format, vk::Extent2D), VkError> {
+        requested_extent: vk::Extent2D,
+    ) -> Result<SwapchainSettings, VkError> {
         let caps = unsafe {
             surface_loader.get_physical_device_surface_capabilities(physical_device, surface)?
         };
         let formats =
             unsafe { surface_loader.get_physical_device_surface_formats(physical_device, surface)? };
-        let chosen = formats
-            .iter()
-            .find(|f| f.format == vk::Format::B8G8R8A8_SRGB || f.format == vk::Format::R8G8B8A8_SRGB)
-            .copied()
-            .unwrap_or(formats[0]);
-
-        let min_images = (caps.min_image_count + 1).min(if caps.max_image_count == 0 {
+        let (format, color_space) = Self::pick_surface_format(&formats)?;
+        let max_image_count = if caps.max_image_count == 0 {
             u32::MAX
         } else {
             caps.max_image_count
-        });
-
-        let swap_extent = if caps.current_extent.width != u32::MAX {
+        };
+        let min_image_count = caps
+            .min_image_count
+            .saturating_add(1)
+            .min(max_image_count);
+        let extent = if caps.current_extent.width != u32::MAX {
             caps.current_extent
         } else {
-            extent
+            requested_extent
         };
+        Ok(SwapchainSettings {
+            format,
+            color_space,
+            min_image_count,
+            extent,
+            composite_alpha: Self::pick_composite_alpha(caps.supported_composite_alpha),
+            pre_transform: caps.current_transform,
+        })
+    }
 
+    fn create_swapchain(
+        swapchain_loader: &khr::swapchain::Device,
+        surface: vk::SurfaceKHR,
+        settings: &SwapchainSettings,
+        old_swapchain: vk::SwapchainKHR,
+    ) -> Result<vk::SwapchainKHR, VkError> {
         let swapchain = unsafe {
             swapchain_loader.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
                     .surface(surface)
-                    .min_image_count(min_images)
-                    .image_format(chosen.format)
-                    .image_color_space(chosen.color_space)
-                    .image_extent(swap_extent)
+                    .min_image_count(settings.min_image_count)
+                    .image_format(settings.format)
+                    .image_color_space(settings.color_space)
+                    .image_extent(settings.extent)
                     .image_array_layers(1)
                     .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
                     .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-                    .pre_transform(caps.current_transform)
-                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                    .pre_transform(settings.pre_transform)
+                    .composite_alpha(settings.composite_alpha)
                     .present_mode(vk::PresentModeKHR::FIFO)
                     .clipped(true)
                     .old_swapchain(old_swapchain),
                 None,
             )?
         };
-        Ok((swapchain, chosen.format, swap_extent))
+        Ok(swapchain)
     }
 
     fn create_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::RenderPass, VkError> {
@@ -922,6 +1003,11 @@ impl VkRenderer {
     }
 
     pub fn extent(&self) -> (u32, u32) {
+        // A null swapchain means the last resize failed after replacing it;
+        // report no drawable extent so the caller retries the rebuild.
+        if self.swapchain == vk::SwapchainKHR::null() {
+            return (0, 0);
+        }
         (self.extent.width, self.extent.height)
     }
 
@@ -947,62 +1033,140 @@ impl VkRenderer {
         )
     }
 
+    /// Rebuilds the swapchain and everything bound to its format/size.
+    ///
+    /// New objects are fully created before any old object is destroyed, so a
+    /// failure before the swapchain replacement leaves the previous renderer
+    /// state untouched and usable. A swapchain cannot be rolled back once a
+    /// replacement retires it, so a late failure (framebuffer allocation) drops
+    /// the renderer into a recoverable state: the swapchain-dependent handles are
+    /// dropped and the next resize rebuilds them from scratch.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), VkError> {
         unsafe { self.device.device_wait_idle()? };
-        for fb in self.framebuffers.drain(..) {
-            unsafe { self.device.destroy_framebuffer(fb, None) };
-        }
-        for view in self.image_views.drain(..) {
-            unsafe { self.device.destroy_image_view(view, None) };
-        }
-        self.extent = vk::Extent2D {
+        let requested_extent = vk::Extent2D {
             width: width.max(1),
             height: height.max(1),
         };
-        let old = self.swapchain;
-        let (new_sc, new_fmt, swap_extent) = Self::create_swapchain(
+        let settings = Self::pick_swapchain_settings(
             &self.surface_loader,
-            &self.swapchain_loader,
             self.physical_device,
             self.surface,
-            self.extent,
-            old,
+            requested_extent,
         )?;
-        self.extent = swap_extent;
-        self.swapchain = new_sc;
-        if new_fmt != self.format {
-            // The render pass and pipelines are format-bound; rebuild them when
-            // the surface format changes (e.g. the compositor switches to sRGB).
-            unsafe {
+
+        // (1) Format-bound objects do not depend on the swapchain; build them
+        // first so a failure leaves the old swapchain and pipelines untouched.
+        let rebuilt_format = if settings.format != self.format {
+            let render_pass = Self::create_render_pass(&self.device, settings.format)?;
+            match Self::create_pipelines(&self.device, render_pass, self.descriptor_set_layout) {
+                Ok((layout, bg, glyph, image)) => Some((render_pass, layout, bg, glyph, image)),
+                Err(err) => {
+                    unsafe { self.device.destroy_render_pass(render_pass, None) };
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        // (2) Replace the swapchain. The old swapchain stays valid (and the
+        // renderer usable) when creation fails.
+        let old_swapchain = self.swapchain;
+        let new_swapchain = match Self::create_swapchain(
+            &self.swapchain_loader,
+            self.surface,
+            &settings,
+            old_swapchain,
+        ) {
+            Ok(swapchain) => swapchain,
+            Err(err) => {
+                if let Some((render_pass, layout, bg, glyph, image)) = rebuilt_format {
+                    unsafe {
+                        self.device.destroy_pipeline(bg, None);
+                        self.device.destroy_pipeline(glyph, None);
+                        self.device.destroy_pipeline(image, None);
+                        self.device.destroy_pipeline_layout(layout, None);
+                        self.device.destroy_render_pass(render_pass, None);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        let new_format = settings.format;
+        let new_extent = settings.extent;
+        let new_render_pass = rebuilt_format
+            .as_ref()
+            .map_or(self.render_pass, |rebuilt| rebuilt.0);
+
+        // (3) Framebuffers for the new swapchain. Creating the swapchain retired
+        // the old one, so this is the only step that cannot fall back.
+        let new_framebuffers = Self::create_framebuffers(
+            &self.device,
+            &self.swapchain_loader,
+            new_swapchain,
+            new_render_pass,
+            new_extent,
+            new_format,
+        );
+        let (new_views, new_framebuffers) = match new_framebuffers {
+            Ok(pair) => pair,
+            Err(err) => {
+                unsafe {
+                    self.swapchain_loader.destroy_swapchain(new_swapchain, None);
+                    for fb in self.framebuffers.drain(..) {
+                        self.device.destroy_framebuffer(fb, None);
+                    }
+                    for view in self.image_views.drain(..) {
+                        self.device.destroy_image_view(view, None);
+                    }
+                    if old_swapchain != vk::SwapchainKHR::null() {
+                        self.swapchain_loader.destroy_swapchain(old_swapchain, None);
+                    }
+                    if let Some((render_pass, layout, bg, glyph, image)) = rebuilt_format {
+                        self.device.destroy_pipeline(bg, None);
+                        self.device.destroy_pipeline(glyph, None);
+                        self.device.destroy_pipeline(image, None);
+                        self.device.destroy_pipeline_layout(layout, None);
+                        self.device.destroy_render_pass(render_pass, None);
+                    }
+                }
+                self.swapchain = vk::SwapchainKHR::null();
+                self.dirty = true;
+                return Err(err);
+            }
+        };
+
+        // (4) Commit: swap in the new state, then release the old objects.
+        unsafe {
+            for fb in self.framebuffers.drain(..) {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            for view in self.image_views.drain(..) {
+                self.device.destroy_image_view(view, None);
+            }
+            if let Some((render_pass, layout, bg, glyph, image)) = rebuilt_format {
                 self.device.destroy_pipeline(self.bg_pipeline, None);
                 self.device.destroy_pipeline(self.glyph_pipeline, None);
                 self.device.destroy_pipeline(self.image_pipeline, None);
                 self.device.destroy_pipeline_layout(self.pipeline_layout, None);
                 self.device.destroy_render_pass(self.render_pass, None);
+                self.render_pass = render_pass;
+                self.pipeline_layout = layout;
+                self.bg_pipeline = bg;
+                self.glyph_pipeline = glyph;
+                self.image_pipeline = image;
             }
-            let render_pass = Self::create_render_pass(&self.device, new_fmt)?;
-            let (layout, bg, glyph, image) =
-                Self::create_pipelines(&self.device, render_pass, self.descriptor_set_layout)?;
-            self.render_pass = render_pass;
-            self.pipeline_layout = layout;
-            self.bg_pipeline = bg;
-            self.glyph_pipeline = glyph;
-            self.image_pipeline = image;
-            self.atlas_initialized = false;
-            self.rgba_atlas_initialized = false;
+            if old_swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_loader.destroy_swapchain(old_swapchain, None);
+            }
         }
-        self.format = new_fmt;
-        unsafe { self.swapchain_loader.destroy_swapchain(old, None) };
-        let (views, fbs) = Self::create_framebuffers(
-            &self.device,
-            &self.swapchain_loader,
-            self.swapchain,
-            self.render_pass,
-            self.extent,
-            self.format,
-        )?;
-        self.image_views = views;
-        self.framebuffers = fbs;
+        self.swapchain = new_swapchain;
+        self.format = new_format;
+        self.extent = new_extent;
+        self.image_views = new_views;
+        self.framebuffers = new_framebuffers;
+        // The atlas image layouts are independent of the swapchain format and
+        // stay SHADER_READ_ONLY_OPTIMAL across a resize; do not reset them.
         self.dirty = true;
         Ok(())
     }
@@ -1022,16 +1186,53 @@ impl VkRenderer {
         }
     }
 
-    unsafe fn destroy_buffer(&self, buf: AllocatedBuffer) {
-        unsafe { Self::destroy_buffer_with(&self.device, buf) };
-    }
-
     unsafe fn destroy_kitty_image(&self, img: KittyGpuImage) {
         unsafe {
             self.device.destroy_sampler(img.sampler, None);
             self.device.destroy_image_view(img.view, None);
             self.device.destroy_image(img.image, None);
             self.device.free_memory(img.memory, None);
+        }
+    }
+
+    /// Waits for every submission in the frame ring, with a timeout.
+    fn wait_all_in_flight(&self, timeout_ns: u64) -> Result<(), VkError> {
+        unsafe { self.device.wait_for_fences(&self.in_flight, true, timeout_ns)? };
+        Ok(())
+    }
+
+    /// Drops Kitty images created for the current frame whose pixel upload was
+    /// never submitted, together with their staging buffers.
+    ///
+    /// # Safety
+    /// Uploads must only contain images created by this frame.
+    unsafe fn abort_kitty_uploads(&mut self, uploads: &mut Vec<(u32, u64, AllocatedBuffer)>) {
+        unsafe {
+            for (image_id, generation, staging) in uploads.drain(..) {
+                if let Some(pos) = self
+                    .kitty_images
+                    .iter()
+                    .position(|img| img.image_id == image_id && img.generation == generation)
+                {
+                    let img = self.kitty_images.remove(pos);
+                    self.destroy_kitty_image(img);
+                }
+                Self::destroy_buffer_with(&self.device, staging);
+            }
+        }
+    }
+
+    /// Restores the fence of the ring slot to the signaled state after a failed
+    /// vkQueueSubmit (the fence stayed unsignaled, so the ring would hang).
+    unsafe fn recover_fence_after_failed_submit(&mut self, slot: usize) {
+        unsafe {
+            if let Ok(fence) = self.device.create_fence(
+                &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                None,
+            ) {
+                self.device.destroy_fence(self.in_flight[slot], None);
+                self.in_flight[slot] = fence;
+            }
         }
     }
 
@@ -1358,14 +1559,57 @@ impl VkRenderer {
         atlas_rgba8: Option<AtlasUpdate<'_>>,
         images: &[KittyDrawQuad<'_>],
     ) -> Result<bool, VkError> {
-        if !self.dirty {
+        if !self.dirty
+            || self.swapchain == vk::SwapchainKHR::null()
+            || self.framebuffers.is_empty()
+        {
             return Ok(false);
         }
+
+        let idx = self.frame_index % FRAMES_IN_FLIGHT;
+        let instance_stride = core::mem::size_of::<CellInstance>();
+        let frame_offset_bytes = idx * MAX_INSTANCES_PER_FRAME * instance_stride;
 
         let active_ids: Vec<u32> = images.iter().map(|q| q.image_id).collect();
         self.prune_inactive_kitty_images(&active_ids);
 
-        let mut uploaded_staging: Vec<(usize, AllocatedBuffer)> = Vec::new();
+        // ------------------------------------------------------------------
+        // Cross-frame synchronization.
+        //
+        // * The instance buffer slice, command buffer and fence of this ring
+        //   slot are reused every FRAMES_IN_FLIGHT frames, so that submission
+        //   must have completed before this frame rewrites them.
+        // * The atlas image is shared by all in-flight frames: its transfer
+        //   write must wait for every previous submission, otherwise frame
+        //   N-1/N-2 can still be sampling the texels being overwritten.
+        // * Retired Kitty images and their descriptor sets may still be
+        //   referenced by frames N-1/N-2; they are only freed once all fences
+        //   have signalled. On timeout they are kept (leaked) rather than being
+        //   destroyed while a GPU submission might still read them.
+        // ------------------------------------------------------------------
+        let atlas_pending = atlas_r8.is_some() || atlas_rgba8.is_some();
+        unsafe {
+            self.device
+                .wait_for_fences(&[self.in_flight[idx]], true, u64::MAX)?;
+            if atlas_pending {
+                self.wait_all_in_flight(GPU_SYNC_TIMEOUT_NS)?;
+            }
+            for stale in self.frame_staging[idx].drain(..) {
+                Self::destroy_buffer_with(&self.device, stale);
+            }
+            if !self.retired_kitty_images[idx].is_empty()
+                && self.wait_all_in_flight(GPU_SYNC_TIMEOUT_NS).is_ok()
+            {
+                self.flush_retired_kitty_images(idx);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Kitty image uploads for this frame. Created before acquiring the
+        // swapchain image so a failure here never leaves a signalled acquire
+        // semaphore behind.
+        // ------------------------------------------------------------------
+        let mut uploaded_staging: Vec<(u32, u64, AllocatedBuffer)> = Vec::new();
         let mut draw_sets: Vec<(CellInstance, vk::DescriptorSet)> = Vec::new();
         if !images.is_empty() {
             draw_sets.reserve(images.len());
@@ -1381,9 +1625,15 @@ impl VkRenderer {
                     _ => None,
                 };
                 if let Some((w, h, rgba)) = upload_pixels {
-                    let (gpu_idx, staging) =
-                        self.create_kitty_gpu_image(q.image_id, q.generation, w, h, rgba)?;
-                    uploaded_staging.push((gpu_idx, staging));
+                    match self.create_kitty_gpu_image(q.image_id, q.generation, w, h, rgba) {
+                        Ok((_, staging)) => {
+                            uploaded_staging.push((q.image_id, q.generation, staging));
+                        }
+                        Err(err) => {
+                            unsafe { self.abort_kitty_uploads(&mut uploaded_staging) };
+                            return Err(err);
+                        }
+                    }
                 }
                 if let Some(gpu) = self
                     .kitty_images
@@ -1405,53 +1655,58 @@ impl VkRenderer {
             }
         }
 
-        let idx = self.frame_index % FRAMES_IN_FLIGHT;
+        // ------------------------------------------------------------------
+        // Instance budgets. Very large grids can exceed the bg budget; log the
+        // truncation once instead of silently dropping decorations.
+        // ------------------------------------------------------------------
         let bg_count = bg_instances.len().min(MAX_INSTANCES_PER_FRAME / 2);
+        if bg_instances.len() > bg_count && !self.bg_truncation_logged {
+            self.bg_truncation_logged = true;
+            eprintln!(
+                "term-render-vk: bg instance budget {} exceeded ({} instances); \
+                 decorations truncated",
+                MAX_INSTANCES_PER_FRAME / 2,
+                bg_instances.len()
+            );
+        }
         let remaining = MAX_INSTANCES_PER_FRAME - bg_count;
         let glyph_count = glyph_instances.len().min(remaining);
         let remaining_after_glyph = remaining - glyph_count;
         let color_glyph_count = color_glyph_instances.len().min(remaining_after_glyph);
         let img_count = draw_sets.len().min(remaining_after_glyph - color_glyph_count);
-        let frame_offset_bytes = idx * MAX_INSTANCES_PER_FRAME * core::mem::size_of::<CellInstance>();
-        let glyph_offset_bytes =
-            frame_offset_bytes + bg_count * core::mem::size_of::<CellInstance>();
-        let color_glyph_offset_bytes =
-            glyph_offset_bytes + glyph_count * core::mem::size_of::<CellInstance>();
-        let img_offset_bytes =
-            color_glyph_offset_bytes + color_glyph_count * core::mem::size_of::<CellInstance>();
+        let glyph_offset_bytes = frame_offset_bytes + bg_count * instance_stride;
+        let color_glyph_offset_bytes = glyph_offset_bytes + glyph_count * instance_stride;
+        let img_offset_bytes = color_glyph_offset_bytes + color_glyph_count * instance_stride;
 
-        unsafe {
-            self.device.wait_for_fences(&[self.in_flight[idx]], true, u64::MAX)?;
-            for stale in self.frame_staging[idx].drain(..) {
-                Self::destroy_buffer_with(&self.device, stale);
-            }
-            self.flush_retired_kitty_images(idx);
-
-            let acquire_res = self.swapchain_loader.acquire_next_image(
+        let acquire_res = unsafe {
+            self.swapchain_loader.acquire_next_image(
                 self.swapchain,
                 u64::MAX,
                 self.image_available[idx],
                 vk::Fence::null(),
-            );
-            let image_idx = match acquire_res {
-                Ok((img_idx, _)) => img_idx,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    for (_, st) in uploaded_staging {
-                        self.destroy_buffer(st);
-                    }
-                    self.resize(self.extent.width, self.extent.height)?;
-                    return Ok(false);
-                }
-                Err(e) => {
-                    for (_, st) in uploaded_staging {
-                        self.destroy_buffer(st);
-                    }
-                    return Err(VkError::Vk(e));
-                }
-            };
+            )
+        };
+        let image_idx = match acquire_res {
+            Ok((img_idx, _)) => img_idx,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                unsafe { self.abort_kitty_uploads(&mut uploaded_staging) };
+                self.resize(self.extent.width, self.extent.height)?;
+                return Ok(false);
+            }
+            Err(e) => {
+                unsafe { self.abort_kitty_uploads(&mut uploaded_staging) };
+                return Err(VkError::Vk(e));
+            }
+        };
+        let Some(framebuffer) = self.framebuffers.get(image_idx as usize).copied() else {
+            // Defensive: framebuffers are rebuilt together with the swapchain,
+            // so this is only reachable after a partial rebuild failure. Skip
+            // the frame instead of indexing out of bounds; dirty stays set.
+            unsafe { self.abort_kitty_uploads(&mut uploaded_staging) };
+            return Ok(false);
+        };
 
-            self.device.reset_fences(&[self.in_flight[idx]])?;
-
+        unsafe {
             if bg_count > 0 {
                 let dst = self.instance_buffer.mapped.add(frame_offset_bytes);
                 let src_bytes = bytemuck::cast_slice(&bg_instances[..bg_count]);
@@ -1515,8 +1770,14 @@ impl VkRenderer {
                 )?;
             }
 
-            for (gpu_idx, staging) in &uploaded_staging {
-                let gpu = &self.kitty_images[*gpu_idx];
+            for (image_id, generation, staging) in &uploaded_staging {
+                let Some(gpu) = self
+                    .kitty_images
+                    .iter()
+                    .find(|g| g.image_id == *image_id && g.generation == *generation)
+                else {
+                    continue;
+                };
                 let range = vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
@@ -1585,7 +1846,7 @@ impl VkRenderer {
                 cb,
                 &vk::RenderPassBeginInfo::default()
                     .render_pass(self.render_pass)
-                    .framebuffer(self.framebuffers[image_idx as usize])
+                    .framebuffer(framebuffer)
                     .render_area(vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent: self.extent,
@@ -1678,7 +1939,10 @@ impl VkRenderer {
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
             let sig_sems = [self.render_finished[idx]];
             let cbs = [cb];
-            self.device.queue_submit(
+            // Reset the fence as late as possible: a failure while recording
+            // the command buffer must leave the ring slot waitable.
+            self.device.reset_fences(&[self.in_flight[idx]])?;
+            if let Err(err) = self.device.queue_submit(
                 self.queue,
                 &[vk::SubmitInfo::default()
                     .wait_semaphores(&wait_sems)
@@ -1686,7 +1950,14 @@ impl VkRenderer {
                     .command_buffers(&cbs)
                     .signal_semaphores(&sig_sems)],
                 self.in_flight[idx],
-            )?;
+            ) {
+                // The fence was left unsignaled by the failed submit. The
+                // recorded copy commands never ran, so the fresh Kitty images
+                // and staging buffers can be discarded safely.
+                self.recover_fence_after_failed_submit(idx);
+                self.abort_kitty_uploads(&mut uploaded_staging);
+                return Err(VkError::Vk(err));
+            }
 
             let swapchains = [self.swapchain];
             let image_indices = [image_idx];
@@ -1697,7 +1968,7 @@ impl VkRenderer {
                     .swapchains(&swapchains)
                     .image_indices(&image_indices),
             );
-            for (_, st) in uploaded_staging {
+            for (_, _, st) in uploaded_staging {
                 self.frame_staging[idx].push(st);
             }
             match present_res {
@@ -1708,7 +1979,12 @@ impl VkRenderer {
                 Ok(false) => {}
                 Ok(true) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    self.resize(self.extent.width, self.extent.height)?;
+                    // The image was not presented, so the frame still has to be
+                    // rendered once the swapchain has been recreated.
+                    return match self.resize(self.extent.width, self.extent.height) {
+                        Ok(()) => Ok(false),
+                        Err(err) => Err(err),
+                    };
                 }
                 Err(e) => return Err(VkError::Vk(e)),
             }
@@ -1784,7 +2060,9 @@ impl Drop for VkRenderer {
             self.device.free_memory(self.rgba_atlas.memory, None);
 
             self.device.destroy_render_pass(self.render_pass, None);
-            self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+            if self.swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+            }
             self.device.destroy_device(None);
             self.surface_loader.destroy_surface(self.surface, None);
             self.instance.destroy_instance(None);
@@ -1799,5 +2077,53 @@ mod tests {
     #[test]
     fn cell_instance_layout_matches_shader_stride() {
         assert_eq!(core::mem::size_of::<CellInstance>(), 48);
+    }
+
+    fn surface_format(format: vk::Format, color_space: vk::ColorSpaceKHR) -> vk::SurfaceFormatKHR {
+        vk::SurfaceFormatKHR {
+            format,
+            color_space,
+        }
+    }
+
+    #[test]
+    fn empty_surface_format_list_is_an_error_not_a_panic() {
+        let err = VkRenderer::pick_surface_format(&[]).unwrap_err();
+        assert!(matches!(err, VkError::Vk(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)));
+    }
+
+    #[test]
+    fn srgb_surface_format_is_preferred() {
+        let formats = [
+            surface_format(vk::Format::B8G8R8A8_UNORM, vk::ColorSpaceKHR::SRGB_NONLINEAR),
+            surface_format(vk::Format::R8G8B8A8_SRGB, vk::ColorSpaceKHR::SRGB_NONLINEAR),
+        ];
+        let (format, color_space) = VkRenderer::pick_surface_format(&formats).unwrap();
+        assert_eq!(format, vk::Format::R8G8B8A8_SRGB);
+        assert_eq!(color_space, vk::ColorSpaceKHR::SRGB_NONLINEAR);
+    }
+
+    #[test]
+    fn non_srgb_surface_format_is_used_as_fallback() {
+        let formats = [
+            surface_format(vk::Format::B8G8R8A8_UNORM, vk::ColorSpaceKHR::SRGB_NONLINEAR),
+            surface_format(vk::Format::R8G8B8A8_UNORM, vk::ColorSpaceKHR::SRGB_NONLINEAR),
+        ];
+        let (format, _) = VkRenderer::pick_surface_format(&formats).unwrap();
+        assert_eq!(format, vk::Format::B8G8R8A8_UNORM);
+    }
+
+    #[test]
+    fn composite_alpha_uses_a_supported_mode() {
+        assert_eq!(
+            VkRenderer::pick_composite_alpha(vk::CompositeAlphaFlagsKHR::INHERIT),
+            vk::CompositeAlphaFlagsKHR::INHERIT
+        );
+        assert_eq!(
+            VkRenderer::pick_composite_alpha(
+                vk::CompositeAlphaFlagsKHR::OPAQUE | vk::CompositeAlphaFlagsKHR::INHERIT
+            ),
+            vk::CompositeAlphaFlagsKHR::OPAQUE
+        );
     }
 }

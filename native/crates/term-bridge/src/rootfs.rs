@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::{EVENT_SESSION_CHANGED, LOG_ERROR, LOG_INFO, LOG_WARN, log_message, notify_event, shell_log};
 
@@ -11,6 +11,9 @@ static ROOTFS_STAGE_STATE: AtomicU32 = AtomicU32::new(0);
 static ROOTFS_STAGE_DETAIL: Mutex<String> = Mutex::new(String::new());
 
 const ABI_MARKER: &str = ".starshell-abi";
+
+/// Logs the missing-sysroot diagnostic once instead of on every lookup.
+static WARNED_NO_SYSROOT: AtomicBool = AtomicBool::new(false);
 
 /// Records the sysroot path injected by ArkTS (`context.filesDir + "/sysroot"`)
 /// and propagates `filesDir` down to `procmgr`.
@@ -33,7 +36,7 @@ pub fn sysroot_path() -> Option<PathBuf> {
         .lock()
         .ok()
         .and_then(|guard| guard.clone());
-    if injected.is_none() {
+    if injected.is_none() && !WARNED_NO_SYSROOT.swap(true, Ordering::Relaxed) {
         log_message(LOG_ERROR, "sysroot path not injected by ArkTS yet");
     }
     injected
@@ -43,12 +46,39 @@ pub fn sysroot_path() -> Option<PathBuf> {
 pub fn rootfs_shell() -> Option<PathBuf> {
     let sysroot = sysroot_path()?;
     let bash = sysroot.join("usr/bin/bash");
+    if !bash.is_file() {
+        return None;
+    }
+    // arm64 needs the patched glibc + shim staged next to the sysroot. The x86_64
+    // emulator allows file-backed exec, so it runs the rootfs glibc directly.
+    let staged_abi = std::fs::read_to_string(sysroot.join(ABI_MARKER))
+        .ok()
+        .map(|value| value.trim().to_string());
+    let needs_shim = staged_abi
+        .as_deref()
+        .map(|abi| abi.starts_with("arm64"))
+        .unwrap_or(true);
+    if !needs_shim {
+        return Some(bash);
+    }
     let shim_isolated = sysroot
         .parent()
         .map(|p| p.join("glibc-ohos/libfs_shim_glibc.so"))
         .is_some_and(|p| p.is_file());
     let shim_legacy = sysroot.join("lib/libfs_shim_glibc.so").is_file();
-    (bash.is_file() && (shim_isolated || shim_legacy)).then_some(bash)
+    (shim_isolated || shim_legacy).then_some(bash)
+}
+
+/// Human-readable guest runtime description for logs and the bridge banner.
+pub fn runtime_description(arch: &str) -> String {
+    let glibc_tag = sysroot_path()
+        .and_then(|sysroot| sysroot.parent().map(|p| p.to_path_buf()))
+        .and_then(|files_dir| std::fs::read_to_string(files_dir.join("glibc-ohos/.glibc-build")).ok())
+        .map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty())
+        .map(|tag| format!(" ({tag})"))
+        .unwrap_or_default();
+    format!("Ubuntu 26.04.1 {arch} / glibc 2.43{glibc_tag}")
 }
 
 /// Prepares the staged runtime directory for a specific ABI.
@@ -137,9 +167,12 @@ fn materialize_x86_64_interp(dest: &str) -> bool {
 /// Starts background rootfs extraction and notifies ArkTS via `EVENT_SESSION_CHANGED`.
 pub fn start_rootfs_stage(archive: String, dest: String) -> bool {
     set_injected_sysroot(&dest);
-    if ROOTFS_STAGE_STATE
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
+    // Allow retry after a failure (state 3) instead of latching the runtime unusable.
+    let previous = ROOTFS_STAGE_STATE.load(Ordering::Acquire);
+    if previous == 1
+        || ROOTFS_STAGE_STATE
+            .compare_exchange(previous, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
     {
         return false;
     }
@@ -266,7 +299,13 @@ fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
 
     for (relative, target) in &hardlinks {
         let out = dest.join(relative);
-        let source = dest.join(rootfs_normalize(target));
+        // Hardlink targets come from the archive: clamp absolute/parent paths to `dest`.
+        let target_text = target.to_string_lossy();
+        let clamped = rootfs_normalize(Path::new(target_text.trim_start_matches('/')));
+        let source = dest.join(&clamped);
+        if !source.starts_with(dest) {
+            continue;
+        }
         if source.exists() && !out.exists() {
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -291,6 +330,9 @@ fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
                     &relative.parent().unwrap_or(Path::new("")).join(&raw),
                 ))
             };
+            if !resolved.starts_with(dest) {
+                continue;
+            }
             if let Ok(metadata) = std::fs::metadata(&resolved)
                 && metadata.is_file()
             {
@@ -308,16 +350,7 @@ fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
         }
     }
 
-    let manifest_dir = dest.join(".starshell");
-    std::fs::create_dir_all(&manifest_dir)?;
-    let mut manifest = String::new();
-    for (relative, target) in &links {
-        manifest.push_str(&relative.to_string_lossy());
-        manifest.push('\t');
-        manifest.push_str(target);
-        manifest.push('\n');
-    }
-    std::fs::write(manifest_dir.join("symlinks.tsv"), manifest)?;
+    // No sidecar manifest is written: runtime symlinks are owned by the guest glibc gate.
     let summary = format!(
         "files={files} dirs={dirs} links={} materialized={materialized} hardlinks={}",
         links.len(),

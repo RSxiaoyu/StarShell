@@ -403,7 +403,21 @@ pub mod ffi {
             data: i32,
             out: *mut c_void,
         ) -> GhosttyResult;
+        pub fn ghostty_render_state_row_cells_get_multi(
+            cells: GhosttyRenderStateRowCells,
+            count: usize,
+            keys: *const i32,
+            values: *mut *mut c_void,
+            out_written: *mut usize,
+        ) -> GhosttyResult;
         pub fn ghostty_cell_get(cell: GhosttyCell, data: i32, out: *mut c_void) -> GhosttyResult;
+        pub fn ghostty_cell_get_multi(
+            cell: GhosttyCell,
+            count: usize,
+            keys: *const i32,
+            values: *mut *mut c_void,
+            out_written: *mut usize,
+        ) -> GhosttyResult;
         pub fn ghostty_row_get(row: GhosttyRow, data: i32, out: *mut c_void) -> GhosttyResult;
 
         pub fn ghostty_render_state_image_iterator_new(
@@ -722,6 +736,18 @@ impl VtTerminal {
 
     /// Returns true when the running application enabled DECCKM
     /// (application cursor keys, CSI ? 1 h).
+    /// Last cursor cell observed from the render state, if known.
+    pub fn cursor_cell(&self) -> Option<(u16, u16)> {
+        #[cfg(feature = "ghostty-ffi")]
+        {
+            self.last_cursor
+        }
+        #[cfg(not(feature = "ghostty-ffi"))]
+        {
+            None
+        }
+    }
+
     pub fn cursor_keys_application(&self) -> bool {
         #[cfg(feature = "ghostty-ffi")]
         unsafe {
@@ -995,7 +1021,7 @@ impl VtTerminal {
                         && (nx as usize) < self.cols as usize
                     {
                         let nidx = (ny as usize) * (self.cols as usize) + (nx as usize);
-                        self.cells[nidx].flags |= cell_flags::CURSOR | cell_flags::CURSOR_BAR;
+                        self.cells[nidx].flags |= cell_flags::CURSOR;
                     }
                     self.last_cursor = cur_pos;
                     self.dirty = true;
@@ -1052,55 +1078,73 @@ impl VtTerminal {
                 while ffi::ghostty_render_state_row_cells_next(self.row_cells)
                     && col_idx < self.cols as usize
                 {
+                    // One FFI call per cell for the row-level fields, one for the cell fields.
+                    // The previous per-field loop cost 7 crossings per cell.
                     let mut raw_cell: ffi::GhosttyCell = 0;
-                    let _ = ffi::ghostty_render_state_row_cells_get(
-                        self.row_cells,
-                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
-                        (&mut raw_cell as *mut ffi::GhosttyCell).cast::<c_void>(),
-                    );
-
-                    let mut cp: u32 = 0;
-                    let _ = ffi::ghostty_cell_get(
-                        raw_cell,
-                        ffi::GHOSTTY_CELL_DATA_CODEPOINT,
-                        (&mut cp as *mut u32).cast::<c_void>(),
-                    );
-
-                    let mut wide: i32 = 0;
-                    let _ = ffi::ghostty_cell_get(
-                        raw_cell,
-                        ffi::GHOSTTY_CELL_DATA_WIDE,
-                        (&mut wide as *mut i32).cast::<c_void>(),
-                    );
-
                     let mut fg_rgb = ffi::GhosttyColorRgb {
                         r: 0xE5,
                         g: 0xE9,
                         b: 0xF0,
                     };
-                    let _ = ffi::ghostty_render_state_row_cells_get(
-                        self.row_cells,
-                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
-                        (&mut fg_rgb as *mut ffi::GhosttyColorRgb).cast::<c_void>(),
-                    );
-
                     let mut bg_rgb = ffi::GhosttyColorRgb {
                         r: 0x00,
                         g: 0x00,
                         b: 0x00,
                     };
-                    let _ = ffi::ghostty_render_state_row_cells_get(
-                        self.row_cells,
-                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
-                        (&mut bg_rgb as *mut ffi::GhosttyColorRgb).cast::<c_void>(),
-                    );
-
                     let mut style = ffi::GhosttyStyle::default();
-                    let _ = ffi::ghostty_render_state_row_cells_get(
-                        self.row_cells,
+                    let mut selected = false;
+                    let row_keys = [
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
                         ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
-                        (&mut style as *mut ffi::GhosttyStyle).cast::<c_void>(),
+                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED,
+                    ];
+                    let mut row_values: [*mut c_void; 5] = [
+                        (&mut raw_cell as *mut ffi::GhosttyCell).cast(),
+                        (&mut fg_rgb as *mut ffi::GhosttyColorRgb).cast(),
+                        (&mut bg_rgb as *mut ffi::GhosttyColorRgb).cast(),
+                        (&mut style as *mut ffi::GhosttyStyle).cast(),
+                        (&mut selected as *mut bool).cast(),
+                    ];
+                    let mut row_written = 0usize;
+                    let row_rc = ffi::ghostty_render_state_row_cells_get_multi(
+                        self.row_cells,
+                        row_keys.len(),
+                        row_keys.as_ptr(),
+                        row_values.as_mut_ptr(),
+                        &mut row_written,
                     );
+                    if row_rc != ffi::GHOSTTY_SUCCESS || row_written != row_keys.len() {
+                        // Conservative fallback: a batched read failure must not blank the grid.
+                        for (index, key) in row_keys.iter().enumerate() {
+                            let _ = ffi::ghostty_render_state_row_cells_get(
+                                self.row_cells,
+                                *key,
+                                row_values[index],
+                            );
+                        }
+                    }
+
+                    let mut cp: u32 = 0;
+                    let mut wide: i32 = 0;
+                    let cell_keys = [ffi::GHOSTTY_CELL_DATA_CODEPOINT, ffi::GHOSTTY_CELL_DATA_WIDE];
+                    let mut cell_values: [*mut c_void; 2] = [
+                        (&mut cp as *mut u32).cast(),
+                        (&mut wide as *mut i32).cast(),
+                    ];
+                    let mut cell_written = 0usize;
+                    let cell_rc = ffi::ghostty_cell_get_multi(
+                        raw_cell,
+                        cell_keys.len(),
+                        cell_keys.as_ptr(),
+                        cell_values.as_mut_ptr(),
+                        &mut cell_written,
+                    );
+                    if cell_rc != ffi::GHOSTTY_SUCCESS || cell_written != cell_keys.len() {
+                        let _ = ffi::ghostty_cell_get(raw_cell, cell_keys[0], cell_values[0]);
+                        let _ = ffi::ghostty_cell_get(raw_cell, cell_keys[1], cell_values[1]);
+                    }
 
                     let mut flags = 0u32;
                     if (style.flags & ffi::GHOSTTY_STYLE_FLAG_BOLD) != 0 {
@@ -1127,12 +1171,6 @@ impl VtTerminal {
                     } else if wide == ffi::GHOSTTY_CELL_WIDE_SPACER_TAIL {
                         flags |= cell_flags::WIDE_CONTINUATION;
                     }
-                    let mut selected = false;
-                    let _ = ffi::ghostty_render_state_row_cells_get(
-                        self.row_cells,
-                        ffi::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED,
-                        (&mut selected as *mut bool).cast::<c_void>(),
-                    );
                     if selected {
                         flags |= cell_flags::SELECTED;
                     }
@@ -1140,7 +1178,7 @@ impl VtTerminal {
                         && row_idx == cursor.viewport_y as usize
                         && col_idx == cursor.viewport_x as usize
                     {
-                        flags |= cell_flags::CURSOR | cell_flags::CURSOR_BAR;
+                        flags |= cell_flags::CURSOR;
                     }
 
                     let idx = row_idx * (self.cols as usize) + col_idx;
@@ -1159,7 +1197,7 @@ impl VtTerminal {
                 && (nx as usize) < self.cols as usize
             {
                 let nidx = (ny as usize) * (self.cols as usize) + (nx as usize);
-                self.cells[nidx].flags |= cell_flags::CURSOR | cell_flags::CURSOR_BAR;
+                self.cells[nidx].flags |= cell_flags::CURSOR;
             }
             let _ = ffi::ghostty_render_state_clean(self.render_state);
             self.dirty = true;

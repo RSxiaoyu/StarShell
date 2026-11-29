@@ -129,6 +129,7 @@ pub type AtlasDirty<'a> = (&'a [u8], (u32, u32, u32, u32));
 type StyleKey = (u32, bool, bool);
 type RunCacheBucket = HashMap<Box<str>, Arc<[ShapedGlyph]>>;
 type RunCache = HashMap<StyleKey, RunCacheBucket>;
+type GlyphCache = HashMap<cosmic_text::CacheKey, Option<CachedGlyph>>;
 
 /// Pure-Rust shaping and rasterization engine (`cosmic-text` = `rustybuzz` + `swash`).
 pub struct TextEngine {
@@ -145,6 +146,7 @@ pub struct TextEngine {
     pub atlas_reset_happened: bool,
     atlas_size: u32,
     rgba8_atlas_size: u32,
+    glyph_cache: GlyphCache,
     run_cache: RunCache,
     run_cache_count: usize,
 }
@@ -179,6 +181,7 @@ impl TextEngine {
             atlas_reset_happened: false,
             atlas_size,
             rgba8_atlas_size: rgba8_size,
+            glyph_cache: HashMap::new(),
             run_cache: HashMap::new(),
             run_cache_count: 0,
         }
@@ -196,6 +199,7 @@ impl TextEngine {
         self.rgba8_dirty = true;
         self.rgba8_dirty_rect = Some((0, 0, self.rgba8_atlas_size, self.rgba8_atlas_size));
 
+        self.glyph_cache.clear();
         self.run_cache.clear();
         self.run_cache_count = 0;
         self.atlas_reset_happened = true;
@@ -208,6 +212,8 @@ impl TextEngine {
     pub fn rgba8_atlas_size(&self) -> u32 {
         self.rgba8_atlas_size
     }
+
+
 
     pub fn loaded_face_count(&self) -> usize {
         self.font_system.db().faces().count()
@@ -257,6 +263,19 @@ impl TextEngine {
     }
 
     fn rasterize_phys_glyph(&mut self, cache_key: cosmic_text::CacheKey) -> Option<CachedGlyph> {
+        if let Some(&cached) = self.glyph_cache.get(&cache_key) {
+            return cached;
+        }
+        let rasterized = self.rasterize_glyph_uncached(cache_key);
+        self.glyph_cache.insert(cache_key, rasterized);
+        rasterized
+    }
+
+    /// Rasterizes `cache_key` into the matching atlas without consulting the glyph cache.
+    fn rasterize_glyph_uncached(
+        &mut self,
+        cache_key: cosmic_text::CacheKey,
+    ) -> Option<CachedGlyph> {
         let (w, h, left, top, content, data) = {
             let img = self
                 .swash_cache
@@ -352,14 +371,18 @@ impl TextEngine {
         &mut self,
         text: &str,
         font_px: f32,
-        bold: bool,
-        italic: bool,
+        _bold: bool,
+        _italic: bool,
     ) -> Arc<[ShapedGlyph]> {
         if text.is_empty() {
             return Arc::from([]);
         }
         let size_key = font_px.round() as u32;
-        let style_key = (size_key, bold, italic);
+        // Only the Regular face is bundled. Requesting Weight::BOLD / Style::Italic makes
+        // fontdb fall back to a proportional system face on devices with /system/fonts
+        // (observed: banner glyph advances 18.7/14.8/... instead of mono 20.4), which
+        // breaks the cell grid. Map emphasis to the Regular face until real faces ship.
+        let style_key = (size_key, false, false);
         if let Some(cached) = self.run_cache.get(&style_key).and_then(|m| m.get(text)) {
             return Arc::clone(cached);
         }
@@ -367,10 +390,7 @@ impl TextEngine {
         let line_h = (font_px * 1.32).ceil();
         let metrics = Metrics::new(font_px, line_h);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        let attrs = Attrs::new()
-            .family(Family::Name("JetBrains Mono"))
-            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if italic { Style::Italic } else { Style::Normal });
+        let attrs = Attrs::new().family(Family::Name("JetBrains Mono"));
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
@@ -467,5 +487,46 @@ mod tests {
         let mut engine = TextEngine::new(None, 1024);
         let shaped = engine.shape_run("->!==", 32.0, false, false);
         assert!(!shaped.is_empty());
+    }
+
+    #[test]
+    fn glyph_cache_reuses_atlas_slots_across_runs() {
+        let mut engine = TextEngine::new(None, 1024);
+        let first = engine.shape_run("Hi->", 32.0, false, false);
+        let packed_after_first = (engine.r8_packer.cursor_x, engine.r8_packer.cursor_y);
+        assert!(!engine.glyph_cache.is_empty());
+
+        // Force re-shaping with the atlas intact: glyphs must come from the
+        // glyph cache instead of being packed into fresh atlas slots.
+        engine.run_cache.clear();
+        engine.run_cache_count = 0;
+        let second = engine.shape_run("Hi->", 32.0, false, false);
+
+        assert_eq!(first.len(), second.len());
+        assert_eq!(
+            (engine.r8_packer.cursor_x, engine.r8_packer.cursor_y),
+            packed_after_first
+        );
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert_eq!(a.glyph.uv, b.glyph.uv);
+        }
+    }
+
+    #[test]
+    fn reset_atlas_clears_glyph_and_run_caches() {
+        let mut engine = TextEngine::new(None, 1024);
+        engine.shape_run("Hi", 32.0, false, false);
+        assert!(!engine.glyph_cache.is_empty());
+        assert!(!engine.run_cache.is_empty());
+
+        engine.reset_atlas();
+
+        assert!(engine.glyph_cache.is_empty());
+        assert!(engine.run_cache.is_empty());
+        assert!(engine.atlas_reset_happened);
+        assert_eq!(
+            (engine.r8_packer.cursor_x, engine.r8_packer.cursor_y),
+            (0, 0)
+        );
     }
 }

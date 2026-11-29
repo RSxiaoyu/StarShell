@@ -4,9 +4,9 @@ mod render_loop;
 mod rootfs;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use core::ffi::{c_char, c_int};
 use std::ffi::CString;
@@ -21,7 +21,7 @@ use term_transport::{SessionDriver, SoftPtyDriver};
 use term_vt::{VtTerminal, cell_flags};
 
 use render_loop::{
-    AppState, TabSession, ensure_render_thread, finish_mutation, wait_render_flight_idle,
+    AppState, TabSession, ensure_render_thread, finish_mutation, wait_render_flight_idle_timeout,
     wake_render_thread,
 };
 
@@ -81,7 +81,28 @@ fn bridge_error(message: impl Into<String>) -> napi_ohos::Error {
 pub(crate) const EVENT_SESSION_CHANGED: u32 = 1;
 pub(crate) const EVENT_RENDER_ERROR: u32 = 2;
 
-pub(crate) static STATE: Mutex<Option<AppState>> = Mutex::new(None);
+/// Poison-recovering state cell. A panic inside one holder must not brick the whole app:
+/// unlike a plain `Mutex`, a poisoned lock is recovered instead of failing every subsequent call.
+pub(crate) struct StateCell {
+    inner: Mutex<Option<AppState>>,
+}
+
+impl StateCell {
+    const fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    pub fn lock(&self) -> std::result::Result<MutexGuard<'_, Option<AppState>>, ()> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+}
+
+pub(crate) static STATE: StateCell = StateCell::new();
 
 type SessionEventSink =
     ThreadsafeFunction<(u32, String), (), FnArgs<(u32, String)>, napi_ohos::Status, false, false, 0>;
@@ -119,27 +140,30 @@ unsafe extern "C" {
 
 /// Spawns the default session: the real rootfs bash when the runtime is staged,
 /// otherwise the bundled mksh recovery shell.
-fn spawn_shell(cols: u16, rows: u16) -> (Option<SoftPtyDriver>, Option<String>) {
+/// Returns `(driver, spawn_error, is_recovery)`.
+fn spawn_shell(cols: u16, rows: u16) -> (Option<SoftPtyDriver>, Option<String>, bool) {
     let caps = unsafe { starshell_probe_caps() };
-    if caps.can_jit_rwx
+    // The x86_64 emulator allows file-backed exec, so guest ELFs do not need prctl-rwx.
+    let can_run_guest = caps.can_jit_rwx || cfg!(target_arch = "x86_64");
+    if can_run_guest
         && let Some(bash) = rootfs::rootfs_shell()
         && let Some(path) = bash.to_str()
     {
         match SoftPtyDriver::spawn_elf(path, &["bash", "-i"], cols, rows) {
             Ok(driver) => {
                 shell_log!(LOG_INFO, "session: rootfs bash ({path})");
-                return (Some(driver), None);
+                return (Some(driver), None, false);
             }
             Err(err) => shell_log!(LOG_WARN, "rootfs bash spawn failed: {err}"),
         }
     }
     shell_log!(LOG_WARN, "session: recovery mksh (rootfs bash unavailable)");
     match SoftPtyDriver::spawn("libmksh.so", "starshell_mksh_main", &["mksh", "-i"], cols, rows) {
-        Ok(driver) => (Some(driver), None),
+        Ok(driver) => (Some(driver), None, true),
         Err(err) => {
             let message = format!("initial shell spawn failed: {err}");
             shell_log!(LOG_ERROR, "{message}");
-            (None, Some(message))
+            (None, Some(message), true)
         }
     }
 }
@@ -153,15 +177,34 @@ pub(crate) fn respawn_after_stage() {
     let Some(state) = guard.as_mut() else {
         return;
     };
-    if state.tabs.iter().any(|tab| !tab.dead) {
+    // First launch starts in the recovery shell because rootfs extraction is async.
+    // Upgrade that pristine session in place as soon as the real bash exists.
+    let has_live = state.tabs.iter().any(|tab| !tab.dead);
+    let target = state
+        .tabs
+        .iter()
+        .position(|tab| !tab.dead && tab.is_recovery && !tab.user_input_seen);
+    let idx = match target {
+        Some(index) => index,
+        None if !has_live => state.active_tab,
+        None => return,
+    };
+    let Some(tab_id) = state.tabs.get(idx).map(|tab| tab.id) else {
         return;
-    }
-    let idx = state.active_tab;
+    };
     let (cols, rows) = {
         let vt = &state.tabs[idx].vt;
         (vt.cols(), vt.rows())
     };
-    let (driver, spawn_error) = spawn_shell(cols, rows);
+    let (driver, spawn_error, recovery) = spawn_shell(cols, rows);
+    if recovery {
+        shell_log!(
+            LOG_WARN,
+            "rootfs staged but bash spawn failed: {}",
+            spawn_error.unwrap_or_default()
+        );
+        return;
+    }
     let Some(driver) = driver else {
         shell_log!(
             LOG_ERROR,
@@ -170,8 +213,6 @@ pub(crate) fn respawn_after_stage() {
         );
         return;
     };
-    let id = state.next_tab_id;
-    state.next_tab_id += 1;
     let mut vt = match VtTerminal::new(cols, rows) {
         Ok(vt) => vt,
         Err(err) => {
@@ -179,18 +220,32 @@ pub(crate) fn respawn_after_stage() {
             return;
         }
     };
-    vt.write_bytes(format!("\x1b[38;2;125;207;255mStarShell Tab #{id}\x1b[0m\r\n").as_bytes());
-    state.tabs.push(TabSession {
-        id,
-        vt,
-        driver: Some(driver),
-        dead: false,
-    });
-    state.active_tab = state.tabs.len() - 1;
+    vt.write_bytes(
+        format!("\x1b[38;2;125;207;255mStarShell Tab #{tab_id}\x1b[0m\r\n").as_bytes(),
+    );
+    let old_driver = std::mem::replace(&mut state.tabs[idx].driver, Some(driver));
+    state.tabs[idx].vt = vt;
+    state.tabs[idx].dead = false;
+    state.tabs[idx].is_recovery = false;
+    state.active_tab = idx;
     let _ = finish_mutation(state, true);
-    shell_log!(LOG_INFO, "post-stage session spawned id={id}");
+    shell_log!(
+        LOG_INFO,
+        "recovery session upgraded to rootfs bash (tab {tab_id})"
+    );
     drop(guard);
     wake_render_thread();
+    reap_driver_detached(old_driver);
+}
+
+/// Drops a session driver off the UI thread: closing a session may waitpid for the child.
+pub(crate) fn reap_driver_detached(driver: Option<SoftPtyDriver>) {
+    let Some(driver) = driver else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("starshell-reap".to_string())
+        .spawn(move || drop(driver));
 }
 
 /// Writes UTF-8 input bytes (IME, virtual keys, commands) into the active SoftPTY.
@@ -211,19 +266,18 @@ pub fn write_input(data: String) -> Result<bool> {
         if tab.dead {
             return Err(bridge_error("active session has exited"));
         }
+        // Ctrl+C stays a normal byte: the guest line discipline decides whether it
+        // becomes SIGINT (ISIG) or reaches a raw-mode program such as vim.
+        tab.user_input_seen = true;
         let driver = tab
             .driver
             .as_mut()
             .ok_or_else(|| bridge_error("active session has no shell process"))?;
-        if data == "\x03" {
-            driver
-                .send_signal(2)
-                .map_err(|err| bridge_error(format!("send_signal(2) failed: {err}")))?;
-        } else {
-            driver
-                .write_input(data.as_bytes())
-                .map_err(|err| bridge_error(format!("write_input failed: {err}")))?;
-        }
+        driver
+            .write_input(data.as_bytes())
+            .map_err(|err| bridge_error(format!("write_input failed: {err}")))?;
+        // Best-effort flush; the render thread resumes via POLLOUT when needed.
+        let _ = driver.flush_pending();
     }
     state.cursor_visible = true;
     state.last_blink = Instant::now();
@@ -258,20 +312,19 @@ pub fn handle_key_event(action: u8, key_code: i32, mods: u16, utf8: String) -> R
         return Ok(false);
     }
     {
-        let driver = state
+        let tab = state
             .tabs
             .get_mut(idx)
-            .and_then(|tab| tab.driver.as_mut())
+            .ok_or_else(|| bridge_error("active session disappeared"))?;
+        tab.user_input_seen = true;
+        let driver = tab
+            .driver
+            .as_mut()
             .ok_or_else(|| bridge_error("active session has no shell process"))?;
-        if encoded == [0x03] {
-            driver
-                .send_signal(2)
-                .map_err(|err| bridge_error(format!("send_signal(2) failed: {err}")))?;
-        } else {
-            driver
-                .write_input(&encoded)
-                .map_err(|err| bridge_error(format!("handle_key_event write failed: {err}")))?;
-        }
+        driver
+            .write_input(&encoded)
+            .map_err(|err| bridge_error(format!("handle_key_event write failed: {err}")))?;
+        let _ = driver.flush_pending();
     }
     state.cursor_visible = true;
     state.last_blink = Instant::now();
@@ -382,17 +435,6 @@ pub fn set_cursor_style(style: i32) -> Result<bool> {
     Ok(rendered)
 }
 
-/// Extracts full visible terminal viewport text for native HarmonyOS text selection overlay.
-#[napi]
-pub fn get_viewport_text() -> String {
-    let Ok(guard) = STATE.lock() else {
-        return String::new();
-    };
-    let Some(state) = guard.as_ref() else {
-        return String::new();
-    };
-    state.tabs[state.active_tab].vt.viewport_text()
-}
 
 /// Resets terminal screen and sends a fresh prompt newline.
 #[napi]
@@ -440,7 +482,7 @@ pub fn create_tab() -> Result<u32> {
     let mut vt = VtTerminal::new(cols, rows)
         .map_err(|err| bridge_error(format!("vt init failed: {err}")))?;
     vt.write_bytes(format!("\x1b[38;2;125;207;255mStarShell Tab #{id}\x1b[0m\r\n").as_bytes());
-    let (driver, spawn_error) = spawn_shell(cols, rows);
+    let (driver, spawn_error, is_recovery) = spawn_shell(cols, rows);
     let driver = driver.ok_or_else(|| {
         bridge_error(spawn_error.unwrap_or_else(|| "failed to spawn session".to_string()))
     })?;
@@ -451,6 +493,8 @@ pub fn create_tab() -> Result<u32> {
         vt,
         driver: Some(driver),
         dead: false,
+        is_recovery,
+        user_input_seen: false,
     });
     state.active_tab = state.tabs.len() - 1;
     let _ = finish_mutation(state, true);
@@ -495,14 +539,16 @@ pub fn close_tab(tab_id: u32) -> Result<u32> {
         return Err(bridge_error(format!("session {tab_id} not found")));
     };
     let active_id = state.tabs[state.active_tab].id;
-    let removed = state.tabs.remove(idx);
+    let mut removed = state.tabs.remove(idx);
     shell_log!(
         LOG_INFO,
         "closing session {} remaining={}",
         removed.id,
         state.tabs.len()
     );
-    drop(removed);
+    // Closing a session kills and reaps the guest process, which can block: keep it
+    // out of the state lock and off the UI thread.
+    let removed_driver = removed.driver.take();
     state.active_tab = state
         .tabs
         .iter()
@@ -513,6 +559,7 @@ pub fn close_tab(tab_id: u32) -> Result<u32> {
     let next_active = state.tabs[state.active_tab].id;
     drop(guard);
     wake_render_thread();
+    reap_driver_detached(removed_driver);
     Ok(next_active)
 }
 
@@ -525,9 +572,17 @@ pub fn set_font_scale(scale: f64) -> Result<bool> {
     let state = guard
         .as_mut()
         .ok_or_else(|| bridge_error("terminal surface is not ready"))?;
+    let previous_px = (BASE_FONT_PX * state.font_scale).round() as i32;
     state.font_scale = (scale as f32).clamp(0.6, 2.0);
-    state.text.reset_atlas();
-    state.recompute_grid();
+    let next_px = (BASE_FONT_PX * state.font_scale).round() as i32;
+    // Re-rasterize glyphs only when the pixel size really changed; otherwise keep
+    // the atlas (cached sizes are evicted on atlas pressure instead of per event).
+    if next_px != previous_px {
+        state.text.reset_atlas();
+    }
+    state.recompute_grid_metrics();
+    // Debounce the VT/PTY reflow instead of sending TIOCSWINSZ on every pinch event.
+    state.pending_resize_until = Some(Instant::now() + Duration::from_millis(60));
     let rendered = finish_mutation(state, true);
     drop(guard);
     wake_render_thread();
@@ -614,12 +669,17 @@ pub fn get_cursor_rect() -> CursorRect {
     };
     let tab = &state.tabs[state.active_tab];
     let cols = tab.vt.cols() as usize;
+    // Cached from the last render-state sync: avoids a full-grid scan per keystroke.
     let cursor = tab
         .vt
-        .cells()
-        .iter()
-        .position(|cell| (cell.flags & cell_flags::CURSOR) != 0)
-        .map(|index| (index % cols.max(1), index / cols.max(1)))
+        .cursor_cell()
+        .or_else(|| {
+            tab.vt
+                .cells()
+                .iter()
+                .position(|cell| (cell.flags & cell_flags::CURSOR) != 0)
+                .map(|index| ((index % cols.max(1)) as u16, (index / cols.max(1)) as u16))
+        })
         .unwrap_or((0, 0));
     CursorRect {
         left: f64::from(SIDE_PAD_PX) + cursor.0 as f64 * f64::from(state.cell_w_px),
@@ -712,16 +772,6 @@ pub fn selection_clear() -> bool {
     ok
 }
 
-#[napi]
-pub fn selection_active() -> bool {
-    let Ok(guard) = STATE.lock() else {
-        return false;
-    };
-    let Some(state) = guard.as_ref() else {
-        return false;
-    };
-    state.tabs[state.active_tab].vt.selection_active()
-}
 
 #[napi]
 pub fn selection_text() -> String {
@@ -836,22 +886,20 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
     } else {
         "arm64"
     };
+    let can_run_guest = caps.can_jit_rwx || cfg!(target_arch = "x86_64");
     let has_rootfs = rootfs::rootfs_shell().is_some();
-    let shell_label = if caps.can_jit_rwx && has_rootfs {
+    let shell_label = if can_run_guest && has_rootfs {
         "ubuntu bash"
     } else {
         "recovery mksh"
     };
-    shell_log!(
-        LOG_INFO,
-        "guest runtime: {} (only supported rootfs: Ubuntu 24.04 / glibc 2.39)",
-        if has_rootfs {
-            format!("Ubuntu 24.04 {guest_arch} / glibc 2.39")
-        } else {
-            "none".to_string()
-        }
-    );
-    if !caps.can_jit_rwx {
+    let runtime_label = if has_rootfs {
+        rootfs::runtime_description(guest_arch)
+    } else {
+        "none".to_string()
+    };
+    shell_log!(LOG_INFO, "guest runtime: {runtime_label}");
+    if !can_run_guest {
         shell_log!(
             LOG_WARN,
             "prctl-rwx unavailable: guest ELF execution is unsupported on this device, using the recovery shell"
@@ -877,7 +925,7 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
     );
     vt.write_bytes(banner.as_bytes());
 
-    let (driver, last_error) = spawn_shell(cols, rows);
+    let (driver, last_error, is_recovery) = spawn_shell(cols, rows);
     if driver.is_some() {
         shell_log!(
             LOG_INFO,
@@ -891,6 +939,8 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
             vt,
             driver,
             dead: false,
+            is_recovery,
+            user_input_seen: false,
         }],
         active_tab: 0,
         next_tab_id: 2,
@@ -1005,13 +1055,11 @@ fn on_surface_changed(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
 }
 
 fn on_surface_destroyed(_xcomponent: XComponentRaw, _win: WindowRaw) -> Result<()> {
-    let mut destroyed = None;
     if let Ok(mut guard) = STATE.lock()
         && let Some(state) = guard.as_mut()
     {
         state.surface_gen = state.surface_gen.wrapping_add(1);
         state.known_kitty_images.clear();
-        destroyed = state.renderer.take();
         state.force_render = false;
         shell_log!(
             LOG_INFO,
@@ -1019,8 +1067,23 @@ fn on_surface_destroyed(_xcomponent: XComponentRaw, _win: WindowRaw) -> Result<(
             state.tabs.len()
         );
     }
+    // Never destroy a renderer while a submitted frame may still reference it: wait for
+    // the render thread to leave its in-flight section, then take the renderer out.
+    if !wait_render_flight_idle_timeout(Duration::from_secs(2)) {
+        shell_log!(
+            LOG_ERROR,
+            "render flight did not settle before surface destroy; keeping the renderer alive"
+        );
+        wake_render_thread();
+        return Ok(());
+    }
+    let mut destroyed = None;
+    if let Ok(mut guard) = STATE.lock()
+        && let Some(state) = guard.as_mut()
+    {
+        destroyed = state.renderer.take();
+    }
     drop(destroyed);
-    wait_render_flight_idle();
     wake_render_thread();
     Ok(())
 }

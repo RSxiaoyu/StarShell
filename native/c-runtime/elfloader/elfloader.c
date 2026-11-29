@@ -13,6 +13,7 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -24,6 +25,19 @@
 #define PAGE_SZ 4096UL
 #define PAGE_DOWN(x) ((x) & ~(PAGE_SZ - 1))
 #define PAGE_UP(x)   (((x) + PAGE_SZ - 1) & ~(PAGE_SZ - 1))
+
+/* MAP_FIXED_NOREPLACE keeps ET_EXEC from silently clobbering a live host
+   mapping at its link-time address. Fall back to the value from <linux/mman.h>
+   on toolchains that predate the wrapper header. */
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
+/* Limits for untrusted ELF images: a malformed header must fail closed
+   (-ENOEXEC) before a single byte is mapped. */
+#define ELF_MAX_PHDRS      1024u
+#define ELF_MAX_LOAD_SEGS  64u
+#define ELF_MAX_LOAD_SPAN  (1024UL * 1024UL * 1024UL) /* 1 GiB of virtual span */
 
 static void flush_icache_range(uintptr_t start, size_t len) {
 #if defined(__aarch64__)
@@ -63,6 +77,94 @@ static int elf_prot_to_mmap(uint32_t p_flags) {
     return prot;
 }
 
+/* `off`/`len` come straight from the file; subtract instead of adding so the
+   containment check itself can never wrap. */
+static int elf_range_ok(uint64_t off, uint64_t len, uint64_t limit) {
+    return off <= limit && len <= limit - off;
+}
+
+/* Header geometry that every later pread/mmap depends on. */
+static int validate_elf_ehdr(const Elf64_Ehdr *ehdr, uint64_t file_size) {
+    if (ehdr->e_type != ET_EXEC && ehdr->e_type != ET_DYN) {
+        return -ENOEXEC;
+    }
+    if (ehdr->e_phentsize != sizeof(Elf64_Phdr)) {
+        return -ENOEXEC;
+    }
+    if (ehdr->e_phnum == 0 || ehdr->e_phnum > ELF_MAX_PHDRS) {
+        return -ENOEXEC;
+    }
+    uint64_t ph_bytes = (uint64_t)ehdr->e_phnum * sizeof(Elf64_Phdr);
+    if (!elf_range_ok(ehdr->e_phoff, ph_bytes, file_size)) {
+        return -ENOEXEC;
+    }
+    return 0;
+}
+
+/* Cross-checks the program headers against the real file size: PT_LOAD bounds,
+   p_filesz/p_memsz monotonicity, vaddr arithmetic and the PT_INTERP string.
+   On success it reports the PT_LOAD virtual span and the interpreter path
+   (empty when the image is static). Nothing is mapped when this fails. */
+static int validate_elf_image(int fd, const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
+                              uint64_t file_size, uintptr_t *out_min_vaddr,
+                              uintptr_t *out_max_vaddr, char *interp_path, size_t interp_cap) {
+    if (interp_path && interp_cap > 0) {
+        interp_path[0] = '\0';
+    }
+    uintptr_t min_vaddr = UINTPTR_MAX;
+    uintptr_t max_vaddr = 0;
+    unsigned load_segs = 0;
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
+        const Elf64_Phdr *ph = &phdrs[i];
+        if (ph->p_type == PT_LOAD) {
+            if (ph->p_memsz == 0) {
+                continue; /* nothing to map or protect */
+            }
+            if (ph->p_filesz > ph->p_memsz) {
+                return -ENOEXEC;
+            }
+            if (!elf_range_ok(ph->p_offset, ph->p_filesz, file_size)) {
+                return -ENOEXEC;
+            }
+            if (ph->p_vaddr > (uint64_t)UINTPTR_MAX - ph->p_memsz) {
+                return -ENOEXEC; /* p_vaddr + p_memsz would wrap */
+            }
+            if (++load_segs > ELF_MAX_LOAD_SEGS) {
+                return -ENOEXEC;
+            }
+            if ((uintptr_t)ph->p_vaddr < min_vaddr) {
+                min_vaddr = (uintptr_t)ph->p_vaddr;
+            }
+            uintptr_t seg_end = (uintptr_t)(ph->p_vaddr + ph->p_memsz);
+            if (seg_end > max_vaddr) {
+                max_vaddr = seg_end;
+            }
+        } else if (ph->p_type == PT_INTERP && interp_path && interp_cap > 0) {
+            if (ph->p_filesz == 0 || !elf_range_ok(ph->p_offset, ph->p_filesz, file_size)) {
+                return -ENOEXEC;
+            }
+            size_t len = ph->p_filesz < interp_cap ? (size_t)ph->p_filesz : interp_cap - 1;
+            if (pread(fd, interp_path, len, (off_t)ph->p_offset) != (ssize_t)len) {
+                return -ENOEXEC;
+            }
+            interp_path[len] = '\0';
+        }
+    }
+    if (load_segs == 0 || min_vaddr >= max_vaddr) {
+        return -ENOEXEC;
+    }
+    /* PAGE_UP(max_vaddr) and the resulting span must not wrap. */
+    if (max_vaddr > UINTPTR_MAX - (PAGE_SZ - 1)) {
+        return -ENOEXEC;
+    }
+    if (PAGE_UP(max_vaddr) - PAGE_DOWN(min_vaddr) > (uintptr_t)ELF_MAX_LOAD_SPAN) {
+        return -ENOEXEC;
+    }
+    *out_min_vaddr = min_vaddr;
+    *out_max_vaddr = max_vaddr;
+    return 0;
+}
+
 static int load_elf_image(const char *path,
                           starshell_elf_info_t *out,
                           char *interp_path,
@@ -90,9 +192,25 @@ static int load_elf_image(const char *path,
 #endif
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
         ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
+        ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
+        ehdr.e_version != EV_CURRENT ||
         ehdr.e_machine != expected_machine) {
         close(fd);
         return -ENOEXEC;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return -ENOEXEC;
+    }
+    uint64_t file_size = (uint64_t)st.st_size;
+
+    int rc = validate_elf_ehdr(&ehdr, file_size);
+    if (rc != 0) {
+        close(fd);
+        return rc;
     }
 
     Elf64_Phdr *phdrs = calloc(ehdr.e_phnum, sizeof(Elf64_Phdr));
@@ -107,36 +225,32 @@ static int load_elf_image(const char *path,
         return -ENOEXEC;
     }
 
-    uintptr_t min_vaddr = UINTPTR_MAX;
+    uintptr_t min_vaddr = 0;
     uintptr_t max_vaddr = 0;
-    if (interp_path && interp_cap > 0) {
-        interp_path[0] = '\0';
-    }
-
-    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        if (phdrs[i].p_type == PT_LOAD) {
-            if (phdrs[i].p_vaddr < min_vaddr) min_vaddr = phdrs[i].p_vaddr;
-            uintptr_t seg_end = phdrs[i].p_vaddr + phdrs[i].p_memsz;
-            if (seg_end > max_vaddr) max_vaddr = seg_end;
-        } else if (phdrs[i].p_type == PT_INTERP && interp_path && interp_cap > 0) {
-            size_t len = phdrs[i].p_filesz < interp_cap ? phdrs[i].p_filesz : interp_cap - 1;
-            if (pread(fd, interp_path, len, (off_t)phdrs[i].p_offset) == (ssize_t)len) {
-                interp_path[len] = '\0';
-            }
-        }
-    }
-
-    if (min_vaddr >= max_vaddr) {
+    rc = validate_elf_image(fd, &ehdr, phdrs, file_size, &min_vaddr, &max_vaddr,
+                            interp_path, interp_cap);
+    if (rc != 0) {
         free(phdrs);
         close(fd);
-        return -ENOEXEC;
+        return rc;
     }
 
     size_t total_span = PAGE_UP(max_vaddr) - PAGE_DOWN(min_vaddr);
-    void *hint = (ehdr.e_type == ET_DYN) ? NULL : (void *)PAGE_DOWN(min_vaddr);
-    int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | ((ehdr.e_type == ET_EXEC) ? MAP_FIXED : 0);
 
+    /* ET_EXEC must land on its link-time addresses. Prefer
+       MAP_FIXED_NOREPLACE so a colliding host mapping fails with EEXIST
+       instead of being silently replaced; pre-4.17 kernels return EINVAL for
+       the unknown flag, so fall back to MAP_FIXED exactly once. */
+    void *hint = (ehdr.e_type == ET_DYN) ? NULL : (void *)PAGE_DOWN(min_vaddr);
+    int map_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    if (ehdr.e_type == ET_EXEC) {
+        map_flags |= MAP_FIXED_NOREPLACE;
+    }
     void *base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+    if (base == MAP_FAILED && ehdr.e_type == ET_EXEC && errno == EINVAL) {
+        map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+        base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+    }
     if (base == MAP_FAILED) {
         int err = errno;
         free(phdrs);
@@ -149,7 +263,7 @@ static int load_elf_image(const char *path,
                               : 0;
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        if (phdrs[i].p_type != PT_LOAD) continue;
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
         uintptr_t seg_start = load_bias + phdrs[i].p_vaddr;
         if (phdrs[i].p_filesz > 0) {
             ssize_t got = pread(fd, (void *)seg_start, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset);
