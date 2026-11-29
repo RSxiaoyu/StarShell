@@ -18,19 +18,10 @@
 #define SYM_MAGIC  "STARSHELL_SYM:"
 
 const char *starshell_guest_root(void);
-void starshell_normalize_path(char *path);
-void starshell_ensure_parent_dirs(const char *host_path);
-int starshell_copy_file_host(const char *src, const char *dst);
-
-const char *starshell_guest_to_host_raw(const char *path, char *buf, size_t cap);
-const char *starshell_remap_sys_path(const char *path, char *buf, size_t cap);
-void starshell_strip_guest_root(char *path);
-int starshell_host_path_for_dirfd(int dirfd, const char *path, char *out, size_t cap);
-
 int starshell_make_sidecar_path(const char *linkpath, char *out, size_t cap);
 int starshell_read_sidecar_host(const char *host_path, char *target, size_t cap);
-int starshell_write_sidecar_host(const char *target, const char *host_link);
-int starshell_sidecar_exists_at(int dirfd, const char *pathname, char *target_out, size_t cap);
+const char *starshell_remap_sys_path(const char *path, char *buf, size_t cap);
+void starshell_strip_guest_root(char *path);
 
 #ifdef STARSHELL_GLIBC_EXEC
 struct starshell_gate_hooks {

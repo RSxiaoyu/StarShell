@@ -1,7 +1,6 @@
 #include "fs_shim_internal.h"
 
 #ifdef STARSHELL_GLIBC_EXEC
-#include <dirent.h>
 #include <link.h>
 #include <signal.h>
 #include <ucontext.h>
@@ -84,20 +83,49 @@ static void starshell_guest_env_init(void) {
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
 
+/* Kernel struct linux_dirent64.  The gate folds .starshell_sym sidecars into
+   guest-visible getdents64 results, so /proc/self/fd can be scanned with raw
+   syscalls instead of opendir/readdir/dirent.h. */
+struct shim_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[];
+};
+
+/* Collect every open fd in [first, last] from /proc/self/fd.  Returns the
+   number collected, or -1 when the directory could not be opened. */
+static int shim_collect_open_fds(unsigned int first, unsigned int last, int *fds, int cap) {
+    int dfd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/fd",
+                           O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dfd < 0) return -1;
+    int nfds = 0;
+    char buf[4096];
+    for (;;) {
+        long len = (long)syscall(SYS_getdents64, dfd, buf, sizeof(buf));
+        if (len <= 0) break;
+        for (long off = 0; off < len;) {
+            struct shim_dirent64 *d = (struct shim_dirent64 *)(buf + off);
+            if (d->d_reclen < 19 || off + (long)d->d_reclen > len) {
+                off = len;
+                break;
+            }
+            off += (long)d->d_reclen;
+            if (d->d_name[0] < '0' || d->d_name[0] > '9') continue;
+            unsigned int fd = (unsigned int)atoi(d->d_name);
+            if ((int)fd != dfd && fd >= first && fd <= last && nfds < cap) fds[nfds++] = (int)fd;
+        }
+    }
+    syscall(SYS_close, dfd);
+    return nfds;
+}
+
 __attribute__((visibility("default")))
 int close_range(unsigned int first, unsigned int last, int flags) {
-    DIR *d = opendir("/proc/self/fd");
-    if (d) {
-        int dfd = dirfd(d);
-        int fds[1024];
-        int nfds = 0;
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-            unsigned int fd = (unsigned int)atoi(de->d_name);
-            if ((int)fd != dfd && fd >= first && fd <= last && nfds < 1024) fds[nfds++] = (int)fd;
-        }
-        closedir(d);
+    int fds[1024];
+    int nfds = shim_collect_open_fds(first, last, fds, 1024);
+    if (nfds >= 0) {
         for (int i = 0; i < nfds; i++) {
             if (flags & CLOSE_RANGE_CLOEXEC) {
                 int fl = fcntl(fds[i], F_GETFD);
@@ -204,50 +232,5 @@ static void starshell_crash_dbg_init(void) {
         sigemptyset(&sa.sa_mask);
         sigaction(sigs[i], &sa, NULL);
     }
-}
-
-static int shim_readdir_filter_name(DIR *dirp, char *d_name, unsigned char *d_type) {
-    size_t nlen = strlen(d_name);
-    size_t slen = sizeof(SYM_SUFFIX) - 1;
-    if (nlen <= slen || strcmp(d_name + nlen - slen, SYM_SUFFIX) != 0) {
-        return 1;
-    }
-    char base[256];
-    size_t blen = nlen - slen;
-    if (blen >= sizeof(base)) return 1;
-    memcpy(base, d_name, blen);
-    base[blen] = '\0';
-    int dfd = dirfd(dirp);
-    struct stat st;
-    if (dfd >= 0 && syscall(SYS_newfstatat, dfd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-        return 0; /* Real entry exists; hide duplicate sidecar. */
-    }
-    d_name[blen] = '\0';
-    *d_type = DT_LNK;
-    return 1;
-}
-
-__attribute__((visibility("default")))
-struct dirent *readdir(DIR *dirp) {
-    static struct dirent *(*real)(DIR *);
-    if (!real) real = (struct dirent *(*)(DIR *))dlsym(RTLD_NEXT, "readdir");
-    if (!real) return NULL;
-    struct dirent *de;
-    while ((de = real(dirp)) != NULL) {
-        if (shim_readdir_filter_name(dirp, de->d_name, &de->d_type)) return de;
-    }
-    return NULL;
-}
-
-__attribute__((visibility("default")))
-struct dirent64 *readdir64(DIR *dirp) {
-    static struct dirent64 *(*real)(DIR *);
-    if (!real) real = (struct dirent64 *(*)(DIR *))dlsym(RTLD_NEXT, "readdir64");
-    if (!real) return NULL;
-    struct dirent64 *de;
-    while ((de = real(dirp)) != NULL) {
-        if (shim_readdir_filter_name(dirp, de->d_name, &de->d_type)) return de;
-    }
-    return NULL;
 }
 #endif
