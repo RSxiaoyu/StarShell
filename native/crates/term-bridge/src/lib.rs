@@ -4,7 +4,7 @@ mod render_loop;
 mod rootfs;
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -80,6 +80,20 @@ fn bridge_error(message: impl Into<String>) -> napi_ohos::Error {
 /// Event kinds pushed to ArkTS through `set_event_sink`.
 pub(crate) const EVENT_SESSION_CHANGED: u32 = 1;
 pub(crate) const EVENT_RENDER_ERROR: u32 = 2;
+/// OSC 52 / Kitty clipboard **write** from the guest; ArkTS copies the detail to the
+/// system clipboard. There is deliberately no read event: guest programs must never
+/// be able to read the user clipboard through the terminal.
+pub(crate) const EVENT_CLIPBOARD_WRITE: u32 = 3;
+
+/// Routes OSC 52 / Kitty clipboard writes from the guest to ArkTS. The sink is
+/// installed on every terminal; clipboard **reads** stay unsupported by design.
+fn install_clipboard_sink(vt: &mut VtTerminal) {
+    let sink: Arc<term_vt::ClipboardTextSink> = Arc::new(|text: &str| {
+        notify_event(EVENT_CLIPBOARD_WRITE, text);
+        true
+    });
+    vt.set_clipboard_text_sink(sink);
+}
 
 /// Poison-recovering state cell. A panic inside one holder must not brick the whole app:
 /// unlike a plain `Mutex`, a poisoned lock is recovered instead of failing every subsequent call.
@@ -220,10 +234,11 @@ pub(crate) fn respawn_after_stage() {
             return;
         }
     };
+    install_clipboard_sink(&mut vt);
     vt.write_bytes(
         format!("\x1b[38;2;125;207;255mStarShell Tab #{tab_id}\x1b[0m\r\n").as_bytes(),
     );
-    let old_driver = std::mem::replace(&mut state.tabs[idx].driver, Some(driver));
+    let old_driver = state.tabs[idx].driver.replace(driver);
     state.tabs[idx].vt = vt;
     state.tabs[idx].dead = false;
     state.tabs[idx].is_recovery = false;
@@ -481,6 +496,7 @@ pub fn create_tab() -> Result<u32> {
     let id = state.next_tab_id;
     let mut vt = VtTerminal::new(cols, rows)
         .map_err(|err| bridge_error(format!("vt init failed: {err}")))?;
+    install_clipboard_sink(&mut vt);
     vt.write_bytes(format!("\x1b[38;2;125;207;255mStarShell Tab #{id}\x1b[0m\r\n").as_bytes());
     let (driver, spawn_error, is_recovery) = spawn_shell(cols, rows);
     let driver = driver.ok_or_else(|| {
@@ -919,6 +935,7 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
 
     let mut vt =
         VtTerminal::new(cols, rows).map_err(|err| bridge_error(format!("vt init failed: {err}")))?;
+    install_clipboard_sink(&mut vt);
     let banner = format!(
         "\x1b[1;38;2;125;207;255mStarShell\x1b[0m \x1b[38;2;158;206;106m{shell_label}\x1b[0m | caps: fork={} exec={} jit={} (err={}) -> {}\r\n",
         caps.can_fork, caps.can_exec, caps.can_jit_rwx, caps.jit_errno, route
@@ -960,6 +977,7 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         pending_resize_until: None,
         force_render: true,
         surface_gen: 0,
+        surface_valid: true,
         known_kitty_images: HashMap::new(),
         last_error,
     })
@@ -998,6 +1016,7 @@ fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
     match guard.as_mut() {
         Some(state) => {
             state.surface_gen = state.surface_gen.wrapping_add(1);
+            state.surface_valid = true;
             state.known_kitty_images.clear();
             old_renderer = std::mem::replace(&mut state.renderer, renderer);
             state.width = width;
@@ -1059,6 +1078,7 @@ fn on_surface_destroyed(_xcomponent: XComponentRaw, _win: WindowRaw) -> Result<(
         && let Some(state) = guard.as_mut()
     {
         state.surface_gen = state.surface_gen.wrapping_add(1);
+        state.surface_valid = false;
         state.known_kitty_images.clear();
         state.force_render = false;
         shell_log!(
@@ -1087,6 +1107,8 @@ fn on_surface_destroyed(_xcomponent: XComponentRaw, _win: WindowRaw) -> Result<(
     wake_render_thread();
     Ok(())
 }
+
+
 
 static XCOMPONENT_READY: AtomicBool = AtomicBool::new(false);
 

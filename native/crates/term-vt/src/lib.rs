@@ -1,5 +1,7 @@
 //! Safe wrapper around `libghostty-vt` 1.0 C ABI and terminal grid state.
 
+use std::sync::Arc;
+
 use thiserror::Error;
 
 /// Errors returned by the VT state machine.
@@ -10,6 +12,15 @@ pub enum VtError {
     #[error("libghostty-vt call failed (code {0})")]
     NativeInit(i32),
 }
+
+/// Maximum clipboard text size accepted from a program, in bytes (256 KiB).
+pub const CLIPBOARD_TEXT_MAX_BYTES: usize = 256 * 1024;
+
+/// Receives text a program asked to place on the clipboard (OSC 52).
+///
+/// Returning false denies the write. The sink runs synchronously on the VT
+/// write path, so it must not re-enter the terminal.
+pub type ClipboardTextSink = dyn Fn(&str) -> bool + Send + Sync;
 
 /// Packed RGBA8 color.
 #[repr(C)]
@@ -130,6 +141,12 @@ pub mod ffi {
     pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: i32 = 11;
     pub const GHOSTTY_TERMINAL_DATA_MODE: i32 = 37;
     pub const GHOSTTY_TERMINAL_OPT_SELECTION: i32 = 22;
+    pub const GHOSTTY_TERMINAL_OPT_USERDATA: i32 = 1;
+    pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE: i32 = 27;
+    pub const GHOSTTY_CLIPBOARD_LOCATION_STANDARD: i32 = 0;
+    pub const GHOSTTY_CLIPBOARD_LOCATION_SELECTION: i32 = 1;
+    pub const GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS: i32 = 0;
+    pub const GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED: i32 = 1;
     pub const GHOSTTY_POINT_TAG_VIEWPORT: i32 = 1;
     pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED: i32 = 7;
     /// DEC private mode 1 (DECCKM), packed by ghostty_mode_new(1, false).
@@ -285,6 +302,69 @@ pub mod ffi {
         pub end: GhosttyGridRef,
         pub rectangle: bool,
     }
+
+    /// One MIME representation of a clipboard write (GhosttyClipboardContent).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct GhosttyClipboardContent {
+        pub mime: GhosttyString,
+        pub data: GhosttyString,
+    }
+
+    /// Reply to a clipboard write (GhosttyClipboardWriteReply, sized struct).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct GhosttyClipboardWriteReply {
+        pub size: usize,
+        pub result: i32,
+        pub remember: bool,
+    }
+
+    /// A program's clipboard write request (GhosttyClipboardWrite).
+    ///
+    /// Borrowed for the duration of the clipboard-write callback only.
+    #[repr(C)]
+    pub struct GhosttyClipboardWrite {
+        pub location: i32,
+        pub contents: *const GhosttyClipboardContent,
+        pub contents_len: usize,
+        pub name: GhosttyString,
+        pub granted: bool,
+        pub can_remember: bool,
+        pub ctx: *const c_void,
+        pub reply: Option<
+            unsafe extern "C" fn(
+                write: *const GhosttyClipboardWrite,
+                reply: *const GhosttyClipboardWriteReply,
+            ),
+        >,
+    }
+
+    /// C callback type for GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE.
+    pub type GhosttyTerminalClipboardWriteFn = unsafe extern "C" fn(
+        terminal: GhosttyTerminal,
+        userdata: *mut c_void,
+        write: *const GhosttyClipboardWrite,
+    );
+
+    // The C header freezes these layouts: 64 bytes for the write request on
+    // 64-bit targets and a 16-byte sized reply struct.
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(core::mem::size_of::<GhosttyClipboardContent>() == 32);
+        assert!(core::mem::size_of::<GhosttyClipboardWriteReply>() == 16);
+        assert!(core::mem::offset_of!(GhosttyClipboardWriteReply, result) == 8);
+        assert!(core::mem::offset_of!(GhosttyClipboardWriteReply, remember) == 12);
+        assert!(core::mem::size_of::<GhosttyClipboardWrite>() == 64);
+        assert!(core::mem::offset_of!(GhosttyClipboardWrite, location) == 0);
+        assert!(core::mem::offset_of!(GhosttyClipboardWrite, contents) == 8);
+        assert!(core::mem::offset_of!(GhosttyClipboardWrite, contents_len) == 16);
+        assert!(core::mem::offset_of!(GhosttyClipboardWrite, name) == 24);
+        assert!(core::mem::offset_of!(GhosttyClipboardWrite, granted) == 40);
+        assert!(core::mem::offset_of!(GhosttyClipboardWrite, can_remember) == 41);
+        assert!(core::mem::offset_of!(GhosttyClipboardWrite, ctx) == 48);
+        assert!(core::mem::offset_of!(GhosttyClipboardWrite, reply) == 56);
+    };
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -515,11 +595,140 @@ pub struct VtTerminal {
     selection_active: bool,
     /// Viewport cell where the current drag selection started.
     selection_anchor: Option<(u16, u16)>,
+    /// Owns the userdata pointer installed on the raw terminal; boxed so its
+    /// address stays fixed while the terminal moves.
+    #[cfg(feature = "ghostty-ffi")]
+    clipboard_ctx: Box<ClipboardCtx>,
 }
 
 // SAFETY: `VtTerminal` owns its opaque `libghostty-vt` handles exclusively and is guarded by `Mutex`.
 #[cfg(feature = "ghostty-ffi")]
 unsafe impl Send for VtTerminal {}
+
+/// Per-terminal state behind GHOSTTY_TERMINAL_OPT_USERDATA.
+///
+/// Heap-allocated so its address is stable across `VtTerminal` moves; the
+/// native terminal keeps this pointer for every callback it invokes.
+#[cfg(feature = "ghostty-ffi")]
+struct ClipboardCtx {
+    sink: Option<Arc<ClipboardTextSink>>,
+}
+
+/// Clipboard-write callback for GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE (OSC 52).
+///
+/// Runs synchronously inside `ghostty_terminal_vt_write`: it must not panic and
+/// must answer every request, because returning without a reply denies it.
+#[cfg(feature = "ghostty-ffi")]
+unsafe extern "C" fn clipboard_write_callback(
+    _terminal: ffi::GhosttyTerminal,
+    userdata: *mut core::ffi::c_void,
+    write: *const ffi::GhosttyClipboardWrite,
+) {
+    // SAFETY: `write` is borrowed for the duration of this callback.
+    let result = unsafe { clipboard_write_result(userdata, write) };
+    let Some(request) = (unsafe { write.as_ref() }) else {
+        return;
+    };
+    let Some(reply_fn) = request.reply else {
+        return;
+    };
+    let reply = ffi::GhosttyClipboardWriteReply {
+        size: core::mem::size_of::<ffi::GhosttyClipboardWriteReply>(),
+        result,
+        remember: false,
+    };
+    // SAFETY: the request is live here and the reply is borrowed for the call.
+    unsafe { reply_fn(request, &reply) };
+}
+
+/// Registers the clipboard-write callback and its userdata on the raw terminal.
+///
+/// Clipboard reads are deliberately left unbound: the library then refuses
+/// OSC 52 reads instead of exposing the device clipboard to the remote shell.
+#[cfg(feature = "ghostty-ffi")]
+unsafe fn install_clipboard_write(terminal: ffi::GhosttyTerminal, ctx: &ClipboardCtx) {
+    let callback: ffi::GhosttyTerminalClipboardWriteFn = clipboard_write_callback;
+    let userdata = (core::ptr::from_ref(ctx) as *mut ClipboardCtx).cast::<core::ffi::c_void>();
+    unsafe {
+        let _ = ffi::ghostty_terminal_set(terminal, ffi::GHOSTTY_TERMINAL_OPT_USERDATA, userdata);
+        let _ = ffi::ghostty_terminal_set(
+            terminal,
+            ffi::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+            callback as *const () as *mut core::ffi::c_void,
+        );
+    }
+}
+
+/// Decides the reply for one clipboard write request.
+///
+/// Accepts only the standard and selection destinations. Among the
+/// representations, the first text/* entry that is valid UTF-8 and at most
+/// CLIPBOARD_TEXT_MAX_BYTES long is offered to the sink; everything else,
+/// including a missing sink, is denied.
+#[cfg(feature = "ghostty-ffi")]
+unsafe fn clipboard_write_result(
+    userdata: *mut core::ffi::c_void,
+    write: *const ffi::GhosttyClipboardWrite,
+) -> i32 {
+    let denied = ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_DENIED;
+    // SAFETY: `write` is borrowed for the duration of the callback.
+    let Some(request) = (unsafe { write.as_ref() }) else {
+        return denied;
+    };
+    if !matches!(
+        request.location,
+        ffi::GHOSTTY_CLIPBOARD_LOCATION_STANDARD | ffi::GHOSTTY_CLIPBOARD_LOCATION_SELECTION
+    ) || userdata.is_null()
+        || request.contents.is_null()
+        || request.contents_len == 0
+    {
+        return denied;
+    }
+    // SAFETY: userdata is the ClipboardCtx installed in VtTerminal::new, which
+    // outlives the raw terminal; contents holds contents_len entries for the
+    // duration of the callback.
+    let ctx = unsafe { &*(userdata as *const ClipboardCtx) };
+    let Some(sink) = ctx.sink.as_deref() else {
+        return denied;
+    };
+    let contents = unsafe { core::slice::from_raw_parts(request.contents, request.contents_len) };
+    for content in contents {
+        // SAFETY: both strings are owned by the request and borrowed with it.
+        let Some(mime) = (unsafe { ghostty_string(content.mime) }) else {
+            continue;
+        };
+        if !mime.starts_with(b"text/") {
+            continue;
+        }
+        let Some(data) = (unsafe { ghostty_string(content.data) }) else {
+            continue;
+        };
+        if data.len() > CLIPBOARD_TEXT_MAX_BYTES {
+            continue;
+        }
+        let Ok(text) = core::str::from_utf8(data) else {
+            continue;
+        };
+        return if sink(text) {
+            ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
+        } else {
+            denied
+        };
+    }
+    denied
+}
+
+/// Borrowed bytes behind a C string, valid only while its request is.
+#[cfg(feature = "ghostty-ffi")]
+unsafe fn ghostty_string<'a>(string: ffi::GhosttyString) -> Option<&'a [u8]> {
+    if string.len == 0 {
+        return Some(&[]);
+    }
+    if string.ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(string.ptr, string.len) })
+}
 
 impl VtTerminal {
     /// Creates a new terminal grid with `cols` x `rows` dimensions.
@@ -603,7 +812,7 @@ impl VtTerminal {
         };
 
         let len = (cols as usize) * (rows as usize);
-        Ok(Self {
+        let vt = Self {
             cols,
             rows,
             #[cfg(not(feature = "ghostty-ffi"))]
@@ -633,7 +842,14 @@ impl VtTerminal {
             last_cursor: None,
             selection_active: false,
             selection_anchor: None,
-        })
+            #[cfg(feature = "ghostty-ffi")]
+            clipboard_ctx: Box::new(ClipboardCtx { sink: None }),
+        };
+        #[cfg(feature = "ghostty-ffi")]
+        unsafe {
+            install_clipboard_write(vt.raw, &vt.clipboard_ctx);
+        }
+        Ok(vt)
     }
 
     /// Feeds raw VT/ANSI byte stream into the terminal parser.
@@ -681,6 +897,20 @@ impl VtTerminal {
             }
         }
     }
+
+    /// Installs the sink for program-requested clipboard text (OSC 52 writes).
+    ///
+    /// The sink runs synchronously on the VT write path and returns whether the
+    /// write succeeded; returning false denies it. Clipboard reads are never
+    /// supported, so remote programs can only write.
+    #[cfg(feature = "ghostty-ffi")]
+    pub fn set_clipboard_text_sink(&mut self, sink: Arc<ClipboardTextSink>) {
+        self.clipboard_ctx.sink = Some(sink);
+    }
+
+    /// Clipboard writes are unsupported without the native VT backend.
+    #[cfg(not(feature = "ghostty-ffi"))]
+    pub fn set_clipboard_text_sink(&mut self, _sink: Arc<ClipboardTextSink>) {}
 
     /// Scrolls the terminal scrollback viewport by `delta_rows` (negative = up, positive = down).
     pub fn scroll_viewport(&mut self, delta_rows: isize) {
@@ -1644,6 +1874,8 @@ fn map_ohos_keycode(key_code: i32) -> (i32, u32) {
 #[cfg(feature = "ghostty-ffi")]
 impl Drop for VtTerminal {
     fn drop(&mut self) {
+        // The raw terminal is freed while clipboard_ctx (the userdata pointer it
+        // holds) is still alive: fields drop only after this body returns.
         unsafe {
             ffi::ghostty_key_event_free(self.key_event);
             ffi::ghostty_key_encoder_free(self.key_encoder);

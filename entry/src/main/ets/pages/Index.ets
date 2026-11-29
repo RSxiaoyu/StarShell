@@ -8,6 +8,7 @@ import { SessionStripBuilder } from '../components/SessionStrip';
 import { SettingsSheetContent } from '../components/SettingsSheet';
 import { ImeClient, PreviewGeometry } from '../ime/ImeClient';
 import { AppPreferences, RuntimeShellState, SessionListState, TabInfo } from '../state/AppShellState';
+import { BackgroundKeepAlive } from '../platform/BackgroundKeepAlive';
 
 const IME_SENTINEL: string = ' ';
 
@@ -131,10 +132,27 @@ struct Index {
         } else if (kind === 2 && !this.reportedRendererFailure) {
           this.reportedRendererFailure = true;
           this.toast('渲染错误：' + detail);
+        } else if (kind === 3) {
+          this.setSystemClipboard(detail);
         }
       });
     } catch (err) {
       // Event sink is a diagnostics channel.
+    }
+  }
+
+  /** OSC 52 from a terminal program: write-only clipboard update, with no read-back. */
+  private setSystemClipboard(text: string): void {
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        console.info('OSC 52 已写入剪贴板：' + text.length + ' 个字符');
+      }).catch((err: BusinessError) => {
+        console.error('OSC 52 写入剪贴板失败：code=' + err.code + ' message=' + err.message);
+      });
+    } catch (err) {
+      const error = err as BusinessError;
+      console.error('OSC 52 写入剪贴板失败：code=' + error.code + ' message=' + error.message);
     }
   }
 
@@ -193,6 +211,7 @@ struct Index {
         this.lastTabsSignature = signature;
         this.sessionState.tabs = next;
       }
+      BackgroundKeepAlive.setLiveSessions(next.filter((tab: TabInfo) => tab.alive).length);
     } catch (err) {
       this.reportError('读取会话列表', err as BusinessError);
     }

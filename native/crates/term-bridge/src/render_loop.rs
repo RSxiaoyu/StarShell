@@ -182,6 +182,9 @@ pub struct AppState {
     pub pending_resize_until: Option<Instant>,
     pub force_render: bool,
     pub surface_gen: u64,
+    /// False between XComponent surface destruction and the next creation; the render
+    /// thread must not submit while the OHNativeWindow is gone.
+    pub surface_valid: bool,
     pub known_kitty_images: HashMap<u32, (u64, u32, u32)>,
     pub last_error: Option<String>,
 }
@@ -831,7 +834,13 @@ fn render_iteration() -> bool {
             }
             let allow_resize = state.pending_resize_until.is_none();
             let captured_gen = state.surface_gen;
-            let renderer = state.renderer.take();
+            // Never submit against a destroyed surface: keep the renderer parked in the
+            // state until a new surface is created (it is replaced there).
+            let renderer = if state.surface_valid {
+                state.renderer.take()
+            } else {
+                None
+            };
             let frame = if renderer.is_some() {
                 state.build_frame(force)
             } else {

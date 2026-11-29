@@ -21,9 +21,10 @@ import { AppStorageV2, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import termBridge from 'libterm_bridge.so';
 import { RuntimeShellState } from '../state/AppShellState';
+import { BackgroundKeepAlive } from '../platform/BackgroundKeepAlive';
 
 const DOMAIN = 0x0000;
-const GLIBC_BUILD_TAG = 'ohos-2.43-r6';
+const GLIBC_BUILD_TAG = 'ohos-2.43-r7';
 const ROOTFS_VERSION = 'ubuntu-26.04-r2';
 const ABI_ARM64 = 'arm64-v8a';
 const ABI_X86_64 = 'x86_64';
@@ -40,6 +41,7 @@ export default class EntryAbility extends UIAbility {
       hilog.error(DOMAIN, 'testTag', 'Failed to set colorMode. Cause: %{public}s', JSON.stringify(err));
     }
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
+    BackgroundKeepAlive.init(this.context);
     const abi = this.runtimeAbi();
     hilog.info(DOMAIN, 'testTag', 'runtime ABI: %{public}s', abi);
     try {
@@ -291,6 +293,7 @@ export default class EntryAbility extends UIAbility {
 
 
   onDestroy(): void {
+    BackgroundKeepAlive.release();
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onDestroy');
   }
 
@@ -355,11 +358,13 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     // Ability has brought to foreground
+    BackgroundKeepAlive.setBackground(false);
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
   }
 
   onBackground(): void {
     // Ability has back to background
+    BackgroundKeepAlive.setBackground(true);
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onBackground');
   }
 }
