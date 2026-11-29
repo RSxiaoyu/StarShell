@@ -18,6 +18,8 @@ export class RuntimeShellState {
   @Trace safeRight: number = 0;
   @Trace keyboardVisible: boolean = false;
   @Trace rootfsStaged: boolean = false;
+  /** Non-empty when the bundled rootfs asset is missing or extraction failed; surfaced as a toast. */
+  @Trace rootfsError: string = '';
 }
 
 @ObservedV2

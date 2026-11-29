@@ -111,6 +111,11 @@ export default class EntryAbility extends UIAbility {
     return abi === ABI_X86_64;
   }
 
+  /** Rawfile path of the bundled Ubuntu base archive for the running ABI. */
+  private rootfsRawPath(abi: string): string {
+    return this.isX86(abi) ? 'rootfs-x86_64/ubuntu-base.tar.gz' : 'rootfs/ubuntu-base.tar.gz';
+  }
+
   private async stageRuntimeAsync(abi: string): Promise<void> {
     try {
       const filesDir = this.context.filesDir;
@@ -218,8 +223,16 @@ export default class EntryAbility extends UIAbility {
         needsCopy = true;
       }
       if (needsCopy) {
-        await this.copyRootfsAsync('rootfs/ubuntu-base.tar.gz', archive);
-        hilog.info(DOMAIN, 'testTag', 'rootfs archive copied');
+        const rawPath = this.rootfsRawPath(abi);
+        try {
+          await this.copyRootfsAsync(rawPath, archive);
+          hilog.info(DOMAIN, 'testTag', 'rootfs archive copied from rawfile/%{public}s', rawPath);
+        } catch (err) {
+          const message = `缺少 ${abi} rootfs 资产 rawfile/${rawPath}`;
+          hilog.error(DOMAIN, 'testTag', 'rootfs asset missing: %{public}s (%{public}s)', message, JSON.stringify(err));
+          this.runtimeState().rootfsError = message;
+          return;
+        }
       }
       const verFd = await fileIo.open(versionPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
       try {

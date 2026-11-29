@@ -44,6 +44,7 @@ struct Index {
   private pinchStartScale: number = 1.0;
   private lastTabsSignature: string = '';
   private reportedRendererFailure: boolean = false;
+  private notifiedRootfsError: string = '';
 
   private ensureImeClient(): ImeClient {
     if (this.imeClient === undefined) {
@@ -71,6 +72,7 @@ struct Index {
   aboutToAppear(): void {
     this.refreshTabs();
     this.registerEventSink();
+    this.notifyRootfsError();
     const ime = this.ensureImeClient();
     if (!ime.attachSupported) {
       this.useSentinel = true;
@@ -120,6 +122,8 @@ struct Index {
         if (kind === 1) {
           if (detail === 'runtime ready') {
             this.runtime.rootfsStaged = true;
+          } else if (detail === 'runtime stage failed') {
+            this.runtime.rootfsError = this.rootfsFailureDetail();
           } else if (detail === 'initial session ready') {
             this.syncPersistedSettings();
           }
@@ -132,6 +136,28 @@ struct Index {
     } catch (err) {
       // Event sink is a diagnostics channel.
     }
+  }
+
+  /** Detail of a failed background rootfs extraction (`rootfsStageStatus`), for the failure toast. */
+  private rootfsFailureDetail(): string {
+    try {
+      const stage = termBridge.rootfsStageStatus();
+      if (stage.detail.length > 0) {
+        return stage.detail;
+      }
+    } catch (_e) {
+      // Status query is best effort; fall through to the generic message.
+    }
+    return 'rootfs 解包失败';
+  }
+
+  private notifyRootfsError(): void {
+    const error = this.runtime.rootfsError;
+    if (error.length === 0 || error === this.notifiedRootfsError) {
+      return;
+    }
+    this.notifiedRootfsError = error;
+    this.toast('运行时准备失败：' + error);
   }
 
   private syncPersistedSettings(): void {
@@ -310,6 +336,11 @@ struct Index {
   @Monitor('runtime.rootfsStaged')
   onRootfsStaged(): void {
     this.handleSessionEvent();
+  }
+
+  @Monitor('runtime.rootfsError')
+  onRootfsError(): void {
+    this.notifyRootfsError();
   }
 
   private handleSessionEvent(): void {
