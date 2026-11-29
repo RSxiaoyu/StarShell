@@ -43,7 +43,8 @@ $glibcShim = Join-Path $glibcRawDir 'libfs_shim_glibc.so'
 $zigArgs = @('cc', '-target', $cfg.ZigGlibc, '-shared', '-fPIC', '-O2', '-std=gnu11',
     '-DSTARSHELL_GLIBC_EXEC', '-Wno-pointer-bool-conversion',
     '-I', '../elfloader', '-I', '../procmgr',
-    'fs_shim.c', '../elfloader/elfloader.c', '../elfloader/guest_switch.S',
+    'fs_shim.c', 'fs_shim_path.c', 'fs_shim_exec.c', 'fs_shim_tty.c',
+    '../elfloader/elfloader.c', '../elfloader/guest_switch.S',
     '-o', $glibcShim)
 Push-Location $shimDir
 try {
@@ -54,7 +55,8 @@ Show-Hash $glibcShim
 
 Write-Step 'OHOS guest shim (NDK clang, symlink only)'
 $ohosShim = Join-Path $libsDir 'libfs_shim.so'
-$ohosArgs = $clangBase + @('-shared', '-I', '../elfloader', '-I', '../procmgr', 'fs_shim.c', '-o', $ohosShim)
+$ohosArgs = $clangBase + @('-shared', '-I', '../elfloader', '-I', '../procmgr',
+    'fs_shim.c', 'fs_shim_path.c', 'fs_shim_exec.c', 'fs_shim_tty.c', '-o', $ohosShim)
 Push-Location $shimDir
 try {
     & $clang @ohosArgs

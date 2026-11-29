@@ -6,7 +6,6 @@ members = [
   "crates/term-render-vk",
   "crates/term-transport",
   "crates/term-bridge",
-  "crates/term-apt",
 ]
 
 [workspace.package]

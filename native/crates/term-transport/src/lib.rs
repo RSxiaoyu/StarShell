@@ -32,6 +32,7 @@ pub trait SessionDriver: Send {
 
 #[cfg(feature = "softpty")]
 unsafe extern "C" {
+    fn starshell_set_files_dir(files_dir: *const c_char);
     fn starshell_session_spawn(
         so_path: *const c_char,
         symbol_name: *const c_char,
@@ -52,6 +53,14 @@ unsafe extern "C" {
     fn starshell_session_fd(sess: *mut c_void) -> c_int;
     fn starshell_session_reap(sess: *mut c_void) -> c_int;
     fn starshell_session_close(sess: *mut c_void);
+}
+
+/// Injects the app-private `filesDir` from ArkTS into `procmgr`.
+#[cfg(feature = "softpty")]
+pub fn set_files_dir(files_dir: &str) {
+    if let Ok(c_dir) = CString::new(files_dir) {
+        unsafe { starshell_set_files_dir(c_dir.as_ptr()) };
+    }
 }
 
 /// Local `SoftPTY` session driver backed by C11 `procmgr` (`socketpair` + `fork` + `dlopen`).

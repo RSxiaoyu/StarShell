@@ -44,9 +44,9 @@ static void flush_icache_range(uintptr_t start, size_t len) {
 
 /* The guest shim provides the runtime-environment merge. Weak so the same
    loader links into the host procmgr where that shim is absent. */
-extern char **starshell_env_merge(const char *const envp[]) __attribute__((weak));
+extern char **starshell_env_merge(char *const envp[]) __attribute__((weak));
 
-static const char *env_lookup(const char *const envp[], const char *key) {
+static const char *env_lookup(char *const envp[], const char *key) {
     if (!envp) return NULL;
     size_t key_len = strlen(key);
     for (int i = 0; envp[i]; i++) {
@@ -273,7 +273,18 @@ int starshell_elf_load_and_exec(const char *elf_path,
     uintptr_t interp_base = 0;
     void *ld_base = NULL;
     size_t ld_span = 0;
-    if (interp[0] != '\0') {
+    if (interp[0] == '\0') {
+        /* Extension point for static ELFs (no PT_INTERP): static binaries bypass
+         * glibc's Single-Gate and issue raw svc #0 instructions. Future builds can
+         * dispatch here to an external user-mode emulator (e.g. STARSHELL_QEMU_BIN)
+         * without changing the dynamic glibc ELF loader path below. */
+        const char *qemu_bin = env_lookup(envp, "STARSHELL_QEMU_BIN=");
+        if (qemu_bin && *qemu_bin) {
+            dprintf(STDERR_FILENO,
+                    "[elfloader] static ELF %s: qemu fallback (%s) reserved for future integration\n",
+                    elf_path, qemu_bin);
+        }
+    } else {
         char resolved_interp[PATH_MAX] = {0};
         const char *interp_to_load = interp;
         const char *base = strrchr(interp, '/');

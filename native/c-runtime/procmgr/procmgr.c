@@ -142,6 +142,20 @@ static void ensure_sysroot_applets(const char *files_dir, const char *sysroot_di
                 close(nfd);
             }
         }
+        {
+            char sbin_dir[PATH_MAX];
+            snprintf(sbin_dir, sizeof(sbin_dir), "%s/usr/sbin", sysroot_dir);
+            mkdir(sbin_dir, 0755);
+            snprintf(cfg_path, sizeof(cfg_path), "%s/usr/sbin/policy-rc.d", sysroot_dir);
+            if (access(cfg_path, X_OK) != 0) {
+                int pfd = open(cfg_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+                if (pfd >= 0) {
+                    dprintf(pfd, "#!/bin/sh\nexit 101\n");
+                    close(pfd);
+                }
+                chmod(cfg_path, 0755);
+            }
+        }
         char bashrc_path[PATH_MAX];
         snprintf(bashrc_path, sizeof(bashrc_path), "%s/home/.bashrc", files_dir);
         int need_osc133 = 1;
@@ -285,6 +299,7 @@ static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
     snprintf(buf, sizeof(buf), "%s/etc/ssl/certs/ca-certificates.crt", sysroot_dir);
     setenv("GIT_SSL_CAINFO", buf, 1);
     setenv("CURL_CA_BUNDLE", buf, 1);
+    setenv("SSL_CERT_FILE", buf, 1);
     setenv("DPKG_PAGER", "cat", 1);
     setenv("STARSHELL_FAKE_ROOT", "1", 1);
     snprintf(buf, sizeof(buf), "%s/usr/local/bin:%s/usr/bin:%s/bin:%s/usr/sbin:%s/sbin",

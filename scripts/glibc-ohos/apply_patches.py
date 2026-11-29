@@ -10,6 +10,7 @@
 """
 import pathlib
 import re
+import shutil
 import sys
 
 MARK = "OHOS_PATCHED"
@@ -279,7 +280,246 @@ def main():
                 sys.exit("dl-bti mmap pattern not found")
             bti_text = bti_text.replace(old_bti, new_bti, 1)
             dl_bti.write_text(bti_text)
+
+    apply_single_gate(root)
     print("glibc OHOS patches applied to", root)
+
+
+def apply_single_gate(root):
+    gate_src = pathlib.Path(__file__).resolve().parent / "starshell_gate.c"
+    shutil.copy2(gate_src, root / "sysdeps/unix/sysv/linux/aarch64/starshell_gate.c")
+
+    # 1. Include starshell_gate.c in sysdep.c (compiled into both libc.so.6 and rtld).
+    sysdep_c = root / "sysdeps/unix/sysv/linux/aarch64/sysdep.c"
+    sc_text = sysdep_c.read_text()
+    if MARK not in sc_text:
+        sc_text += '\n/* OHOS_PATCHED: StarShell Single-Gate */\n#include "starshell_gate.c"\n'
+        sysdep_c.write_text(sc_text)
+
+    # 2. Export __starshell_syscall_gate and __starshell_register_hooks in Versions.
+    versions = root / "sysdeps/unix/sysv/linux/aarch64/Versions"
+    v_text = versions.read_text()
+    if "__starshell_syscall_gate" not in v_text:
+        v_text = v_text.replace(
+            "__vdso_clock_getres;",
+            "__vdso_clock_getres;\n    __starshell_syscall_gate;\n    __starshell_register_hooks;",
+            1,
+        )
+        versions.write_text(v_text)
+
+    # 3. Route INTERNAL_SYSCALL_RAW and DO_CALL in sysdep.h through __starshell_syscall_gate.
+    sysdep_h = root / "sysdeps/unix/sysv/linux/aarch64/sysdep.h"
+    sh_text = sysdep_h.read_text()
+    if MARK not in sh_text:
+        old_do_call = "# undef\tDO_CALL\n# define DO_CALL(syscall_name, args)\t\t\\\n    mov x8, SYS_ify (syscall_name);\t\t\\\n    svc 0"
+        new_do_call = (
+            "# undef\tDO_CALL\n"
+            "# define DO_CALL(syscall_name, args)\t\t\\\n"
+            "    stp x29, x30, [sp, #-16]!;\t\t\t\\\n"
+            "    mov x29, sp;\t\t\t\t\\\n"
+            "    mov x6, x5; mov x5, x4; mov x4, x3;\t\t\\\n"
+            "    mov x3, x2; mov x2, x1; mov x1, x0;\t\t\\\n"
+            "    mov x0, SYS_ify (syscall_name);\t\t\\\n"
+            "    bl __starshell_syscall_gate;\t\t\\\n"
+            "    ldp x29, x30, [sp], #16"
+        )
+        if old_do_call not in sh_text:
+            sys.exit("DO_CALL pattern not found in sysdep.h")
+        sh_text = sh_text.replace(old_do_call, new_do_call, 1)
+
+        old_raw = (
+            "# undef INTERNAL_SYSCALL_RAW\n"
+            "# define INTERNAL_SYSCALL_RAW(name, nr, args...)\t\t\\\n"
+            "  ({ long _sys_result;\t\t\t\t\t\t\\\n"
+            "     {\t\t\t\t\t\t\t\t\\\n"
+            "       LOAD_ARGS_##nr (args)\t\t\t\t\t\\\n"
+            "       register long _x8 asm (\"x8\") = (name);\t\t\t\\\n"
+            "       asm volatile (\"svc\t0\t// syscall \" # name     \\\n"
+            "\t\t     : \"=r\" (_x0) : \"r\"(_x8) ASM_ARGS_##nr : \"memory\");\t\\\n"
+            "       _sys_result = _x0;\t\t\t\t\t\\\n"
+            "     }\t\t\t\t\t\t\t\t\\\n"
+            "     _sys_result; })"
+        )
+        new_raw = (
+            "/* OHOS_PATCHED: Single-Gate syscall routing */\n"
+            "# if IS_IN (rtld)\n"
+            "extern long __starshell_syscall_gate (long nr, long a0, long a1, long a2,\n"
+            "                                      long a3, long a4, long a5) attribute_hidden;\n"
+            "# else\n"
+            "extern long __starshell_syscall_gate (long nr, long a0, long a1, long a2,\n"
+            "                                      long a3, long a4, long a5);\n"
+            "#  if IS_IN (libc)\n"
+            "hidden_proto (__starshell_syscall_gate)\n"
+            "#  endif\n"
+            "# endif\n"
+            "\n"
+            "# undef INTERNAL_SYSCALL_RAW_SVC\n"
+            "# define INTERNAL_SYSCALL_RAW_SVC(name, nr, args...)\t\t\\\n"
+            "  ({ long _sys_result;\t\t\t\t\t\t\\\n"
+            "     {\t\t\t\t\t\t\t\t\\\n"
+            "       LOAD_ARGS_##nr (args)\t\t\t\t\t\\\n"
+            "       register long _x8 asm (\"x8\") = (name);\t\t\t\\\n"
+            "       asm volatile (\"svc\t0\t// raw syscall \" # name \\\n"
+            "\t\t     : \"=r\" (_x0) : \"r\"(_x8) ASM_ARGS_##nr : \"memory\");\t\\\n"
+            "       _sys_result = _x0;\t\t\t\t\t\\\n"
+            "     }\t\t\t\t\t\t\t\t\\\n"
+            "     _sys_result; })\n"
+            "\n"
+            "# define __SG_CALL_0(nr, ...) __starshell_syscall_gate ((long)(nr), 0, 0, 0, 0, 0, 0)\n"
+            "# define __SG_CALL_1(nr, a0) __starshell_syscall_gate ((long)(nr), (long)(a0), 0, 0, 0, 0, 0)\n"
+            "# define __SG_CALL_2(nr, a0, a1) __starshell_syscall_gate ((long)(nr), (long)(a0), (long)(a1), 0, 0, 0, 0)\n"
+            "# define __SG_CALL_3(nr, a0, a1, a2) __starshell_syscall_gate ((long)(nr), (long)(a0), (long)(a1), (long)(a2), 0, 0, 0)\n"
+            "# define __SG_CALL_4(nr, a0, a1, a2, a3) __starshell_syscall_gate ((long)(nr), (long)(a0), (long)(a1), (long)(a2), (long)(a3), 0, 0)\n"
+            "# define __SG_CALL_5(nr, a0, a1, a2, a3, a4) __starshell_syscall_gate ((long)(nr), (long)(a0), (long)(a1), (long)(a2), (long)(a3), (long)(a4), 0)\n"
+            "# define __SG_CALL_6(nr, a0, a1, a2, a3, a4, a5) __starshell_syscall_gate ((long)(nr), (long)(a0), (long)(a1), (long)(a2), (long)(a3), (long)(a4), (long)(a5))\n"
+            "# define __SG_CALL_7(nr, a0, a1, a2, a3, a4, a5, a6) __starshell_syscall_gate ((long)(nr), (long)(a0), (long)(a1), (long)(a2), (long)(a3), (long)(a4), (long)(a5))\n"
+            "\n"
+            "# undef INTERNAL_SYSCALL_RAW\n"
+            "# define INTERNAL_SYSCALL_RAW(name, nr, args...)\t\t\\\n"
+            "  __SG_CALL_##nr (name, ##args)"
+        )
+        if old_raw not in sh_text:
+            sys.exit("INTERNAL_SYSCALL_RAW pattern not found in sysdep.h")
+        sh_text = sh_text.replace(old_raw, new_raw, 1)
+        sysdep_h.write_text(sh_text)
+
+    # 4. Route syscall() in syscall.S through __starshell_syscall_gate.
+    syscall_s = root / "sysdeps/unix/sysv/linux/aarch64/syscall.S"
+    ss_text = syscall_s.read_text()
+    if MARK not in ss_text:
+        old_ss = (
+            "ENTRY (syscall)\n"
+            "\tuxtw\tx8, w0\n"
+            "\tmov\tx0, x1\n"
+            "\tmov\tx1, x2\n"
+            "\tmov\tx2, x3\n"
+            "\tmov\tx3, x4\n"
+            "\tmov\tx4, x5\n"
+            "\tmov\tx5, x6\n"
+            "\tmov\tx6, x7\n"
+            "\tsvc\t0x0\n"
+            "\tcmn\tx0, #4095\n"
+            "\tb.cs\t1f\n"
+            "\tRET\n"
+            "1:\n"
+            "\tb\tSYSCALL_ERROR\n"
+            "PSEUDO_END (syscall)"
+        )
+        new_ss = (
+            "/* OHOS_PATCHED: route syscall() through Single-Gate */\n"
+            "ENTRY (syscall)\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tmov\tx29, sp\n"
+            "\tuxtw\tx0, w0\n"
+            "\tbl\t__starshell_syscall_gate\n"
+            "\tldp\tx29, x30, [sp], #16\n"
+            "\tcmn\tx0, #4095\n"
+            "\tb.cs\t1f\n"
+            "\tRET\n"
+            "1:\n"
+            "\tb\tSYSCALL_ERROR\n"
+            "PSEUDO_END (syscall)"
+        )
+        if old_ss not in ss_text:
+            sys.exit("syscall.S pattern not found")
+        syscall_s.write_text(ss_text.replace(old_ss, new_ss, 1))
+
+    # 5. Route cancellable path/tty/exec syscalls in syscall_cancel.S through Single-Gate.
+    cancel_s = root / "sysdeps/unix/sysv/linux/aarch64/syscall_cancel.S"
+    cs_text = cancel_s.read_text()
+    if MARK not in cs_text:
+        old_cs = (
+            "\t/* Issue a 6 argument syscall, the nr [x1] being the syscall\n"
+            "\t   number.  */\n"
+            "\tmov\tx8, x1\n"
+            "\tmov\tx0, x2\n"
+            "\tmov\tx1, x3\n"
+            "\tmov\tx2, x4\n"
+            "\tmov\tx3, x5\n"
+            "\tmov\tx4, x6\n"
+            "\tmov\tx5, x7\n"
+            "\tsvc\t0x0\n"
+            "\n"
+            "\t.globl __syscall_cancel_arch_end\n"
+            "__syscall_cancel_arch_end:\n"
+            "\tret"
+        )
+        new_cs = (
+            "\t/* OHOS_PATCHED: route path/tty/exec syscalls through Single-Gate. */\n"
+            "\tcmp\tx1, #56\t\t/* openat */\n"
+            "\tb.eq\t2f\n"
+            "\tcmp\tx1, #203\t/* connect */\n"
+            "\tb.eq\t2f\n"
+            "\tcmp\tx1, #29\t\t/* ioctl */\n"
+            "\tb.eq\t2f\n"
+            "\tcmp\tx1, #57\t\t/* close */\n"
+            "\tb.eq\t2f\n"
+            "\tcmp\tx1, #221\t/* execve */\n"
+            "\tb.eq\t2f\n"
+            "\tcmp\tx1, #281\t/* execveat */\n"
+            "\tb.eq\t2f\n"
+            "\tcmp\tx1, #437\t/* openat2 */\n"
+            "\tb.eq\t2f\n"
+            "\n"
+            "\t/* Issue a 6 argument syscall, the nr [x1] being the syscall\n"
+            "\t   number.  */\n"
+            "\tmov\tx8, x1\n"
+            "\tmov\tx0, x2\n"
+            "\tmov\tx1, x3\n"
+            "\tmov\tx2, x4\n"
+            "\tmov\tx3, x5\n"
+            "\tmov\tx4, x6\n"
+            "\tmov\tx5, x7\n"
+            "\tsvc\t0x0\n"
+            "\n"
+            "\t.globl __syscall_cancel_arch_end\n"
+            "__syscall_cancel_arch_end:\n"
+            "\tret\n"
+            "2:\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tmov\tx29, sp\n"
+            "\tmov\tx0, x1\n"
+            "\tmov\tx1, x2\n"
+            "\tmov\tx2, x3\n"
+            "\tmov\tx3, x4\n"
+            "\tmov\tx4, x5\n"
+            "\tmov\tx5, x6\n"
+            "\tmov\tx6, x7\n"
+            "\tbl\t__starshell_syscall_gate\n"
+            "\tldp\tx29, x30, [sp], #16\n"
+            "\tret"
+        )
+        if old_cs not in cs_text:
+            sys.exit("syscall_cancel.S pattern not found")
+        cancel_s.write_text(cs_text.replace(old_cs, new_cs, 1))
+
+    # 6. Keep vfork safe for user-space elfloader (fork semantics, raw svc 0).
+    vfork_s = root / "sysdeps/unix/sysv/linux/aarch64/vfork.S"
+    vf_text = vfork_s.read_text()
+    if MARK not in vf_text:
+        old_vf = "\tmov\tx0, #0x4111\t/* CLONE_VM | CLONE_VFORK | SIGCHLD */\n\tmov\tx1, sp\n\tDO_CALL (clone, 2)"
+        new_vf = "\t/* OHOS_PATCHED: use fork-like clone without CLONE_VM for elfloader safety. */\n\tmov\tx0, #17\t\t/* SIGCHLD */\n\tmov\tx1, #0\n\tmov\tx8, SYS_ify (clone)\n\tsvc\t0"
+        if old_vf not in vf_text:
+            sys.exit("vfork.S pattern not found")
+        vfork_s.write_text(vf_text.replace(old_vf, new_vf, 1))
+
+    # 7. Keep posix_spawn safe for user-space elfloader (drop CLONE_VM | CLONE_VFORK)
+    #    and give __spawni_child enough stack for Single-Gate + elfloader.
+    spawni = root / "sysdeps/unix/sysv/linux/spawni.c"
+    sp_text = spawni.read_text()
+    if "CLONE_VM" in sp_text and "OHOS_PATCHED: drop CLONE_VM" not in sp_text:
+        sp_text = sp_text.replace(
+            "\t       | CLONE_VM\n\t       | CLONE_VFORK,",
+            "\t       /* OHOS_PATCHED: drop CLONE_VM | CLONE_VFORK for elfloader safety. */ ,",
+            1,
+        )
+    if "argv_size += (32 * 1024);" in sp_text:
+        sp_text = sp_text.replace(
+            "argv_size += (32 * 1024);",
+            "argv_size += (256 * 1024); /* OHOS_PATCHED: room for Single-Gate + elfloader. */",
+            1,
+        )
+    spawni.write_text(sp_text)
 
 
 if __name__ == "__main__":

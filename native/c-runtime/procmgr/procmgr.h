@@ -11,6 +11,9 @@ extern "C" {
 
 typedef struct starshell_session starshell_session_t;
 
+/** Injects the app-private filesDir from ArkTS (`context.filesDir`) before spawning sessions. */
+void starshell_set_files_dir(const char *files_dir);
+
 /**
  * Spawns an interactive terminal session backed by a SoftPTY socketpair.
  * Child calls setsid(), attaches stdin/stdout/stderr to the slave fd,

@@ -33,11 +33,23 @@ int starshell_write_sidecar_host(const char *target, const char *host_link);
 int starshell_sidecar_exists_at(int dirfd, const char *pathname, char *target_out, size_t cap);
 
 #ifdef STARSHELL_GLIBC_EXEC
+struct starshell_gate_hooks {
+    long (*execve_hook)(const char *path, char *const argv[], char *const envp[]);
+    long (*tty_open_hook)(const char *guest_path, int flags, mode_t mode, int *handled);
+    long (*ioctl_hook)(int fd, unsigned long req, void *arg, int *handled);
+    void (*close_hook)(int fd);
+};
+
 void starshell_rt_env_snapshot(void);
-char **starshell_env_merge(const char *const envp[]);
+char **starshell_env_merge(char *const envp[]);
+long starshell_execve_gate(const char *pathname, char *const argv[], char *const envp[]);
+
 void starshell_mark_tty_fd(int fd, int on);
 int starshell_open_dev_tty_fd(void);
-int starshell_fake_root(void);
+long starshell_tty_open_hook(const char *guest_path, int flags, mode_t mode, int *handled);
+long starshell_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled);
+void starshell_tty_close_hook(int fd);
+
 const char *starshell_self_exe(void);
 #endif
 

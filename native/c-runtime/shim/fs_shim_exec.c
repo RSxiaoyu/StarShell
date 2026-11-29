@@ -2,16 +2,11 @@
 
 #ifdef STARSHELL_GLIBC_EXEC
 #include <dirent.h>
-#include <signal.h>
-#include <spawn.h>
-#include <stdarg.h>
-#include <sys/wait.h>
 #include "../elfloader/elfloader.h"
 
 extern char **environ;
-typedef int (*orig_execve_fn)(const char *, char *const *, char *const *);
 
-static int env_has(const char *const envp[], const char *key) {
+static int env_has(char *const envp[], const char *key) {
     if (!envp) return 0;
     size_t key_len = strlen(key);
     for (int i = 0; envp[i]; i++) {
@@ -20,7 +15,7 @@ static int env_has(const char *const envp[], const char *key) {
     return 0;
 }
 
-#define RT_ENV_COUNT 7
+#define RT_ENV_COUNT 8
 static const char *const RT_ENV_KEYS[RT_ENV_COUNT] = {
     "STARSHELL_SYSROOT=",
     "STARSHELL_GLIBC_DIR=",
@@ -29,6 +24,7 @@ static const char *const RT_ENV_KEYS[RT_ENV_COUNT] = {
     "LOCPATH=",
     "TMPDIR=",
     "SSL_CERT_FILE=",
+    "STARSHELL_FAKE_ROOT=",
 };
 static char g_rt_env[RT_ENV_COUNT][PATH_MAX * 4];
 static int g_rt_env_have[RT_ENV_COUNT];
@@ -48,7 +44,7 @@ void starshell_rt_env_snapshot(void) {
     }
 }
 
-char **starshell_env_merge(const char *const envp[]) {
+char **starshell_env_merge(char *const envp[]) {
     int n = 0;
     if (envp) {
         while (envp[n]) n++;
@@ -119,11 +115,11 @@ static int is_elf_file(const char *path, char *resolved_out, size_t cap) {
 
 static int exec_script(const char *host_path, int argc, char *const argv[], char *const envp[]) {
     int fd = (int)syscall(SYS_openat, AT_FDCWD, host_path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) return -errno;
     char line[256];
     ssize_t n = read(fd, line, sizeof(line) - 1);
     close(fd);
-    if (n < 3 || line[0] != '#' || line[1] != '!') return -1;
+    if (n < 3 || line[0] != '#' || line[1] != '!') return -ENOEXEC;
     line[n] = '\0';
     char *p = line + 2;
     while (*p == ' ' || *p == '\t') p++;
@@ -143,7 +139,7 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
             snprintf(interp_arg, sizeof(interp_arg), "%s", arg_start);
         }
     }
-    if (!interp[0]) return -1;
+    if (!interp[0]) return -ENOEXEC;
     char host_interp[PATH_MAX];
     const char *mapped = starshell_remap_sys_path(interp, host_interp, sizeof(host_interp));
     if (syscall(SYS_faccessat, AT_FDCWD, mapped, R_OK, 0) != 0) {
@@ -151,11 +147,11 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
         snprintf(host_interp, sizeof(host_interp), "%s/usr/bin/%s", starshell_guest_root(),
                  slash ? slash + 1 : interp);
         mapped = host_interp;
-        if (syscall(SYS_faccessat, AT_FDCWD, mapped, R_OK, 0) != 0) return -1;
+        if (syscall(SYS_faccessat, AT_FDCWD, mapped, R_OK, 0) != 0) return -ENOENT;
     }
     int new_argc = 0;
     char **new_argv = (char **)malloc(sizeof(char *) * (size_t)(argc + 4));
-    if (!new_argv) return -1;
+    if (!new_argv) return -ENOMEM;
     new_argv[new_argc++] = (char *)mapped;
     if (interp_arg[0]) new_argv[new_argc++] = interp_arg;
     char script_guest[PATH_MAX];
@@ -246,8 +242,8 @@ static int is_fake_ok_tool(const char *p) {
     return 0;
 }
 
-__attribute__((visibility("default")))
-int execve(const char *pathname, char *const argv[], char *const envp[]) {
+long starshell_execve_gate(const char *pathname, char *const argv[], char *const envp[]) {
+    if (!pathname || !*pathname) return -ENOENT;
     if (is_fake_ok_tool(pathname)) _exit(0);
     {
         int argc0 = 0;
@@ -271,262 +267,11 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
     }
     if (is_elf_file(pathname, resolved, sizeof(resolved))) {
         int rc = starshell_elf_load_and_exec(resolved, argc, argv, use_env);
-        dprintf(2, "[shim] loader rc=%d errno=%d path=%s\n", rc, errno, resolved);
-    } else {
-        const char *script_path = resolved[0] ? resolved : pathname;
-        int src = exec_script(script_path, argc, argv, use_env);
-        if (src == 0) return 0;
+        dprintf(2, "[shim] loader rc=%d path=%s\n", rc, resolved);
+        return rc < 0 ? rc : -ENOEXEC;
     }
-    orig_execve_fn real_execve = (orig_execve_fn)dlsym(RTLD_NEXT, "execve");
-    return real_execve ? real_execve(pathname, argv, envp) : -1;
-}
-
-__attribute__((visibility("default")))
-pid_t vfork(void) {
-    return fork();
-}
-
-__attribute__((visibility("default")))
-int execv(const char *pathname, char *const argv[]) {
-    return execve(pathname, argv, environ);
-}
-
-__attribute__((visibility("default")))
-int execvpe(const char *file, char *const argv[], char *const envp[]) {
-    if (!file) { errno = ENOENT; return -1; }
-    if (strchr(file, '/')) return execve(file, argv, envp);
-    const char *path_env = getenv("PATH");
-    if (!path_env) path_env = "/bin:/usr/bin";
-    char *copy = strdup(path_env);
-    if (!copy) { errno = ENOMEM; return -1; }
-    char cand[PATH_MAX];
-    for (char *p = strtok(copy, ":"); p; p = strtok(NULL, ":")) {
-        if (*p == '\0') continue;
-        snprintf(cand, sizeof(cand), "%s/%s", p, file);
-        execve(cand, argv, envp);
-        if (errno != ENOENT && errno != ENOTDIR && errno != EPERM) break;
-    }
-    free(copy);
-    return -1;
-}
-
-__attribute__((visibility("default")))
-int execvp(const char *file, char *const argv[]) {
-    return execvpe(file, argv, environ);
-}
-
-static int build_va_argv(const char *arg0, va_list ap, char ***argv_out, char ***envp_out, int has_envp) {
-    size_t cap = 16, n = 0;
-    char **argv = (char **)malloc(cap * sizeof(char *));
-    if (!argv) { errno = ENOMEM; return -1; }
-    argv[n++] = (char *)arg0;
-    while (1) {
-        char *a = va_arg(ap, char *);
-        if (n + 1 >= cap) {
-            cap *= 2;
-            char **tmp = (char **)realloc(argv, cap * sizeof(char *));
-            if (!tmp) { free(argv); errno = ENOMEM; return -1; }
-            argv = tmp;
-        }
-        argv[n++] = a;
-        if (!a) break;
-    }
-    *argv_out = argv;
-    if (has_envp && envp_out) {
-        *envp_out = va_arg(ap, char **);
-    }
-    return 0;
-}
-
-__attribute__((visibility("default")))
-int execl(const char *pathname, const char *arg, ...) {
-    char **argv = NULL;
-    va_list ap;
-    va_start(ap, arg);
-    int rc = build_va_argv(arg, ap, &argv, NULL, 0);
-    va_end(ap);
-    if (rc != 0) return -1;
-    int ret = execve(pathname, argv, environ);
-    int saved = errno;
-    free(argv);
-    errno = saved;
-    return ret;
-}
-
-__attribute__((visibility("default")))
-int execlp(const char *file, const char *arg, ...) {
-    char **argv = NULL;
-    va_list ap;
-    va_start(ap, arg);
-    int rc = build_va_argv(arg, ap, &argv, NULL, 0);
-    va_end(ap);
-    if (rc != 0) return -1;
-    int ret = execvp(file, argv);
-    int saved = errno;
-    free(argv);
-    errno = saved;
-    return ret;
-}
-
-__attribute__((visibility("default")))
-int execle(const char *pathname, const char *arg, ...) {
-    char **argv = NULL;
-    char **envp = NULL;
-    va_list ap;
-    va_start(ap, arg);
-    int rc = build_va_argv(arg, ap, &argv, &envp, 1);
-    va_end(ap);
-    if (rc != 0) return -1;
-    int ret = execve(pathname, argv, envp ? envp : environ);
-    int saved = errno;
-    free(argv);
-    errno = saved;
-    return ret;
-}
-
-__attribute__((visibility("default")))
-int posix_spawn(pid_t *pid, const char *path,
-                const posix_spawn_file_actions_t *file_actions,
-                const posix_spawnattr_t *attrp,
-                char *const argv[], char *const envp[]) {
-    (void)file_actions;
-    (void)attrp;
-    pid_t child = fork();
-    if (child < 0) return errno;
-    if (child == 0) {
-        execve(path, argv, envp ? envp : environ);
-        _exit(127);
-    }
-    if (pid) *pid = child;
-    return 0;
-}
-
-__attribute__((visibility("default")))
-int posix_spawnp(pid_t *pid, const char *file,
-                 const posix_spawn_file_actions_t *file_actions,
-                 const posix_spawnattr_t *attrp,
-                 char *const argv[], char *const envp[]) {
-    (void)file_actions;
-    (void)attrp;
-    pid_t child = fork();
-    if (child < 0) return errno;
-    if (child == 0) {
-        execvpe(file, argv, envp ? envp : environ);
-        _exit(127);
-    }
-    if (pid) *pid = child;
-    return 0;
-}
-
-struct shim_popen_entry {
-    FILE *fp;
-    pid_t pid;
-    struct shim_popen_entry *next;
-};
-static struct shim_popen_entry *g_popen_list = NULL;
-
-__attribute__((visibility("default")))
-int system(const char *command) {
-    if (!command) return 1;
-    struct sigaction ign, old_int, old_quit;
-    memset(&ign, 0, sizeof(ign));
-    ign.sa_handler = SIG_IGN;
-    sigaction(SIGINT, &ign, &old_int);
-    sigaction(SIGQUIT, &ign, &old_quit);
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        sigaction(SIGINT, &old_int, NULL);
-        sigaction(SIGQUIT, &old_quit, NULL);
-        return -1;
-    }
-    if (pid == 0) {
-        sigaction(SIGINT, &old_int, NULL);
-        sigaction(SIGQUIT, &old_quit, NULL);
-        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
-        _exit(127);
-    }
-    int status = -1;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            status = -1;
-            break;
-        }
-    }
-    sigaction(SIGINT, &old_int, NULL);
-    sigaction(SIGQUIT, &old_quit, NULL);
-    return status;
-}
-
-__attribute__((visibility("default")))
-FILE *popen(const char *command, const char *type) {
-    int reading = (type && type[0] == 'r');
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return NULL;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return NULL;
-    }
-    if (pid == 0) {
-        if (reading) {
-            close(pipefd[0]);
-            dup2(pipefd[1], STDOUT_FILENO);
-        } else {
-            close(pipefd[1]);
-            dup2(pipefd[0], STDIN_FILENO);
-        }
-        close(pipefd[0]);
-        close(pipefd[1]);
-        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
-        _exit(127);
-    }
-    int keep = reading ? pipefd[0] : pipefd[1];
-    close(reading ? pipefd[1] : pipefd[0]);
-    FILE *fp = fdopen(keep, (type && type[0]) ? type : "r");
-    if (!fp) {
-        close(keep);
-        return NULL;
-    }
-    struct shim_popen_entry *entry =
-        (struct shim_popen_entry *)malloc(sizeof(struct shim_popen_entry));
-    if (!entry) {
-        fclose(fp);
-        return NULL;
-    }
-    entry->fp = fp;
-    entry->pid = pid;
-    entry->next = g_popen_list;
-    g_popen_list = entry;
-    return fp;
-}
-
-__attribute__((visibility("default")))
-int pclose(FILE *fp) {
-    struct shim_popen_entry *prev = NULL;
-    struct shim_popen_entry *cur = g_popen_list;
-    pid_t pid = -1;
-    while (cur) {
-        if (cur->fp == fp) {
-            pid = cur->pid;
-            if (prev) prev->next = cur->next;
-            else g_popen_list = cur->next;
-            free(cur);
-            break;
-        }
-        prev = cur;
-        cur = cur->next;
-    }
-    fclose(fp);
-    if (pid < 0) {
-        errno = ECHILD;
-        return -1;
-    }
-    int status = -1;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return -1;
-    }
-    return status;
+    const char *script_path = resolved[0] ? resolved : pathname;
+    int src = exec_script(script_path, argc, argv, use_env);
+    return src < 0 ? src : -ENOEXEC;
 }
 #endif

@@ -23,7 +23,7 @@ import termBridge from 'libterm_bridge.so';
 import { RuntimeShellState } from '../state/AppShellState';
 
 const DOMAIN = 0x0000;
-const GLIBC_BUILD_TAG = 'ohos-2.43-r2';
+const GLIBC_BUILD_TAG = 'ohos-2.43-r6';
 const ROOTFS_VERSION = 'ubuntu-26.04-r2';
 const ABI_ARM64 = 'arm64-v8a';
 const ABI_X86_64 = 'x86_64';
