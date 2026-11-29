@@ -61,7 +61,7 @@ StarShell/
 │       └── apt-core/                   # 轻量 HTTPS(mbedTLS) + ar/zstd/xz/gzip + dpkg 依赖求解器
 └── scripts/
     ├── build_ghostty_vt.sh             # Zig 交叉编译 libghostty_vt.a (aarch64-linux-musl/ohos)
-    ├── build_libc_patched.sh           # 应用无文件映射/rseq/clone3 补丁编译 glibc & musl
+    ├── glibc-ohos/                     # 2.43 可复现构建：fetch(SHA-256)/build/install + apply_patches.py + starshell_gate.c
     └── build_bundled_so.sh             # 交叉编译 mksh/toybox/dropbear/vim/python/node 命令 .so
 ```
 

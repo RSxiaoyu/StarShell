@@ -1,9 +1,23 @@
 #!/bin/bash
-# Copy the freshly built glibc into the app's staged runtime (rawfile/glibc), stripping debug info.
+# Stage the freshly built glibc into the app's rawfile runtime, stripping debug info.
+# Paths derive from this script's location or from environment variables.
+#
+#   GLIBC_VER              glibc version that was built     (default: 2.43)
+#   STARSHELL_GLIBC_HOME   base dir for out                  (default: $HOME/ohos-glibc)
+#   STARSHELL_GLIBC_OUT    build install staging dir        (default: $STARSHELL_GLIBC_HOME/out-$GLIBC_VER)
+#   STARSHELL_GLIBC_DEST   destination dir                   (default: <repo>/entry/src/main/resources/rawfile/glibc)
 set -euo pipefail
-OUT=/root/ohos-glibc/out-2.43
-DEST=/mnt/d/Code/StarShell/entry/src/main/resources/rawfile/glibc
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
+
+GLIBC_VER=${GLIBC_VER:-2.43}
+OUT=${STARSHELL_GLIBC_OUT:-${STARSHELL_GLIBC_HOME:-$HOME/ohos-glibc}/out-$GLIBC_VER}
+DEST=${STARSHELL_GLIBC_DEST:-$REPO_ROOT/entry/src/main/resources/rawfile/glibc}
 STRIP=aarch64-linux-gnu-strip
+
+[ -d "$OUT" ] || { echo "missing build output: $OUT (run scripts/glibc-ohos/build.sh first)" >&2; exit 1; }
+mkdir -p "$DEST"
 
 pick() { find "$OUT" -name "$1" -print -quit; }
 
@@ -11,9 +25,10 @@ copy_one() {
   local name="$1"
   local src
   src="$(pick "$name")"
-  if [ -z "$src" ]; then echo "MISSING $name"; exit 1; fi
+  if [ -z "$src" ]; then echo "MISSING $name" >&2; exit 1; fi
   "$STRIP" --strip-unneeded "$src" -o "$DEST/$name"
-  printf '%-28s %8d bytes  <- %s\n' "$name" "$(stat -c %s "$DEST/$name")" "$src"
+  printf '%-24s %8d bytes  sha256=%s  <- %s\n' \
+    "$name" "$(stat -c %s "$DEST/$name")" "$(sha256sum "$DEST/$name" | cut -d' ' -f1)" "$src"
 }
 
 copy_one libc.so.6

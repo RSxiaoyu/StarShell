@@ -7,14 +7,23 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
 > 目标设备：HarmonyOS API 26（`targetSdkVersion` / `compatibleSdkVersion` 26.0.0），arm64 真机（需 `prctl-rwx`）与 x86_64 模拟器。
 > 包名 `com.starshell.app`，模块 `entry`，设备形态 phone / tablet / 2in1。
 
+![StarShell on Pura X](docs/evidence/2026-11-29-03-tab-completion.png)
+
 ## 当前状态
 
 - M1（渲染闭环）、M2（apt/dpkg 包管理）、M3（node/npm）均已真机验收；默认交互 shell 是 rootfs 中的
   真实 Ubuntu `bash -i`，`apt-get install` 直接可用。
-- 2026-11-29 已修复（详见 `architecture_review_2026-11-29.md` 第 8 节）：GPU 生命周期并发、
+- 2026-11-29 已修复（详见 `docs/reviews/architecture_review_2026-11-29.md` 第 8 节）：GPU 生命周期并发、
   UI 线程无界阻塞、渲染线程 panic 停摆、字形缓存回归、首启 recovery 会话不升级、rootfs 失败无提示。
+- 2026-11-29 夜单轮真机回归（Pura X）：`Smoke: PASS`；OSC 52 写入链路通过（系统剪贴板实收
+  `osc52-test`）；后台 `dataTransfer` 长时任务申请/释放与系统通知均正常；`compat_audit.sh` 当前
+  **15/20** —— 5 项失败全部是 `python3.14` / `gcc-15` 这类 **ET_EXEC** 在 elfloader 用
+  `MAP_FIXED_NOREPLACE` 映射时撞上 fork 继承的 app 低地址映射（`EEXIST`）；同轮 `apt-get update`
+  4 分钟未返回，`pi` / `dsh` / `node-pty` 检查因此未执行。elfloader 已加入“清理继承区间后重试”
+  的回退，但受单轮部署限制尚未上机复验。
 - 仍在收敛：真增量帧 / 拆锁、recovery 内置二进制的可复现重建；真机回归还缺
-  IME 提交、大段粘贴压测、旋转/分屏 resize、x86_64 模拟器整链路（物理键盘需真实蓝牙/USB 键盘验证）。
+  ET_EXEC/audit 20/20 复验、apt 网络诊断、IME 提交、大段粘贴压测、旋转/分屏 resize、
+  x86_64 模拟器整链路（物理键盘需真实蓝牙/USB 键盘验证）。
 - 本仓库不包含 release 签名材料（`.sign/` 已从 git 移出）；`devecocli build --build-mode release`
   可产出 `buildMode=release` 的 HAP（本地仍用调试证书签名）。`scripts/build_hap_release.ps1`
   会把 x86_64 libs 临时移出后打包，得到 arm64-only 的 release HAP（约 43.6 MiB，debug 构建仍保留双 ABI）。
@@ -72,7 +81,7 @@ vendor 本地改动以 `docs/vendor-patches/` 中的 patch 记录（当前只有
 - [`docs/ADR-001-linux-runtime.md`](docs/ADR-001-linux-runtime.md)：Linux 运行时路线决策（已接受）
 - [`docs/M1-STATUS.md`](docs/M1-STATUS.md)、[`docs/M3-STATUS.md`](docs/M3-STATUS.md)：里程碑状态与踩坑记录（历史基线）
 - [`docs/PERF-NOTES.md`](docs/PERF-NOTES.md)、[`docs/IME-ATTACH-NOTES.md`](docs/IME-ATTACH-NOTES.md)：性能与 IME 备注
-- [`architecture_review_2026-11-29.md`](architecture_review_2026-11-29.md)：最近一轮架构审查与风险清单
+- [`docs/reviews/`](docs/reviews/README.md)：三轮架构审查索引（11-26 开放审查、11-27 五维审查、11-29 风险清单）
 - `docs/vendor-patches/`：vendor 本地改动的可还原 patch 与重出/校验方法
 
 ## 许可
