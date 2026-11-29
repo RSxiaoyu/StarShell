@@ -12,6 +12,15 @@ static ROOTFS_STAGE_DETAIL: Mutex<String> = Mutex::new(String::new());
 
 const ABI_MARKER: &str = ".starshell-abi";
 
+/// Guest symlinks are stored as `<linkpath>.starshell_sym` sidecar files instead
+/// of real links (the app sandbox denies symlink(2)); this is their single
+/// representation, for archive symlinks and runtime ones alike. The format is
+/// owned by the C runtime: `SG_SYM_SUFFIX` / `SG_SYM_MAGIC` in
+/// scripts/glibc-ohos/starshell_gate.c and `SYM_SUFFIX` / `SYM_MAGIC` in
+/// native/c-runtime/shim/fs_shim_internal.h.
+const SYMLINK_SIDECAR_SUFFIX: &str = ".starshell_sym";
+const SYMLINK_SIDECAR_MAGIC: &str = "STARSHELL_SYM:";
+
 /// Logs the missing-sysroot diagnostic once instead of on every lookup.
 static WARNED_NO_SYSROOT: AtomicBool = AtomicBool::new(false);
 
@@ -224,12 +233,13 @@ pub fn prepare_runtime_abi(dest: &str, abi: &str) -> bool {
 }
 
 fn detect_staged_abi(root: &Path) -> Option<String> {
-    if root.join("lib/aarch64-linux-gnu/libc.so.6").is_file() {
+    let staged = |relative: &str| root.join(relative).is_file();
+    // A merged-/usr sysroot keeps libc only under usr/lib: its /lib entry is a
+    // symlink sidecar, so the legacy /lib path is checked for old stagings.
+    if staged("usr/lib/aarch64-linux-gnu/libc.so.6") || staged("lib/aarch64-linux-gnu/libc.so.6") {
         return Some("arm64-v8a".to_string());
     }
-    if root.join("usr/lib/x86_64-linux-gnu/libc.so.6").is_file()
-        || root.join("lib/x86_64-linux-gnu/libc.so.6").is_file()
-    {
+    if staged("usr/lib/x86_64-linux-gnu/libc.so.6") || staged("lib/x86_64-linux-gnu/libc.so.6") {
         return Some("x86_64".to_string());
     }
     None
@@ -347,6 +357,32 @@ fn rootfs_skip_entry(relative: &Path, _dest: &Path) -> bool {
         || text.starts_with("dev/")
 }
 
+/// Writes the sidecar that is the single representation of one archive symlink
+/// (file or directory). Returns `false` when the path is already owned by a real
+/// entry, or when its parent is not a real directory: entries below a symlinked
+/// directory are aliases, and the canonical path already carries its own sidecar.
+#[cfg(unix)]
+fn write_symlink_sidecar(link: &Path, target: &str) -> std::io::Result<bool> {
+    if target.is_empty() || std::fs::symlink_metadata(link).is_ok() {
+        return Ok(false);
+    }
+    let Some(parent) = link.parent() else {
+        return Ok(false);
+    };
+    if !parent.is_dir() {
+        shell_log!(
+            LOG_WARN,
+            "skip sidecar {}: parent is not a real directory",
+            link.display()
+        );
+        return Ok(false);
+    }
+    let mut sidecar = link.as_os_str().to_owned();
+    sidecar.push(SYMLINK_SIDECAR_SUFFIX);
+    std::fs::write(Path::new(&sidecar), [SYMLINK_SIDECAR_MAGIC, target].concat())?;
+    Ok(true)
+}
+
 #[cfg(unix)]
 fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
     use std::os::unix::fs::PermissionsExt;
@@ -357,9 +393,9 @@ fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     let mut files = 0u64;
-    let mut links: Vec<(PathBuf, String)> = Vec::new();
-    let mut hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut dirs = 0u64;
+    let mut symlinks: Vec<(PathBuf, String)> = Vec::new();
+    let mut hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -370,17 +406,19 @@ fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
         {
             continue;
         }
-        if rootfs_skip_entry(&relative, dest) {
+        let kind = entry.header().entry_type();
+        // Skip rules protect host-seeded state, but never hide a symlink: every
+        // archive symlink is represented by its sidecar, whatever its path.
+        if !kind.is_symlink() && rootfs_skip_entry(&relative, dest) {
             continue;
         }
-        let kind = entry.header().entry_type();
         let out = dest.join(&relative);
         if kind.is_dir() {
             std::fs::create_dir_all(&out)?;
             dirs += 1;
         } else if kind.is_symlink() {
             if let Ok(Some(target)) = entry.link_name() {
-                links.push((relative, target.to_string_lossy().into_owned()));
+                symlinks.push((relative, target.to_string_lossy().into_owned()));
             }
         } else if kind.is_hard_link() {
             if let Ok(Some(target)) = entry.link_name() {
@@ -420,54 +458,29 @@ fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
         }
     }
 
-    let mut materialized = 0u64;
-    for _ in 0..4 {
-        let mut progressed = false;
-        for (relative, target) in &links {
-            let out = dest.join(relative);
-            if std::fs::symlink_metadata(&out).is_ok() {
-                continue;
-            }
-            let raw = PathBuf::from(target);
-            let resolved = if raw.is_absolute() {
-                dest.join(rootfs_normalize(raw.strip_prefix("/").unwrap_or(&raw)))
-            } else {
-                dest.join(rootfs_normalize(
-                    &relative.parent().unwrap_or(Path::new("")).join(&raw),
-                ))
-            };
-            if !resolved.starts_with(dest) {
-                continue;
-            }
-            if let Ok(metadata) = std::fs::metadata(&resolved)
-                && metadata.is_file()
-            {
-                if let Some(parent) = out.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                if std::fs::copy(&resolved, &out).is_ok() {
-                    materialized += 1;
-                    progressed = true;
-                }
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-
-    // No sidecar manifest is written: runtime symlinks are owned by the guest glibc gate.
-    let summary = format!(
-        "files={files} dirs={dirs} links={} materialized={materialized} hardlinks={}",
-        links.len(),
-        hardlinks.len()
-    );
-    std::fs::write(dest.join(".starshell-rootfs"), &summary)?;
-    log_message(LOG_INFO, &format!("rootfs staged: {summary}"));
+    // Real directories that a merged-/usr archive cannot own (mode 1777 tmp and
+    // friends) are seeded first so sidecar parents are real directories.
     let dest_text = dest.to_string_lossy();
     if !ensure_guest_layout(&dest_text) {
         shell_log!(LOG_WARN, "guest layout incomplete under {}", dest.display());
     }
+
+    // The sandbox denies symlink(2): every archive symlink becomes a
+    // `<linkpath>.starshell_sym` sidecar instead of a real link, copy or directory.
+    let mut sidecars = 0u64;
+    for (relative, target) in &symlinks {
+        if write_symlink_sidecar(&dest.join(relative), target)? {
+            sidecars += 1;
+        }
+    }
+
+    let summary = format!(
+        "files={files} dirs={dirs} symlinks={} sidecars={sidecars} hardlinks={}",
+        symlinks.len(),
+        hardlinks.len()
+    );
+    std::fs::write(dest.join(".starshell-rootfs"), &summary)?;
+    log_message(LOG_INFO, &format!("rootfs staged: {summary}"));
     Ok(summary)
 }
 
@@ -477,4 +490,231 @@ fn extract_rootfs(_archive: &Path, _dest: &Path) -> std::io::Result<String> {
         std::io::ErrorKind::Unsupported,
         "unix only",
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    type TestArchive = tar::Builder<flate2::write::GzEncoder<std::fs::File>>;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "starshell-rootfs-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn append(
+        builder: &mut TestArchive,
+        path: &str,
+        kind: tar::EntryType,
+        mode: u32,
+        data: &[u8],
+        link: Option<&str>,
+    ) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(mode);
+        header.set_size(data.len() as u64);
+        header.set_mtime(0);
+        if let Some(target) = link {
+            header.set_link_name(target).expect("set link name");
+        }
+        builder
+            .append_data(&mut header, path, data)
+            .expect("append tar entry");
+    }
+
+    fn read_sidecar(dest: &Path, link: &str) -> String {
+        let mut sidecar = dest.join(link).into_os_string();
+        sidecar.push(SYMLINK_SIDECAR_SUFFIX);
+        std::fs::read_to_string(PathBuf::from(sidecar)).expect("read sidecar")
+    }
+
+    /// The staged base archive: `/bin`, `/sbin` and `/lib` are merged-/usr
+    /// directory symlinks, `/bin/sh` lives at its canonical path `usr/bin/sh`,
+    /// plus a hardlink and a cert symlink under the skipped `etc/ssl` prefix.
+    fn write_test_archive(dir: &Path) -> PathBuf {
+        let archive = dir.join("ubuntu-base.tar.gz");
+        let file = std::fs::File::create(&archive).expect("create archive");
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for directory in ["usr/", "usr/bin/", "etc/"] {
+            append(
+                &mut builder,
+                directory,
+                tar::EntryType::Directory,
+                0o755,
+                b"",
+                None,
+            );
+        }
+        append(
+            &mut builder,
+            "usr/bin/dash",
+            tar::EntryType::Regular,
+            0o755,
+            b"#!/bin/sh\n",
+            None,
+        );
+        append(
+            &mut builder,
+            "usr/bin/bash",
+            tar::EntryType::Link,
+            0o755,
+            b"",
+            Some("usr/bin/dash"),
+        );
+        append(
+            &mut builder,
+            "bin",
+            tar::EntryType::Symlink,
+            0o777,
+            b"",
+            Some("usr/bin"),
+        );
+        append(
+            &mut builder,
+            "sbin",
+            tar::EntryType::Symlink,
+            0o777,
+            b"",
+            Some("usr/sbin"),
+        );
+        append(
+            &mut builder,
+            "lib",
+            tar::EntryType::Symlink,
+            0o777,
+            b"",
+            Some("usr/lib"),
+        );
+        append(
+            &mut builder,
+            "usr/bin/sh",
+            tar::EntryType::Symlink,
+            0o777,
+            b"",
+            Some("dash"),
+        );
+        append(
+            &mut builder,
+            "etc/ssl/certs/roots.pem",
+            tar::EntryType::Symlink,
+            0o777,
+            b"",
+            Some("/usr/share/ca-certificates/roots.pem"),
+        );
+        builder
+            .into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip");
+        archive
+    }
+
+    #[test]
+    fn archive_symlinks_become_sidecars() {
+        let scratch = scratch_dir("sidecars");
+        let archive = write_test_archive(&scratch);
+        let dest = scratch.join("sysroot");
+
+        let summary = extract_rootfs(&archive, &dest).expect("extract rootfs");
+        assert_eq!(
+            summary, "files=1 dirs=3 symlinks=5 sidecars=5 hardlinks=1",
+            "summary"
+        );
+
+        // Merged-/usr directory symlinks: sidecars only, no directory placeholders.
+        assert_eq!(read_sidecar(&dest, "bin"), "STARSHELL_SYM:usr/bin");
+        assert_eq!(read_sidecar(&dest, "sbin"), "STARSHELL_SYM:usr/sbin");
+        assert_eq!(read_sidecar(&dest, "lib"), "STARSHELL_SYM:usr/lib");
+        // The sh symlink is stored at its merged path; /bin/sh resolves through
+        // the /bin sidecar followed by this one.
+        assert_eq!(read_sidecar(&dest, "usr/bin/sh"), "STARSHELL_SYM:dash");
+        // Skip rules no longer hide symlinks under a skipped prefix.
+        assert_eq!(
+            read_sidecar(&dest, "etc/ssl/certs/roots.pem"),
+            "STARSHELL_SYM:/usr/share/ca-certificates/roots.pem"
+        );
+        for link in ["bin", "sbin", "lib", "usr/bin/sh"] {
+            assert!(
+                std::fs::symlink_metadata(dest.join(link)).is_err(),
+                "{link} must not be materialized"
+            );
+        }
+
+        // Regular files, hardlinks and the real guest layout are untouched.
+        assert_eq!(
+            std::fs::read(dest.join("usr/bin/dash")).expect("dash"),
+            b"#!/bin/sh\n"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("usr/bin/bash")).expect("bash hardlink"),
+            b"#!/bin/sh\n"
+        );
+        for dir in [
+            "root",
+            "tmp",
+            "var/tmp",
+            "usr/local/bin",
+            "usr/sbin",
+            "etc/ssl/certs",
+        ] {
+            assert!(dest.join(dir).is_dir(), "{dir} must be a real directory");
+        }
+        assert!(dest.join(".starshell-rootfs").is_file());
+
+        // Re-staging over a staged sysroot stays idempotent.
+        let summary = extract_rootfs(&archive, &dest).expect("re-extract rootfs");
+        assert_eq!(summary, "files=1 dirs=3 symlinks=5 sidecars=5 hardlinks=1");
+        assert_eq!(read_sidecar(&dest, "bin"), "STARSHELL_SYM:usr/bin");
+
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// Opt-in end-to-end stage of the real bundled Ubuntu base archive:
+    /// `STARSHELL_TEST_ROOTFS=<path/to/ubuntu-base.tar.gz> cargo test`.
+    #[test]
+    fn bundled_ubuntu_base_stages_links_as_sidecars() {
+        let Some(asset) = std::env::var_os("STARSHELL_TEST_ROOTFS") else {
+            return;
+        };
+        let scratch = scratch_dir("bundled");
+        let dest = scratch.join("sysroot");
+        let summary =
+            extract_rootfs(Path::new(&asset), &dest).expect("extract bundled rootfs");
+        let count = |name: &str| {
+            summary
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix(&format!("{name}=")))
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("{name} in summary: {summary}"))
+        };
+        assert_eq!(count("sidecars"), count("symlinks"), "summary: {summary}");
+
+        for (link, target) in [
+            ("bin", "usr/bin"),
+            ("sbin", "usr/sbin"),
+            ("lib", "usr/lib"),
+            ("usr/bin/sh", "dash"),
+        ] {
+            assert_eq!(
+                read_sidecar(&dest, link),
+                format!("STARSHELL_SYM:{target}"),
+                "{link}"
+            );
+            assert!(
+                std::fs::symlink_metadata(dest.join(link)).is_err(),
+                "{link} must not be materialized"
+            );
+        }
+        assert!(dest.join("usr/bin/bash").is_file(), "usr/bin/bash");
+
+        std::fs::remove_dir_all(&scratch).ok();
+    }
 }

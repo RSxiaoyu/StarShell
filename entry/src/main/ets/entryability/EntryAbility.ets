@@ -25,7 +25,7 @@ import { BackgroundKeepAlive } from '../platform/BackgroundKeepAlive';
 
 const DOMAIN = 0x0000;
 const GLIBC_BUILD_TAG = 'ohos-2.43-r7';
-const ROOTFS_VERSION = 'ubuntu-26.04-r2';
+const ROOTFS_VERSION = 'ubuntu-26.04-r3';
 const ABI_ARM64 = 'arm64-v8a';
 const ABI_X86_64 = 'x86_64';
 
@@ -124,7 +124,7 @@ export default class EntryAbility extends UIAbility {
       const sysroot = `${filesDir}/sysroot`;
       const glibcDir = `${filesDir}/glibc-ohos`;
       const localeDir = `${sysroot}/usr/lib/locale/C.utf8`;
-      for (const dir of [`${filesDir}/tmp`, glibcDir, sysroot, `${sysroot}/root`, `${sysroot}/bin`, `${sysroot}/usr`, `${sysroot}/usr/local`, `${sysroot}/usr/local/bin`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`, localeDir, `${sysroot}/tmp`, `${sysroot}/var/tmp`, `${sysroot}/usr/sbin`, `${sysroot}/etc`, `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
+      for (const dir of [`${filesDir}/tmp`, glibcDir, sysroot, `${sysroot}/root`, `${sysroot}/usr`, `${sysroot}/usr/local`, `${sysroot}/usr/local/bin`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`, localeDir, `${sysroot}/tmp`, `${sysroot}/var/tmp`, `${sysroot}/usr/sbin`, `${sysroot}/etc`, `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
         if (!(await fileIo.access(dir))) {
           await fileIo.mkdir(dir, true);
         }
@@ -157,11 +157,11 @@ export default class EntryAbility extends UIAbility {
       };
       await installRaw('ssl/cacert.pem', `${sysroot}/etc/ssl/certs/ca-certificates.crt`, true);
       await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);
+      await installRaw('scripts/e2e_journey.sh', `${sysroot}/usr/local/bin/e2e_journey.sh`, true);
       await installRaw('scripts/vt_visual_check.sh', `${sysroot}/usr/local/bin/vt_visual_check.sh`, true);
       if (!this.isX86(abi)) {
         await installRaw('glibc/ld-linux-aarch64.so.1', `${glibcDir}/ld-linux-aarch64.so.1`, true);
         await installRaw('glibc/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, true);
-        await installRaw('glibc/sh', `${sysroot}/bin/sh`, false);
         for (const lib of ['libc.so.6', 'libm.so.6', 'libresolv.so.2', 'libpthread.so.0', 'libdl.so.2', 'librt.so.1', 'libnss_dns.so.2', 'libnss_files.so.2']) {
           await installRaw(`glibc/${lib}`, `${glibcDir}/${lib}`, refreshGlibc || lib === 'libc.so.6');
         }
@@ -186,8 +186,9 @@ export default class EntryAbility extends UIAbility {
 
 
   /** M1: copy the bundled Ubuntu base rootfs into filesDir and extract it over the sysroot in the
-   *  background (sandbox cannot create symlinks, the extractor records them and materializes
-   *  file targets so the dynamic loader works during the spike). */
+   *  background. The sandbox cannot create symlinks, so the extractor records every archive link
+   *  (including the merged-/usr /bin, /sbin and /lib links) as a `.starshell_sym` sidecar, the
+   *  single representation the guest gate and loader follow. */
   private async ensureRootfsAsync(abi: string): Promise<void> {
     try {
       const filesDir = this.context.filesDir;
