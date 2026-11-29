@@ -582,25 +582,6 @@ ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, s
 
     size_t pos = 0;
     size_t consumed = 0;
-    if (!isig && !icrnl) {
-        /* Raw mode: verbatim write, one input byte per output byte. */
-        while (pos < len) {
-            ssize_t n = send(sess->master_fd, buf + pos, len - pos, MSG_NOSIGNAL);
-            if (n > 0) {
-                pos += (size_t)n;
-                consumed = pos;
-            } else if (n == 0) {
-                return (ssize_t)consumed; /* no progress: retry on POLLOUT */
-            } else if (errno == EINTR) {
-                continue;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return (ssize_t)consumed;
-            } else {
-                return -1;
-            }
-        }
-        return (ssize_t)consumed;
-    }
 
     /* Cooked mode: translate a bounded chunk, flush it, repeat. Translation is
        stateless across calls, so any unconsumed tail is re-translated
@@ -620,6 +601,13 @@ ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, s
                     pos++;
                     continue;
                 }
+            }
+            /* The UI backspace sends DEL (0x7f). Vim's terminfo lookup in a
+               SoftPTY session resolves kbs to ^H, so DEL would be inserted
+               literally; translate it to BS here for every guest program
+               (readline, vim, nano, less all treat ^H as backspace). */
+            if (b == 0x7f) {
+                b = 0x08;
             }
             if (icrnl && b == '\r') {
                 b = '\n';
