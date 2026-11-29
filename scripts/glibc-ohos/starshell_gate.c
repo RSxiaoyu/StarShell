@@ -219,6 +219,21 @@
 #ifndef __NR_getsockopt
 #define __NR_getsockopt 209
 #endif
+#ifndef __NR_accept
+#define __NR_accept 202
+#endif
+#ifndef __NR_getsockname
+#define __NR_getsockname 204
+#endif
+#ifndef __NR_getpeername
+#define __NR_getpeername 205
+#endif
+#ifndef __NR_sendto
+#define __NR_sendto 206
+#endif
+#ifndef __NR_accept4
+#define __NR_accept4 242
+#endif
 #ifndef __NR_munmap
 #define __NR_munmap 215
 #endif
@@ -266,6 +281,132 @@
 #endif
 #ifndef __NR_umask
 #define __NR_umask 166
+#endif
+
+/* Remaining path/metadata syscalls from the arm64 (asm-generic) table.  The
+   fallback values are the arm64 numbers; a header that already knows the
+   syscall keeps its own value, so the same source builds against any kernel
+   headers that describe the syscall.  Pure-fd syscalls (fstatfs, fchdir,
+   fsync, ...) deliberately stay out: a guest fd is already a host fd. */
+#ifndef __NR_setxattr
+#define __NR_setxattr 5
+#endif
+#ifndef __NR_lsetxattr
+#define __NR_lsetxattr 6
+#endif
+#ifndef __NR_getxattr
+#define __NR_getxattr 8
+#endif
+#ifndef __NR_lgetxattr
+#define __NR_lgetxattr 9
+#endif
+#ifndef __NR_listxattr
+#define __NR_listxattr 11
+#endif
+#ifndef __NR_llistxattr
+#define __NR_llistxattr 12
+#endif
+#ifndef __NR_removexattr
+#define __NR_removexattr 14
+#endif
+#ifndef __NR_lremovexattr
+#define __NR_lremovexattr 15
+#endif
+#ifndef __NR_lookup_dcookie
+#define __NR_lookup_dcookie 18
+#endif
+#ifndef __NR_umount2
+#define __NR_umount2 39
+#endif
+#ifndef __NR_mount
+#define __NR_mount 40
+#endif
+#ifndef __NR_pivot_root
+#define __NR_pivot_root 41
+#endif
+#ifndef __NR_chroot
+#define __NR_chroot 51
+#endif
+#ifndef __NR_quotactl
+#define __NR_quotactl 60
+#endif
+#ifndef __NR_acct
+#define __NR_acct 89
+#endif
+#ifndef __NR_swapon
+#define __NR_swapon 224
+#endif
+#ifndef __NR_swapoff
+#define __NR_swapoff 225
+#endif
+#ifndef __NR_fanotify_mark
+#define __NR_fanotify_mark 263
+#endif
+#ifndef __NR_name_to_handle_at
+#define __NR_name_to_handle_at 264
+#endif
+#ifndef __NR_open_by_handle_at
+#define __NR_open_by_handle_at 265
+#endif
+#ifndef __NR_open_tree
+#define __NR_open_tree 428
+#endif
+#ifndef __NR_move_mount
+#define __NR_move_mount 429
+#endif
+#ifndef __NR_fsopen
+#define __NR_fsopen 430
+#endif
+#ifndef __NR_fsconfig
+#define __NR_fsconfig 431
+#endif
+#ifndef __NR_fsmount
+#define __NR_fsmount 432
+#endif
+#ifndef __NR_fspick
+#define __NR_fspick 433
+#endif
+#ifndef __NR_mount_setattr
+#define __NR_mount_setattr 442
+#endif
+#ifndef __NR_quotactl_fd
+#define __NR_quotactl_fd 443
+#endif
+#ifndef __NR_statmount
+#define __NR_statmount 457
+#endif
+#ifndef __NR_listmount
+#define __NR_listmount 458
+#endif
+#ifndef __NR_setxattrat
+#define __NR_setxattrat 463
+#endif
+#ifndef __NR_getxattrat
+#define __NR_getxattrat 464
+#endif
+#ifndef __NR_listxattrat
+#define __NR_listxattrat 465
+#endif
+#ifndef __NR_removexattrat
+#define __NR_removexattrat 466
+#endif
+#ifndef __NR_open_tree_attr
+#define __NR_open_tree_attr 467
+#endif
+#ifndef __NR_file_getattr
+#define __NR_file_getattr 468
+#endif
+#ifndef __NR_file_setattr
+#define __NR_file_setattr 469
+#endif
+#ifndef __NR_fchroot
+#define __NR_fchroot 472
+#endif
+
+#ifndef R_OK
+#define R_OK 4
+#define W_OK 2
+#define X_OK 1
 #endif
 
 #define RAW_SVC0(nr) INTERNAL_SYSCALL_RAW_SVC((nr), 0)
@@ -390,6 +531,19 @@ __starshell_register_hooks (const struct starshell_gate_hooks *hooks)
     }
 }
 #endif
+
+/* Close one guest descriptor through the registered close hook so vpty
+   bookkeeping sees every fd that really goes away, including the batches
+   close_range(2) emulation closes. */
+static long
+sg_close_guest_fd (long fd)
+{
+#if !IS_IN (rtld)
+  if (__atomic_load_n (&g_hooks_set, __ATOMIC_ACQUIRE) && g_hooks.close_hook)
+    g_hooks.close_hook ((int) fd);
+#endif
+  return RAW_SVC1 (__NR_close, fd);
+}
 
 extern char **__environ;
 
@@ -592,6 +746,27 @@ sg_strip_sysroot (char *path)
     }
 }
 
+/* Merged-/usr top links.  The fold below is only a shortcut: the staged rootfs
+   may instead describe /bin, /sbin, /lib, /lib64 as .starshell_sym sidecars (or
+   as real host directories), and then the generic component walk in
+   sg_resolve_host_full has to follow whatever target the image really has. */
+struct sg_merged_prefix
+{
+  const char *from;
+  size_t flen;
+  const char *to;
+  size_t tlen;
+};
+
+static const struct sg_merged_prefix sg_merged_prefixes[] = {
+  { "/bin/", 5, "/usr/bin/", 9 },
+  { "/sbin/", 6, "/usr/sbin/", 10 },
+  { "/lib/", 5, "/usr/lib/", 9 },
+  { "/lib64/", 7, "/usr/lib64/", 11 },
+};
+
+static int sg_merged_fold_applies (size_t idx);
+
 static int
 sg_guest_to_host_merged (const char *path, char *out, size_t cap)
 {
@@ -605,28 +780,20 @@ sg_guest_to_host_merged (const char *path, char *out, size_t cap)
       sg_copy_str (out, cap, g_sysroot);
       return 0;
     }
-  static const struct
-  {
-    const char *from;
-    size_t flen;
-    const char *to;
-    size_t tlen;
-  } merged[] = {
-    { "/bin/", 5, "/usr/bin/", 9 },
-    { "/sbin/", 6, "/usr/sbin/", 10 },
-    { "/lib/", 5, "/usr/lib/", 9 },
-    { "/lib64/", 7, "/usr/lib64/", 11 },
-  };
   size_t pos = 0;
   if (sg_append (out, cap, &pos, g_sysroot, g_sysroot_len) != 0)
     return -ENAMETOOLONG;
-  for (size_t i = 0; i < sizeof (merged) / sizeof (merged[0]); i++)
+  for (size_t i = 0;
+       i < sizeof (sg_merged_prefixes) / sizeof (sg_merged_prefixes[0]); i++)
     {
-      if (sg_strncmp (path, merged[i].from, merged[i].flen) == 0)
+      if (sg_strncmp (path, sg_merged_prefixes[i].from,
+                      sg_merged_prefixes[i].flen) == 0
+          && sg_merged_fold_applies (i))
         {
-          if (sg_append (out, cap, &pos, merged[i].to, merged[i].tlen) != 0)
+          if (sg_append (out, cap, &pos, sg_merged_prefixes[i].to,
+                         sg_merged_prefixes[i].tlen) != 0)
             return -ENAMETOOLONG;
-          const char *tail = path + merged[i].flen;
+          const char *tail = path + sg_merged_prefixes[i].flen;
           return sg_append (out, cap, &pos, tail, sg_strlen (tail));
         }
     }
@@ -653,6 +820,67 @@ sg_read_sidecar_host (const char *host_path, char *target, size_t cap)
     return -ENOENT;
   sg_copy_str (target, cap, buf + SG_SYM_MAGIC_LEN);
   return 0;
+}
+
+/* Does the host path stand for a guest symlink stored as a sidecar? */
+static int
+sg_host_is_sidecar (const char *host)
+{
+  char target[PATH_MAX];
+  return sg_read_sidecar_host (host, target, sizeof (target)) == 0;
+}
+
+/* Decide whether one hardcoded merged-/usr fold still describes the staged
+   rootfs.  A .starshell_sym sidecar for the top link is authoritative: keep the
+   fold only when its target is the folded destination, so an image whose /bin
+   points elsewhere keeps resolving through the generic component walk.  A real
+   host entry at the unmerged location also wins (non-merged images).  With
+   neither, the image predates sidecar staging and the fold is the only layout
+   that exists.  The layout is fixed before a process starts, so probe once. */
+static int
+sg_merged_fold_applies (size_t idx)
+{
+  static signed char cache[sizeof (sg_merged_prefixes)
+                           / sizeof (sg_merged_prefixes[0])];
+  static int ready;
+
+  if (!ready)
+    {
+      for (size_t i = 0;
+           i < sizeof (sg_merged_prefixes) / sizeof (sg_merged_prefixes[0]); i++)
+        cache[i] = -1;
+      ready = 1;
+    }
+  if (cache[idx] >= 0)
+    return cache[idx];
+
+  const struct sg_merged_prefix *m = &sg_merged_prefixes[idx];
+  char link[PATH_MAX];
+  size_t pos = sg_copy_str (link, sizeof (link), g_sysroot);
+  int fold;
+  if (sg_append (link, sizeof (link), &pos, m->from, m->flen - 1) != 0)
+    fold = 1;
+  else
+    {
+      char target[PATH_MAX];
+      if (sg_read_sidecar_host (link, target, sizeof (target)) == 0)
+        {
+          const char *t = target;
+          while (*t == '/')
+            t++;
+          size_t tlen = sg_strlen (t);
+          size_t want = m->tlen - 1;
+          fold = (tlen == want && sg_strncmp (t, m->to + 1, want) == 0);
+        }
+      else
+        {
+          struct stat st;
+          fold = RAW_SVC4 (__NR_newfstatat, AT_FDCWD, (long)link, (long)&st,
+                           AT_SYMLINK_NOFOLLOW) != 0;
+        }
+    }
+  cache[idx] = (signed char)fold;
+  return fold;
 }
 
 static int
@@ -1291,6 +1519,49 @@ sg_remap_unix_addr (const void *addr, uint32_t addrlen,
   *len_out = (uint32_t)(2 + ulen + 1);
   return 1;
 }
+
+/* Map a host path returned in an AF_UNIX address back to guest form, so
+   getsockname(2)/accept(2) never show the sysroot location.  Only addresses
+   under the sysroot are rewritten: the long-path shortening directory used by
+   sg_remap_unix_addr lives outside it and is left untouched. */
+static void
+sg_strip_unix_addr (void *addr, uint32_t *addrlen)
+{
+  if (!addr || !addrlen)
+    return;
+  uint32_t len = *addrlen;
+  if (len <= 2 || len > (uint32_t)sizeof (struct sg_sockaddr_un))
+    return;
+  struct sg_sockaddr_un *un = (struct sg_sockaddr_un *)addr;
+  if (un->sun_family != 1)
+    return;
+  size_t cap = (size_t)len - 2;
+  size_t n = 0;
+  while (n < cap && n < sizeof (un->sun_path) && un->sun_path[n])
+    n++;
+  if (n == 0 || n >= cap || n >= sizeof (un->sun_path))
+    return;
+  if (g_sysroot_len == 0
+      || sg_strncmp (un->sun_path, g_sysroot, g_sysroot_len) != 0)
+    return;
+  if (un->sun_path[g_sysroot_len] != '/'
+      && un->sun_path[g_sysroot_len] != '\0')
+    return;
+  size_t rest = sg_strlen (un->sun_path + g_sysroot_len);
+  if (rest == 0)
+    {
+      un->sun_path[0] = '/';
+      un->sun_path[1] = '\0';
+      rest = 1;
+    }
+  else
+    {
+      for (size_t i = 0; i < rest; i++)
+        un->sun_path[i] = un->sun_path[g_sysroot_len + i];
+      un->sun_path[rest] = '\0';
+    }
+  *addrlen = (uint32_t)(2 + rest + 1);
+}
 #endif
 
 long
@@ -1446,10 +1717,29 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
       break;
 
     case __NR_fchown:
-    case __NR_fchownat:
       if (sg_is_fake_root ())
         return 0;
       break;
+
+    case __NR_fchownat:
+      {
+        int dirfd = (int)a0;
+        const char *pathname = (const char *)a1;
+        unsigned int flags = (unsigned int)a4;
+        /* A NULL/empty path is the AT_EMPTY_PATH fd form: no guest path to
+           map, the descriptor is already a host descriptor. */
+        if (!pathname || !*pathname)
+          break;
+        int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
+        char host[PATH_MAX];
+        if (sg_resolve_path (dirfd, pathname, follow, host, sizeof (host)) != 0)
+          break;
+        if (!follow && sg_host_is_sidecar (host))
+          return sg_is_fake_root () ? 0 : -EPERM;
+        if (sg_is_fake_root ())
+          return 0;
+        return RAW_SVC5 (__NR_fchownat, AT_FDCWD, (long)host, a2, a3, flags);
+      }
 
     case __NR_getresuid:
       if (sg_is_fake_root ())
@@ -1545,23 +1835,41 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
       {
         /* HarmonyOS seals the raw openat2(2) syscall (SIGSYS).  GNU tar and
            other guests use it for plain opens; translate it to openat after
-           the gate resolved the guest path.  Path-resolution restrictions
-           (RESOLVE_*) are permissive in this sandbox by design. */
+           the gate resolved the guest path.  RESOLVE_* restrictions stay
+           permissive by design, but a failure must never fall through to the
+           sealed syscall. */
         int dirfd = (int)a0;
         const char *pathname = (const char *)a1;
+        const struct sg_open_how *uhow = (const struct sg_open_how *)a2;
         struct sg_open_how how;
         unsigned long how_size = (unsigned long)a3;
+        int rc;
+        /* Check the user pointers before copying: a NULL open_how is EFAULT,
+           not a fault inside the gate. */
+        if (!uhow)
+          return -EFAULT;
+        if (!pathname)
+          return -EFAULT;
         if (how_size < sizeof (how))
           return -EINVAL;
-        sg_memcpy (&how, (const void *)a2, sizeof (how));
+        sg_memcpy (&how, (const void *)uhow, sizeof (how));
         if ((how.flags & O_CREAT) != 0)
           how.mode &= ~(uint64_t)sg_effective_umask ();
-        char host[PATH_MAX];
+        if ((how.flags & O_NOFOLLOW) && !(how.flags & O_PATH))
+          {
+            char nofollow[PATH_MAX];
+            if (sg_resolve_path (dirfd, pathname, 0, nofollow,
+                                 sizeof (nofollow)) == 0
+                && sg_host_is_sidecar (nofollow))
+              return -ELOOP;
+          }
         int follow = (how.flags & O_NOFOLLOW) != 0 ? 0 : 1;
-        if (sg_resolve_path (dirfd, pathname, follow, host, sizeof (host)) == 0)
-          return RAW_SVC4 (__NR_openat, AT_FDCWD, (long)host,
-                           (long)(int)how.flags, (long)how.mode);
-        break;
+        char host[PATH_MAX];
+        rc = sg_resolve_path (dirfd, pathname, follow, host, sizeof (host));
+        if (rc != 0)
+          return rc;
+        return RAW_SVC4 (__NR_openat, AT_FDCWD, (long)host,
+                         (long)(int)how.flags, (long)how.mode);
       }
 
     case __NR_newfstatat:
@@ -1726,9 +2034,19 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
                      : RAW_SVC3 (__NR_faccessat, AT_FDCWD, (long)host, mode);
         int follow = !(flags & AT_SYMLINK_NOFOLLOW);
         if (sg_resolve_path (dirfd, pathname, follow, host, sizeof (host)) == 0)
-          return (nr == __NR_faccessat2)
-                     ? RAW_SVC4 (__NR_faccessat2, AT_FDCWD, (long)host, mode, flags)
-                     : RAW_SVC3 (__NR_faccessat, AT_FDCWD, (long)host, mode);
+          {
+            if (!follow && sg_host_is_sidecar (host))
+              {
+                /* A sidecar is a virtual symlink with the usual 0777 mode;
+                   never check access on the host file that stores it. */
+                if (mode & ~(R_OK | W_OK | X_OK))
+                  return -EINVAL;
+                return 0;
+              }
+            return (nr == __NR_faccessat2)
+                       ? RAW_SVC4 (__NR_faccessat2, AT_FDCWD, (long)host, mode, flags)
+                       : RAW_SVC3 (__NR_faccessat, AT_FDCWD, (long)host, mode);
+          }
         break;
       }
 
@@ -1804,6 +2122,111 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         break;
       }
 
+    /* Filesystem-namespace changes are refused instead of forwarded with a
+       guest path: the sandbox never lets them succeed and a raw forward would
+       expose the host layout.  Legacy privileged calls report EPERM (what an
+       unprivileged guest expects); the modern mount API and the handle-based
+       interfaces cannot be emulated and report ENOSYS. */
+    case __NR_mount:
+    case __NR_umount2:
+    case __NR_pivot_root:
+    case __NR_chroot:
+    case __NR_swapon:
+    case __NR_swapoff:
+    case __NR_acct:
+    case __NR_quotactl:
+      return -EPERM;
+
+    case __NR_lookup_dcookie:
+      /* Its result buffer carries a kernel path string. */
+      return -ENOSYS;
+
+    case __NR_name_to_handle_at:
+    case __NR_open_by_handle_at:
+    case __NR_open_tree:
+    case __NR_open_tree_attr:
+    case __NR_move_mount:
+    case __NR_fsopen:
+    case __NR_fsconfig:
+    case __NR_fsmount:
+    case __NR_fspick:
+    case __NR_mount_setattr:
+    case __NR_statmount:
+    case __NR_listmount:
+    case __NR_quotactl_fd:
+    case __NR_fchroot:
+    case __NR_setxattrat:
+    case __NR_getxattrat:
+    case __NR_listxattrat:
+    case __NR_removexattrat:
+    case __NR_file_getattr:
+    case __NR_file_setattr:
+      return -ENOSYS;
+
+    case __NR_fanotify_mark:
+      {
+        /* (fanotify_fd, flags, mask, dirfd, pathname): only the path needs the
+           guest->host mapping; fanotify itself is refused by the sandbox. */
+        const char *pathname = (const char *)a4;
+        char host[PATH_MAX];
+        if (pathname
+            && sg_resolve_path ((int)a3, pathname, 1, host, sizeof (host)) == 0)
+          return RAW_SVC5 (__NR_fanotify_mark, a0, a1, a2, (long)AT_FDCWD,
+                           (long)host);
+        break;
+      }
+
+    case __NR_setxattr:
+    case __NR_lsetxattr:
+    case __NR_getxattr:
+    case __NR_lgetxattr:
+    case __NR_listxattr:
+    case __NR_llistxattr:
+    case __NR_removexattr:
+    case __NR_lremovexattr:
+      {
+        int follow = (nr == __NR_setxattr || nr == __NR_getxattr
+                      || nr == __NR_listxattr || nr == __NR_removexattr);
+        const char *pathname = (const char *)a0;
+        char host[PATH_MAX];
+        if (pathname
+            && sg_resolve_path (AT_FDCWD, pathname, follow, host,
+                                sizeof (host)) == 0)
+          {
+            if (!follow && sg_host_is_sidecar (host))
+              {
+                /* A sidecar stands for a virtual symlink, never for the host
+                   file that stores it. */
+                switch (nr)
+                  {
+                  case __NR_setxattr:
+                  case __NR_lsetxattr:
+                    return -EPERM;
+                  case __NR_listxattr:
+                  case __NR_llistxattr:
+                    return 0;
+                  default:
+                    return -ENODATA;
+                  }
+              }
+            switch (nr)
+              {
+              case __NR_listxattr:
+              case __NR_llistxattr:
+                return RAW_SVC3 (nr, (long)host, a1, a2);
+              case __NR_removexattr:
+              case __NR_lremovexattr:
+                return RAW_SVC2 (nr, (long)host, a1);
+              case __NR_getxattr:
+              case __NR_lgetxattr:
+                return RAW_SVC4 (nr, (long)host, a1, a2, a3);
+              default:
+                return RAW_SVC5 (nr, (long)host, a1, a2, a3, a4);
+              }
+          }
+        break;
+      }
+
     case __NR_close_range:
       {
         /* HarmonyOS rejects the raw close_range(2) syscall.  Emulate it in the
@@ -1825,7 +2248,7 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
                 if ((flags & CLOSE_RANGE_CLOEXEC) != 0)
                   RAW_SVC3 (__NR_fcntl, (long)fd, F_SETFD, FD_CLOEXEC);
                 else
-                  RAW_SVC1 (__NR_close, (long)fd);
+                  sg_close_guest_fd ((long)fd);
               }
             return 0;
           }
@@ -1855,7 +2278,7 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
                     if ((flags & CLOSE_RANGE_CLOEXEC) != 0)
                       RAW_SVC3 (__NR_fcntl, (long)fd, F_SETFD, FD_CLOEXEC);
                     else
-                      RAW_SVC1 (__NR_close, (long)fd);
+                      sg_close_guest_fd ((long)fd);
                   }
                 pos += (long)d->d_reclen;
               }
@@ -1925,36 +2348,59 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
     case __NR_fchmodat:
     case __NR_fchmodat2:
       {
+        int dirfd = (int)a0;
+        const char *pathname = (const char *)a1;
+        unsigned int flags = (nr == __NR_fchmodat2) ? (unsigned int)a3 : 0;
         char host[PATH_MAX];
-        if (sg_resolve_path ((int)a0, (const char *)a1, 0, host, sizeof (host)) == 0)
+        if (!pathname)
+          break;
+        if (nr == __NR_fchmodat2)
           {
-            char dummy[PATH_MAX];
-            if (sg_read_sidecar_host (host, dummy, sizeof (dummy)) == 0)
-              return 0;
-            if (nr == __NR_fchmodat2)
+            if ((flags & ~((unsigned int)AT_SYMLINK_NOFOLLOW
+                           | (unsigned int)AT_EMPTY_PATH)) != 0)
+              return -EINVAL;
+            if (!*pathname)
               {
-                long rc = RAW_SVC4 (__NR_fchmodat2, AT_FDCWD, (long)host, a2, a3);
-                if (rc != -ENOSYS || a3 != 0)
-                  return rc;
+                if (flags & AT_EMPTY_PATH)
+                  break;
+                return -ENOENT;
               }
-            return RAW_SVC4 (__NR_fchmodat, AT_FDCWD, (long)host, a2, a3);
           }
-        break;
+        else if (!*pathname)
+          return -ENOENT;
+        int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
+        if (sg_resolve_path (dirfd, pathname, follow, host, sizeof (host)) != 0)
+          break;
+        /* chmod(2) follows symlinks by default; only fchmodat2 with
+           AT_SYMLINK_NOFOLLOW addresses the virtual link itself. */
+        if (!follow && sg_host_is_sidecar (host))
+          return 0;
+        if (nr == __NR_fchmodat2)
+          {
+            long rc = RAW_SVC4 (__NR_fchmodat2, AT_FDCWD, (long)host, a2, flags);
+            if (rc != -ENOSYS || flags != 0)
+              return rc;
+          }
+        return RAW_SVC3 (__NR_fchmodat, AT_FDCWD, (long)host, a2);
       }
 
     case __NR_utimensat:
       {
+        int dirfd = (int)a0;
         const char *pathname = (const char *)a1;
-        if (pathname)
+        unsigned int flags = (unsigned int)a3;
+        char host[PATH_MAX];
+        /* A NULL pathname applies the times to the descriptor itself. */
+        if (!pathname)
+          break;
+        if (!*pathname)
+          return -ENOENT;
+        int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
+        if (sg_resolve_path (dirfd, pathname, follow, host, sizeof (host)) == 0)
           {
-            char host[PATH_MAX];
-            if (sg_resolve_path ((int)a0, pathname, 0, host, sizeof (host)) == 0)
-              {
-                char dummy[PATH_MAX];
-                if (sg_read_sidecar_host (host, dummy, sizeof (dummy)) == 0)
-                  return 0;
-                return RAW_SVC4 (__NR_utimensat, AT_FDCWD, (long)host, a2, a3);
-              }
+            if (!follow && sg_host_is_sidecar (host))
+              return 0;
+            return RAW_SVC4 (__NR_utimensat, AT_FDCWD, (long)host, a2, flags);
           }
         break;
       }
@@ -2132,6 +2578,43 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         break;
       }
 
+    case __NR_sendto:
+      {
+        /* sendto(fd, buf, len, flags, dest_addr, addrlen): same AF_UNIX guest
+           path as connect(2), one argument later. */
+        struct sg_sockaddr_un un_out;
+        uint32_t len_out = 0;
+        if (sg_remap_unix_addr ((const void *)a4, (uint32_t)a5, &un_out, &len_out))
+          return RAW_SVC6 (__NR_sendto, a0, a1, a2, a3, (long)&un_out,
+                           (long)len_out);
+        break;
+      }
+
+    case __NR_getsockname:
+    case __NR_getpeername:
+      {
+        long rc = RAW_SVC3 (nr, a0, a1, a2);
+        if (rc == 0)
+          sg_strip_unix_addr ((void *)a1, (uint32_t *)a2);
+        return rc;
+      }
+
+    case __NR_accept:
+      {
+        long rc = RAW_SVC3 (__NR_accept, a0, a1, a2);
+        if (rc >= 0)
+          sg_strip_unix_addr ((void *)a1, (uint32_t *)a2);
+        return rc;
+      }
+
+    case __NR_accept4:
+      {
+        long rc = RAW_SVC4 (__NR_accept4, a0, a1, a2, a3);
+        if (rc >= 0)
+          sg_strip_unix_addr ((void *)a1, (uint32_t *)a2);
+        return rc;
+      }
+
     case __NR_getsockopt:
       {
         long rc = RAW_SVC5 (__NR_getsockopt, a0, a1, a2, a3, a4);
@@ -2151,7 +2634,20 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
 
     case __NR_execve:
       if (__atomic_load_n (&g_hooks_set, __ATOMIC_ACQUIRE) && g_hooks.execve_hook)
-        return g_hooks.execve_hook ((const char *)a0, (char *const *)a1, (char *const *)a2);
+        {
+          const char *pathname = (const char *)a0;
+          char host[PATH_MAX];
+          /* Resolve absolute guest paths through the same sidecar-aware walk
+             as openat(2) so execve("/bin/sh") and desktop-file symlinks work
+             for any staged layout; passthrough namespaces keep the shim's own
+             mapping. */
+          if (pathname && pathname[0] == '/' && !sg_is_passthrough (pathname)
+              && sg_resolve_path (AT_FDCWD, pathname, 1, host, sizeof (host)) == 0)
+            return g_hooks.execve_hook (host, (char *const *)a1,
+                                        (char *const *)a2);
+          return g_hooks.execve_hook (pathname, (char *const *)a1,
+                                      (char *const *)a2);
+        }
       break;
 
     case __NR_execveat:
@@ -2174,9 +2670,7 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
       break;
 
     case __NR_close:
-      if (__atomic_load_n (&g_hooks_set, __ATOMIC_ACQUIRE) && g_hooks.close_hook)
-        g_hooks.close_hook ((int)a0);
-      break;
+      return sg_close_guest_fd (a0);
 #endif
     }
 
