@@ -1,6 +1,7 @@
 //! `ohos-rs` N-API bridge & XComponent surface lifecycle host for StarShell.
 
 mod render_loop;
+mod render_engine;
 mod rootfs;
 
 use std::collections::HashMap;
@@ -155,7 +156,7 @@ unsafe extern "C" {
 /// Spawns the default session: the real rootfs bash when the runtime is staged,
 /// otherwise the bundled mksh recovery shell.
 /// Returns `(driver, spawn_error, is_recovery)`.
-fn spawn_shell(cols: u16, rows: u16) -> (Option<SoftPtyDriver>, Option<String>, bool) {
+fn spawn_shell(cols: u16, rows: u16) -> (Option<Box<dyn SessionDriver>>, Option<String>, bool) {
     let caps = unsafe { starshell_probe_caps() };
     // The x86_64 emulator allows file-backed exec, so guest ELFs do not need prctl-rwx.
     let can_run_guest = caps.can_jit_rwx || cfg!(target_arch = "x86_64");
@@ -166,14 +167,14 @@ fn spawn_shell(cols: u16, rows: u16) -> (Option<SoftPtyDriver>, Option<String>, 
         match SoftPtyDriver::spawn_elf(path, &["bash", "-i"], cols, rows) {
             Ok(driver) => {
                 shell_log!(LOG_INFO, "session: rootfs bash ({path})");
-                return (Some(driver), None, false);
+                return (Some(Box::new(driver)), None, false);
             }
             Err(err) => shell_log!(LOG_WARN, "rootfs bash spawn failed: {err}"),
         }
     }
     shell_log!(LOG_WARN, "session: recovery mksh (rootfs bash unavailable)");
     match SoftPtyDriver::spawn("libmksh.so", "starshell_mksh_main", &["mksh", "-i"], cols, rows) {
-        Ok(driver) => (Some(driver), None, true),
+        Ok(driver) => (Some(Box::new(driver)), None, true),
         Err(err) => {
             let message = format!("initial shell spawn failed: {err}");
             shell_log!(LOG_ERROR, "{message}");
@@ -254,7 +255,7 @@ pub(crate) fn respawn_after_stage() {
 }
 
 /// Drops a session driver off the UI thread: closing a session may waitpid for the child.
-pub(crate) fn reap_driver_detached(driver: Option<SoftPtyDriver>) {
+pub(crate) fn reap_driver_detached(driver: Option<Box<dyn SessionDriver>>) {
     let Some(driver) = driver else {
         return;
     };
@@ -594,9 +595,9 @@ pub fn set_font_scale(scale: f64) -> Result<bool> {
     // Re-rasterize glyphs only when the pixel size really changed; otherwise keep
     // the atlas (cached sizes are evicted on atlas pressure instead of per event).
     if next_px != previous_px {
-        state.text.reset_atlas();
+        state.reset_atlas_requested = true;
     }
-    state.recompute_grid_metrics();
+    state.metrics_dirty = true;
     // Debounce the VT/PTY reflow instead of sending TIOCSWINSZ on every pinch event.
     state.pending_resize_until = Some(Instant::now() + Duration::from_millis(60));
     let rendered = finish_mutation(state, true);
@@ -884,8 +885,12 @@ pub fn bridge_status() -> BridgeStatus {
 }
 
 fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Result<AppState> {
-    let mut text = TextEngine::new(None, ATLAS_SIZE);
-    let metrics = text.measure_cell_metrics(BASE_FONT_PX);
+    // The UI only needs the initial metrics; the render thread owns the real
+    // TextEngine afterwards. Drop this temporary engine before any session exists.
+    let metrics = {
+        let mut text = TextEngine::new(None, ATLAS_SIZE);
+        text.measure_cell_metrics(BASE_FONT_PX)
+    };
     let cols =
         (((width as f32 - SIDE_PAD_PX * 2.0) / metrics.cell_w).floor().clamp(20.0, 240.0)) as u16;
     let rows =
@@ -961,8 +966,9 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         }],
         active_tab: 0,
         next_tab_id: 2,
-        text,
         renderer,
+        metrics_dirty: false,
+        reset_atlas_requested: false,
         width,
         height,
         font_scale: 1.0,
@@ -1022,7 +1028,7 @@ fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
             state.width = width;
             state.height = height;
             state.cursor_visible = true;
-            state.text.reset_atlas();
+            state.reset_atlas_requested = true;
             state.recompute_grid();
             state.force_render = true;
             if let Some(message) = renderer_error {

@@ -1,17 +1,18 @@
 //! Dedicated Vulkan render loop, `eventfd` + `poll` multiplexer, and `FrameBuild` staging.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use term_render_vk::{CellInstance, KittyDrawQuad, VkError, VkRenderer};
-use term_text::{TextEngine, snap_shaped_columns};
-use term_transport::{SessionDriver, SoftPtyDriver};
+use term_transport::SessionDriver;
 use term_vt::{VtTerminal, cell_flags};
 
+use crate::render_engine::{BuildOutcome, FramePlan, RenderEngine, cursor_key, layout_key};
+
 use crate::{
-    BASE_FONT_PX, EVENT_RENDER_ERROR, EVENT_SESSION_CHANGED, LOG_ERROR, LOG_INFO, LOG_WARN,
+    BASE_FONT_PX, EVENT_RENDER_ERROR, EVENT_SESSION_CHANGED, LOG_ERROR, LOG_WARN,
     SIDE_PAD_PX, STATE, TOP_PAD_PX, log_message, notify_event, shell_log,
 };
 
@@ -154,7 +155,7 @@ pub struct OwnedQuad {
 pub struct TabSession {
     pub id: u32,
     pub vt: VtTerminal,
-    pub driver: Option<SoftPtyDriver>,
+    pub driver: Option<Box<dyn SessionDriver>>,
     pub dead: bool,
     /// True when this is the bundled recovery shell rather than the rootfs bash.
     pub is_recovery: bool,
@@ -166,8 +167,12 @@ pub struct AppState {
     pub tabs: Vec<TabSession>,
     pub active_tab: usize,
     pub next_tab_id: u32,
-    pub text: TextEngine,
     pub renderer: Option<VkRenderer>,
+    /// Font metrics were requested while the TextEngine was not available; the
+    /// render thread owns the engine and applies the new grid on its next turn.
+    pub metrics_dirty: bool,
+    /// Ask the render-thread TextEngine to drop its glyph atlases (font size changed).
+    pub reset_atlas_requested: bool,
     pub width: u32,
     pub height: u32,
     pub font_scale: f32,
@@ -190,32 +195,26 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Updates cell metrics after a font-size change. The VT/PTY reflow is deferred
-    /// (`pending_resize_until`) so a pinch gesture cannot flood the guest with TIOCSWINSZ.
-    pub fn recompute_grid_metrics(&mut self) {
-        let font_px = (BASE_FONT_PX * self.font_scale).clamp(18.0, 68.0);
-        let metrics = self.text.measure_cell_metrics(font_px);
-        self.cell_w_px = metrics.cell_w;
-        self.cell_h_px = metrics.cell_h;
-        self.baseline_y_px = metrics.baseline_y;
+    /// Requests a grid recompute; the render thread owns the TextEngine and applies
+    /// the metrics on its next iteration.
+    pub fn recompute_grid(&mut self) {
+        self.metrics_dirty = true;
+        self.force_render = true;
     }
 
-    pub fn recompute_grid(&mut self) {
-        self.recompute_grid_metrics();
-
+    /// Applies font metrics measured by the render-thread TextEngine and reflows the
+    /// active VT/PTY. Called under `STATE` from the render thread only.
+    pub fn apply_grid_metrics(&mut self, cell_w_px: f32, cell_h_px: f32, baseline_y_px: f32) {
+        self.cell_w_px = cell_w_px;
+        self.cell_h_px = cell_h_px;
+        self.baseline_y_px = baseline_y_px;
         let usable_w = (self.width as f32 - SIDE_PAD_PX * 2.0).max(self.cell_w_px);
         let usable_h = (self.height as f32 - TOP_PAD_PX - 16.0).max(self.cell_h_px);
         let cols = (usable_w / self.cell_w_px).floor().clamp(20.0, 240.0) as u16;
         let rows = (usable_h / self.cell_h_px).floor().clamp(8.0, 120.0) as u16;
-
         let tab = &mut self.tabs[self.active_tab];
         if cols != tab.vt.cols() || rows != tab.vt.rows() {
-            if let Err(err) = tab.vt.resize(
-                cols,
-                rows,
-                self.cell_w_px as u32,
-                self.cell_h_px as u32,
-            ) {
+            if let Err(err) = tab.vt.resize(cols, rows, self.cell_w_px as u32, self.cell_h_px as u32) {
                 shell_log!(LOG_ERROR, "vt resize failed: {err}");
             }
             if let Some(driver) = tab.driver.as_mut()
@@ -224,6 +223,7 @@ impl AppState {
                 shell_log!(LOG_ERROR, "pty resize failed: {err}");
             }
         }
+        self.force_render = true;
     }
 
     pub fn pump_all_tabs(&mut self) -> bool {
@@ -289,325 +289,8 @@ impl AppState {
         }
     }
 
-    /// Builds this frame's GPU payload; the render thread submits it after dropping `STATE`.
-    pub fn build_frame(&mut self, force: bool) -> Option<FrameBuild> {
-        let extent = (self.width.max(1), self.height.max(1));
-        let tab_id = self.tabs[self.active_tab].id;
-        let tab = &mut self.tabs[self.active_tab];
-        if tab.vt.needs_sync() {
-            tab.vt.sync_render_state();
-        }
-        if !force && !tab.vt.has_dirty_rows() {
-            return Some(FrameBuild::empty(extent, tab_id));
-        }
-
-        let cols = tab.vt.cols() as usize;
-        let rows = tab.vt.rows() as usize;
-        let w_f = self.width.max(1) as f32;
-        let h_f = self.height.max(1) as f32;
-        let font_px = (BASE_FONT_PX * self.font_scale).clamp(18.0, 68.0);
-
-
-        let mut bg_instances = Vec::with_capacity(cols * rows + 1);
-        let mut glyph_instances = Vec::with_capacity(cols * rows);
-        let mut color_glyph_instances = Vec::with_capacity(64);
-        let mut run_cols: Vec<usize> = Vec::new();
-        for _pass in 0..2 {
-            bg_instances.clear();
-            glyph_instances.clear();
-            color_glyph_instances.clear();
-            self.text.atlas_reset_happened = false;
-            for r in 0..rows {
-                let mut c = 0usize;
-                while c < cols {
-                    let cell = tab.vt.cells()[r * cols + c];
-                    let cell_x_px = SIDE_PAD_PX + (c as f32) * self.cell_w_px;
-                    let cell_y_px = TOP_PAD_PX + (r as f32) * self.cell_h_px;
-                    let ndc_x = -1.0 + (cell_x_px / w_f) * 2.0;
-                    let ndc_y = -1.0 + (cell_y_px / h_f) * 2.0;
-                    let ndc_w = (self.cell_w_px / w_f) * 2.0;
-                    let ndc_h = (self.cell_h_px / h_f) * 2.0;
-
-                    let is_inverse = (cell.flags & cell_flags::INVERSE) != 0;
-                    let (fg_u32, bg_u32, has_bg) = if is_inverse {
-                        (cell.bg.to_u32(), cell.fg.to_u32(), true)
-                    } else {
-                        (
-                            cell.fg.to_u32(),
-                            cell.bg.to_u32(),
-                            cell.bg.r != 0 || cell.bg.g != 0 || cell.bg.b != 0,
-                        )
-                    };
-
-                    let selected = (cell.flags & cell_flags::SELECTED) != 0;
-                    let (fg_u32, bg_u32, has_bg) = if selected {
-                        (fg_u32, 0xFF784F26u32, true)
-                    } else {
-                        (fg_u32, bg_u32, has_bg)
-                    };
-
-                    if has_bg {
-                        bg_instances.push(CellInstance {
-                            rect: [ndc_x, ndc_y, ndc_w, ndc_h],
-                            uv: [0.0; 4],
-                            fg: fg_u32,
-                            bg: bg_u32,
-                            flags: cell.flags & !cell_flags::CURSOR,
-                            _pad: 0,
-                        });
-                    }
-
-                    if (cell.flags & (cell_flags::UNDERLINE | cell_flags::CURLY_UNDERLINE)) != 0 {
-                        let line_h = (2.0_f32 / h_f) * 2.0;
-                        bg_instances.push(CellInstance {
-                            rect: [ndc_x, ndc_y + ndc_h - line_h, ndc_w, line_h],
-                            uv: [0.0; 4],
-                            fg: fg_u32,
-                            bg: fg_u32,
-                            flags: 0,
-                            _pad: 0,
-                        });
-                    }
-                    if (cell.flags & cell_flags::STRIKETHROUGH) != 0 {
-                        let line_h = (2.0_f32 / h_f) * 2.0;
-                        bg_instances.push(CellInstance {
-                            rect: [ndc_x, ndc_y + (ndc_h - line_h) * 0.5, ndc_w, line_h],
-                            uv: [0.0; 4],
-                            fg: fg_u32,
-                            bg: fg_u32,
-                            flags: 0,
-                            _pad: 0,
-                        });
-                    }
-
-                    if (cell.flags & cell_flags::CURSOR) != 0 && self.cursor_visible {
-                        let style = if self.cursor_style != 0 {
-                            self.cursor_style
-                        } else if (cell.flags & cell_flags::CURSOR_BAR) != 0 {
-                            1
-                        } else {
-                            0
-                        };
-                        let (cx, cy, cw, ch) = match style {
-                            1 => (ndc_x, ndc_y, (3.0_f32 / w_f) * 2.0, ndc_h),
-                            2 => (
-                                ndc_x,
-                                ndc_y + ndc_h - (3.0_f32 / h_f) * 2.0,
-                                ndc_w,
-                                (3.0_f32 / h_f) * 2.0,
-                            ),
-                            _ => (ndc_x, ndc_y, ndc_w, ndc_h),
-                        };
-                        bg_instances.push(CellInstance {
-                            rect: [cx, cy, cw, ch],
-                            uv: [0.0; 4],
-                            fg: 0xFFF0E9E5,
-                            bg: 0xFFF0E9E5,
-                            flags: cell_flags::CURSOR,
-                            _pad: 0,
-                        });
-                    }
-                    c += 1;
-                }
-
-                // Second pass over row: shape contiguous same-style runs for ligatures & color Emoji.
-                let mut run_col = 0usize;
-                while run_col < cols {
-                    let cell = tab.vt.cells()[r * cols + run_col];
-                    if (cell.flags & cell_flags::WIDE_CONTINUATION) != 0 {
-                        run_col += 1;
-                        continue;
-                    }
-                    let ch = char::from_u32(cell.codepoint).unwrap_or(' ');
-                    if ch == ' ' || ch.is_control() {
-                        run_col += 1;
-                        continue;
-                    }
-                    let is_bold = (cell.flags & cell_flags::BOLD) != 0;
-                    let is_italic = (cell.flags & cell_flags::ITALIC) != 0;
-                    let fg_u32 = if (cell.flags & cell_flags::INVERSE) != 0 {
-                        cell.bg.to_u32()
-                    } else {
-                        cell.fg.to_u32()
-                    };
-                    let bg_u32 = cell.bg.to_u32();
-
-                    // Group contiguous ASCII/ligature-eligible characters with identical fg & style;
-                    // wide/non-ASCII glyphs are shaped individually so cell alignment stays exact.
-                    let start_col = run_col;
-                    let mut run_text = String::new();
-                    if ch.is_ascii() {
-                        while run_col < cols {
-                            let rc = tab.vt.cells()[r * cols + run_col];
-                            if (rc.flags & cell_flags::WIDE_CONTINUATION) != 0 {
-                                break;
-                            }
-                            let rch = char::from_u32(rc.codepoint).unwrap_or(' ');
-                            if !rch.is_ascii() || rch == ' ' || rch.is_control() {
-                                break;
-                            }
-                            let r_bold = (rc.flags & cell_flags::BOLD) != 0;
-                            let r_italic = (rc.flags & cell_flags::ITALIC) != 0;
-                            let r_fg = if (rc.flags & cell_flags::INVERSE) != 0 {
-                                rc.bg.to_u32()
-                            } else {
-                                rc.fg.to_u32()
-                            };
-                            if r_bold != is_bold || r_italic != is_italic || r_fg != fg_u32 {
-                                break;
-                            }
-                            run_text.push(rch);
-                            run_col += 1;
-                        }
-                    } else {
-                        run_text.push(ch);
-                        run_col += 1;
-                    }
-
-                    let shaped = self.text.shape_run(&run_text, font_px, is_bold, is_italic);
-                    // One cell per ASCII character; a lone non-ASCII glyph is shaped on its own.
-                    let run_cells = if ch.is_ascii() { run_text.len() } else { 1 };
-                    snap_shaped_columns(&run_text, start_col, run_cells, &shaped, &mut run_cols);
-                    let row_y_px = TOP_PAD_PX + (r as f32) * self.cell_h_px;
-                    for (sg, &col) in shaped.iter().zip(run_cols.iter()) {
-                        // Glyph x comes from its integer column, never from the fractional
-                        // shaped offset: shaping advances by the font advance (20.4px) while
-                        // cells are integral (20px), so accumulating offsets drifts off grid.
-                        let gx_px =
-                            SIDE_PAD_PX + (col as f32) * self.cell_w_px + sg.glyph.left as f32;
-                        let gy_px =
-                            row_y_px + self.baseline_y_px - sg.glyph.top as f32 - sg.y_offset_px;
-                        let inst = CellInstance {
-                            rect: [
-                                -1.0 + (gx_px / w_f) * 2.0,
-                                -1.0 + (gy_px / h_f) * 2.0,
-                                (sg.glyph.width as f32 / w_f) * 2.0,
-                                (sg.glyph.height as f32 / h_f) * 2.0,
-                            ],
-                            uv: [
-                                sg.glyph.uv.u0,
-                                sg.glyph.uv.v0,
-                                sg.glyph.uv.u1,
-                                sg.glyph.uv.v1,
-                            ],
-                            fg: fg_u32,
-                            bg: bg_u32,
-                            flags: cell.flags,
-                            _pad: 0,
-                        };
-                        if sg.glyph.is_color {
-                            color_glyph_instances.push(inst);
-                        } else {
-                            glyph_instances.push(inst);
-                        }
-                    }
-                }
-            }
-            if !self.text.atlas_reset_happened {
-                break;
-            }
-        }
-
-        let placements = tab.vt.image_placements();
-        if placements.is_empty() {
-            self.known_kitty_images.clear();
-        } else {
-            let active_ids: HashSet<u32> = placements.iter().map(|p| p.image_id).collect();
-            self.known_kitty_images.retain(|id, _| active_ids.contains(id));
-        }
-        let mut images: Vec<OwnedQuad> = Vec::with_capacity(placements.len());
-        for p in &placements {
-            if images
-                .iter()
-                .any(|q| q.image_id == p.image_id && q.generation == p.generation)
-            {
-                continue;
-            }
-            let already_uploaded = self
-                .known_kitty_images
-                .get(&p.image_id)
-                .is_some_and(|&(img_gen, _, _)| img_gen == p.generation);
-            let pixels = if already_uploaded {
-                None
-            } else {
-                tab.vt.kitty_image_rgba(p.image_id).map(|px| {
-                    self.known_kitty_images
-                        .insert(p.image_id, (p.generation, px.width, px.height));
-                    (px.width, px.height, px.rgba)
-                })
-            };
-            let x_px =
-                SIDE_PAD_PX + (p.viewport_col as f32) * self.cell_w_px + p.cell_offset_x as f32;
-            let y_px =
-                TOP_PAD_PX + (p.viewport_row as f32) * self.cell_h_px + p.cell_offset_y as f32;
-            images.push(OwnedQuad {
-                image_id: p.image_id,
-                generation: p.generation,
-                rect: [
-                    -1.0 + (x_px / w_f) * 2.0,
-                    -1.0 + (y_px / h_f) * 2.0,
-                    (p.pixel_width as f32 / w_f) * 2.0,
-                    (p.pixel_height as f32 / h_f) * 2.0,
-                ],
-                source: (p.source_x, p.source_y, p.source_width, p.source_height),
-                pixels,
-            });
-        }
-
-        {
-            static LOGGED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                shell_log!(
-                    LOG_INFO,
-                    "frame instances bg={} glyph={} dirty_rows={} atlas_dirty={}",
-                    bg_instances.len(),
-                    glyph_instances.len(),
-                    tab.vt.has_dirty_rows(),
-                    self.text.dirty_atlas().is_some()
-                );
-            }
-        }
-
-        let pack_atlas = |dirty: Option<term_text::AtlasDirty<'_>>, size: u32, bpp: u32| {
-            dirty.map(|(pixels, (rx, ry, rw, rh))| {
-                let (rx, ry) = (rx.min(size.saturating_sub(1)), ry.min(size.saturating_sub(1)));
-                let rw = rw.min(size - rx).max(1);
-                let rh = rh.min(size - ry).max(1);
-                let row_bytes = (rw * bpp) as usize;
-                let mut region = Vec::with_capacity(row_bytes * rh as usize);
-                for row in 0..rh {
-                    let start = (((ry + row) * size + rx) * bpp) as usize;
-                    let end = start + row_bytes;
-                    region.extend_from_slice(&pixels[start..end.min(pixels.len())]);
-                }
-                (region, (rx, ry, rw, rh))
-            })
-        };
-        let atlas = pack_atlas(self.text.dirty_atlas(), self.text.atlas_size(), 1);
-        let rgba8_atlas = pack_atlas(
-            self.text.dirty_rgba8_atlas(),
-            self.text.rgba8_atlas_size(),
-            4,
-        );
-
-        Some(FrameBuild {
-            tab_id,
-            extent,
-            bg: bg_instances,
-            glyph: glyph_instances,
-            color_glyph: color_glyph_instances,
-            atlas,
-            rgba8_atlas,
-            images,
-            empty: false,
-        })
-    }
-
     pub fn apply_frame_result(&mut self, rendered: bool, tab_id: u32) {
         if rendered {
-            self.text.mark_atlas_uploaded();
-            self.text.mark_rgba8_atlas_uploaded();
             // Clear by id, not by current active tab: the user may switch tabs mid-submit.
             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                 tab.vt.clear_dirty_rows();
@@ -616,6 +299,202 @@ impl AppState {
     }
 }
 
+
+/// Snapshots the active terminal under STATE without touching TextEngine.
+fn capture_frame_plan(
+    state: &mut AppState,
+    engine: &mut RenderEngine,
+    force: bool,
+) -> FramePlan {
+    if state.tabs.is_empty() {
+        shell_log!(LOG_WARN, "capture_frame_plan: no sessions yet");
+        return FramePlan {
+            tab_id: 0,
+            extent: (state.width.max(1), state.height.max(1)),
+            width: state.width,
+            height: state.height,
+            cell_w_px: state.cell_w_px,
+            cell_h_px: state.cell_h_px,
+            baseline_y_px: state.baseline_y_px,
+            font_px: BASE_FONT_PX,
+            cols: 1,
+            rows: 1,
+            cells: vec![term_vt::VtCell::default()],
+            revisions: vec![0],
+            dirty_rows: Vec::new(),
+            cursor_pos: None,
+            cursor_cell: None,
+            cursor_visible: false,
+            cursor_style: 0,
+            images: Vec::new(),
+            want_frame: false,
+        };
+    }
+    let idx = state.active_tab.min(state.tabs.len().saturating_sub(1));
+    let width = state.width;
+    let height = state.height;
+    let extent = (width.max(1), height.max(1));
+    let cell_w_px = state.cell_w_px;
+    let cell_h_px = state.cell_h_px;
+    let baseline_y_px = state.baseline_y_px;
+    let font_px = (BASE_FONT_PX * state.font_scale).clamp(18.0, 68.0);
+    let cursor_visible = state.cursor_visible;
+    let cursor_style = state.cursor_style;
+    {
+        let tab = &mut state.tabs[idx];
+        if tab.vt.needs_sync() {
+            tab.vt.sync_render_state();
+        }
+    }
+    let tab = &state.tabs[idx];
+    let cols = tab.vt.cols() as usize;
+    let rows = tab.vt.rows() as usize;
+    let tab_id = tab.id;
+    let key = layout_key(crate::render_engine::LayoutKeyInput {
+        width,
+        height,
+        cell_w_px,
+        cell_h_px,
+        baseline_y_px,
+        font_px,
+        cols: cols as u16,
+        rows: rows as u16,
+        tab_id,
+    });
+    let layout_changed = engine.ensure_layout(key, rows);
+    let full = layout_changed || engine.take_force_full();
+    let mut revisions = tab.vt.row_revisions().to_vec();
+    if revisions.len() != rows {
+        shell_log!(
+            LOG_WARN,
+            "capture_frame_plan: revisions={} rows={} (resized)",
+            revisions.len(),
+            rows
+        );
+        revisions.resize(rows, 0);
+    }
+    let dirty_rows: Vec<usize> = if full {
+        (0..rows).collect()
+    } else {
+        revisions
+            .iter()
+            .enumerate()
+            .filter_map(|(row, &rev)| (!engine.row_is_cached(row, rev)).then_some(row))
+            .collect()
+    };
+    let cursor_pos = tab
+        .vt
+        .cells()
+        .iter()
+        .position(|cell| (cell.flags & cell_flags::CURSOR) != 0)
+        .map(|index| (index % cols, index / cols));
+    let cursor_cell = cursor_pos.map(|(col, row)| tab.vt.cells()[row * cols + col]);
+    let ckey = cursor_key(cursor_pos, cursor_cell, cursor_visible, cursor_style);
+    let cursor_changed = engine.cursor_key() != Some(ckey);
+    engine.set_cursor_key(ckey);
+
+    let placements = tab.vt.image_placements();
+    let images_present = !placements.is_empty();
+    let images_changed = images_present != engine.images_present();
+    engine.set_images_present(images_present);
+    let want_frame = force || full || !dirty_rows.is_empty() || cursor_changed || images_changed || images_present;
+    if !want_frame {
+        return FramePlan {
+            tab_id,
+            extent,
+            width,
+            height,
+            cell_w_px,
+            cell_h_px,
+            baseline_y_px,
+            font_px,
+            cols,
+            rows,
+            cells: Vec::new(),
+            revisions,
+            dirty_rows: Vec::new(),
+            cursor_pos,
+            cursor_cell,
+            cursor_visible,
+            cursor_style,
+            images: Vec::new(),
+            want_frame: false,
+        };
+    }
+
+    let mut images: Vec<OwnedQuad> = Vec::with_capacity(placements.len());
+    for p in &placements {
+        if images
+            .iter()
+            .any(|q| q.image_id == p.image_id && q.generation == p.generation)
+        {
+            continue;
+        }
+        let already_uploaded = state
+            .known_kitty_images
+            .get(&p.image_id)
+            .is_some_and(|&(img_gen, _, _)| img_gen == p.generation);
+        let pixels = if already_uploaded {
+            None
+        } else {
+            tab.vt.kitty_image_rgba(p.image_id).map(|px| {
+                state
+                    .known_kitty_images
+                    .insert(p.image_id, (p.generation, px.width, px.height));
+                (px.width, px.height, px.rgba)
+            })
+        };
+        let x_px = SIDE_PAD_PX + (p.viewport_col as f32) * cell_w_px + p.cell_offset_x as f32;
+        let y_px = TOP_PAD_PX + (p.viewport_row as f32) * cell_h_px + p.cell_offset_y as f32;
+        images.push(OwnedQuad {
+            image_id: p.image_id,
+            generation: p.generation,
+            rect: [
+                -1.0 + (x_px / width.max(1) as f32) * 2.0,
+                -1.0 + (y_px / height.max(1) as f32) * 2.0,
+                (p.pixel_width as f32 / width.max(1) as f32) * 2.0,
+                (p.pixel_height as f32 / height.max(1) as f32) * 2.0,
+            ],
+            source: (p.source_x, p.source_y, p.source_width, p.source_height),
+            pixels,
+        });
+    }
+
+    FramePlan {
+        tab_id,
+        extent,
+        width,
+        height,
+        cell_w_px,
+        cell_h_px,
+        baseline_y_px,
+        font_px,
+        cols,
+        rows,
+        cells: {
+            let mut cells = tab.vt.cells().to_vec();
+            let want = rows * cols;
+            if cells.len() != want {
+                shell_log!(
+                    LOG_WARN,
+                    "capture_frame_plan: cells={} want={} (resized)",
+                    cells.len(),
+                    want
+                );
+                cells.resize(want, term_vt::VtCell::default());
+            }
+            cells
+        },
+        revisions,
+        dirty_rows,
+        cursor_pos,
+        cursor_cell,
+        cursor_visible,
+        cursor_style,
+        images,
+        want_frame: true,
+    }
+}
 pub fn finish_mutation(state: &mut AppState, force: bool) -> bool {
     state.force_render |= force;
     state.renderer.is_some()
@@ -683,8 +562,11 @@ fn submit_frame(
 fn render_thread_main() {
     RENDER_THREAD_RUNNING.store(true, Ordering::Release);
     let mut consecutive_panics = 0u32;
+    let mut engine = RenderEngine::new();
     loop {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(render_iteration)) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            render_iteration(&mut engine)
+        })) {
             Ok(true) => consecutive_panics = 0,
             Ok(false) => break,
             Err(payload) => {
@@ -698,6 +580,7 @@ fn render_thread_main() {
                     EVENT_RENDER_ERROR,
                     &format!("render frame failed and recovered: {detail}"),
                 );
+                engine.invalidate_all();
                 recover_after_panic();
                 if consecutive_panics >= 5 {
                     shell_log!(LOG_ERROR, "render thread stopping after repeated panics");
@@ -731,183 +614,209 @@ fn recover_after_panic() {
     }
 }
 
-/// One poll + frame iteration. Returns `false` when the render thread must stop.
-fn render_iteration() -> bool {
-        let (mut fds, timeout_ms) = {
-            let Ok(guard) = STATE.lock() else {
-                log_message(LOG_ERROR, "terminal state lock is unavailable");
-                return false;
-            };
-            let Some(state) = guard.as_ref() else {
-                drop(guard);
-                std::thread::sleep(Duration::from_millis(50));
-                return true;
-            };
-            let mut fds = Vec::with_capacity(state.tabs.len() + 1);
-            fds.push(libc::pollfd {
-                fd: WAKE_FD.load(Ordering::Acquire),
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            for tab in &state.tabs {
-                if tab.dead {
-                    continue;
-                }
-                if let Some(driver) = tab.driver.as_ref()
-                    && let Some(fd) = driver.raw_fd()
-                {
-                    let mut events = libc::POLLIN;
-                    if driver.has_pending_input() {
-                        events |= libc::POLLOUT;
-                    }
-                    fds.push(libc::pollfd {
-                        fd,
-                        events,
-                        revents: 0,
-                    });
-                }
-            }
-            let mut timeout = if state.cursor_blink && state.window_active {
-                let elapsed = state.last_blink.elapsed().as_millis() as i32;
-                (530 - elapsed).max(1)
-            } else {
-                -1
-            };
-            if let Some(deadline) = state.pending_resize_until {
-                let rem = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .max(1) as i32;
-                timeout = if timeout < 0 { rem } else { timeout.min(rem) };
-            }
-            (fds, timeout)
+/// One poll + frame iteration. Returns false when the render thread must stop.
+fn render_iteration(engine: &mut RenderEngine) -> bool {
+    let (mut fds, timeout_ms) = {
+        let Ok(guard) = STATE.lock() else {
+            log_message(LOG_ERROR, "terminal state lock is unavailable");
+            return false;
         };
-
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                return true;
+        let Some(state) = guard.as_ref() else {
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(50));
+            return true;
+        };
+        let mut fds = Vec::with_capacity(state.tabs.len() + 1);
+        fds.push(libc::pollfd {
+            fd: WAKE_FD.load(Ordering::Acquire),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for tab in &state.tabs {
+            if tab.dead {
+                continue;
             }
-            shell_log!(LOG_ERROR, "render poll failed: {err}");
-            std::thread::sleep(Duration::from_millis(20));
+            if let Some(driver) = tab.driver.as_ref()
+                && let Some(fd) = driver.raw_fd()
+            {
+                let mut events = libc::POLLIN;
+                if driver.has_pending_input() {
+                    events |= libc::POLLOUT;
+                }
+                fds.push(libc::pollfd { fd, events, revents: 0 });
+            }
+        }
+        let mut timeout = if state.cursor_blink && state.window_active {
+            let elapsed = state.last_blink.elapsed().as_millis() as i32;
+            (530 - elapsed).max(1)
+        } else {
+            -1
+        };
+        if let Some(deadline) = state.pending_resize_until {
+            let rem = deadline.saturating_duration_since(Instant::now()).as_millis().max(1) as i32;
+            timeout = if timeout < 0 { rem } else { timeout.min(rem) };
+        }
+        (fds, timeout)
+    };
+
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
             return true;
         }
-        if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
-            let mut buf = 0u64;
-            unsafe { libc::read(fds[0].fd, (&mut buf as *mut u64).cast(), 8) };
-        }
+        shell_log!(LOG_ERROR, "render poll failed: {err}");
+        std::thread::sleep(Duration::from_millis(20));
+        return true;
+    }
+    if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
+        let mut buf = 0u64;
+        unsafe { libc::read(fds[0].fd, (&mut buf as *mut u64).cast(), 8) };
+    }
 
-        let _flight_guard = RenderFlightGuard::enter();
-        let (frame, renderer, allow_resize, captured_gen, more_pty) = {
-            let Ok(mut guard) = STATE.lock() else {
-                log_message(LOG_ERROR, "terminal state lock is unavailable");
-                return false;
-            };
-            let Some(state) = guard.as_mut() else {
-                drop(guard);
-                return true;
-            };
-            let more_pty = state.pump_all_tabs();
-            for tab in state.tabs.iter_mut() {
-                if tab.dead {
-                    continue;
-                }
-                if let Some(driver) = tab.driver.as_mut() {
-                    let _ = driver.flush_pending();
-                }
-            }
-            let mut force = std::mem::take(&mut state.force_render);
-            if let Some(deadline) = state.pending_resize_until
-                && Instant::now() >= deadline
-            {
-                state.pending_resize_until = None;
-                state.recompute_grid();
-                force = true;
-            }
-            if state.cursor_blink
-                && state.window_active
-                && state.last_blink.elapsed().as_millis() >= 530
-            {
-                state.cursor_visible = !state.cursor_visible;
-                state.last_blink = Instant::now();
-                force = true;
-            }
-            let allow_resize = state.pending_resize_until.is_none();
-            let captured_gen = state.surface_gen;
-            // Never submit against a destroyed surface: keep the renderer parked in the
-            // state until a new surface is created (it is replaced there).
-            let renderer = if state.surface_valid {
-                state.renderer.take()
-            } else {
-                None
-            };
-            let frame = if renderer.is_some() {
-                state.build_frame(force)
-            } else {
-                None
-            };
-            (frame, renderer, allow_resize, captured_gen, more_pty)
+    let _flight_guard = RenderFlightGuard::enter();
+    // Phase 1 (short STATE lock): pump I/O, timers, metrics request, renderer.
+    let allow_resize;
+    let (mut renderer, captured_gen, more_pty, force, need_metrics, reset_atlas, grid) = {
+        let Ok(mut guard) = STATE.lock() else {
+            log_message(LOG_ERROR, "terminal state lock is unavailable");
+            return false;
         };
+        let Some(state) = guard.as_mut() else {
+            drop(guard);
+            return true;
+        };
+        let more_pty = state.pump_all_tabs();
+        for tab in state.tabs.iter_mut() {
+            if tab.dead {
+                continue;
+            }
+            if let Some(driver) = tab.driver.as_mut() {
+                let _ = driver.flush_pending();
+            }
+        }
+        let mut force = std::mem::take(&mut state.force_render);
+        let now = Instant::now();
+        if let Some(deadline) = state.pending_resize_until
+            && now >= deadline
+        {
+            state.pending_resize_until = None;
+            state.metrics_dirty = true;
+            force = true;
+        }
+        let need_metrics = state.metrics_dirty && state.pending_resize_until.is_none();
+        if need_metrics {
+            state.metrics_dirty = false;
+            force = true;
+        }
+        let reset_atlas = std::mem::take(&mut state.reset_atlas_requested);
+        if state.cursor_blink
+            && state.window_active
+            && state.last_blink.elapsed().as_millis() >= 530
+        {
+            state.cursor_visible = !state.cursor_visible;
+            state.last_blink = Instant::now();
+            force = true;
+        }
+        allow_resize = !state.metrics_dirty && state.pending_resize_until.is_none();
+        let captured_gen = state.surface_gen;
+        let grid = (state.width, state.height, state.font_scale);
+        let renderer = if state.surface_valid { state.renderer.take() } else { None };
+        (renderer, captured_gen, more_pty, force, need_metrics, reset_atlas, grid)
+    };
 
-        match (renderer, frame) {
-            (Some(mut renderer), Some(frame)) => {
-                let result = submit_frame(&mut renderer, &frame, allow_resize);
-                let mut need_retry = false;
+    if reset_atlas {
+        engine.reset_atlas();
+    }
+    if need_metrics {
+        let font_px = (BASE_FONT_PX * grid.2).clamp(18.0, 68.0);
+        let metrics = engine.measure_cell_metrics(font_px);
+        if let Ok(mut guard) = STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.apply_grid_metrics(metrics.cell_w, metrics.cell_h, metrics.baseline_y);
+        }
+    }
+
+    let mut frame: Option<FrameBuild> = None;
+    if renderer.is_some() {
+        for attempt in 0..3 {
+            let plan = {
                 let Ok(mut guard) = STATE.lock() else {
                     log_message(LOG_ERROR, "terminal state lock is unavailable");
                     return false;
                 };
-                if let Some(state) = guard.as_mut() {
-                    if state.surface_gen == captured_gen {
-                        state.renderer = Some(renderer);
-                        match result {
-                            Ok(rendered) => {
-                                state.apply_frame_result(rendered, frame.tab_id);
-                                if !rendered && !frame.empty {
-                                    state.force_render = true;
-                                    need_retry = true;
-                                }
-                            }
-                            Err(err) => {
-                                state.known_kitty_images.clear();
-                                let message = format!("renderer submit failed: {err}");
-                                shell_log!(LOG_ERROR, "{message}");
-                                notify_event(EVENT_RENDER_ERROR, &message);
-                                state.last_error = Some(message);
-                            }
-                        }
-                    } else {
-                        drop(renderer);
+                let Some(state) = guard.as_mut() else {
+                    drop(guard);
+                    return true;
+                };
+                capture_frame_plan(state, engine, force)
+            };
+            match engine.build(plan) {
+                BuildOutcome::Frame(built) => {
+                    frame = Some(built);
+                    break;
+                }
+                BuildOutcome::AtlasReset => {
+                    engine.invalidate_all();
+                    if attempt == 2 {
+                        break;
                     }
-                    state.reap_dead_tabs();
-                } else {
-                    drop(renderer);
-                }
-                drop(guard);
-                drop(_flight_guard);
-                if need_retry || more_pty {
-                    wake_render_thread();
-                }
-            }
-            (renderer, _) => {
-                if let Ok(mut guard) = STATE.lock()
-                    && let Some(state) = guard.as_mut()
-                {
-                    if let Some(renderer) = renderer {
-                        if state.surface_gen == captured_gen {
-                            state.renderer = Some(renderer);
-                        } else {
-                            drop(renderer);
-                        }
-                    }
-                    state.reap_dead_tabs();
-                }
-                drop(_flight_guard);
-                if more_pty {
-                    wake_render_thread();
                 }
             }
         }
+    }
+
+    let mut result: Option<std::result::Result<bool, VkError>> = None;
+    if let (Some(renderer), Some(frame)) = (renderer.as_mut(), frame.as_ref()) {
+        result = Some(submit_frame(renderer, frame, allow_resize));
+    }
+
+    let mut renderer = renderer;
+    let mut retry = false;
+    let mut invalidate_engine = false;
+    if let Ok(mut guard) = STATE.lock()
+        && let Some(state) = guard.as_mut()
+    {
+        let same_surface = state.surface_gen == captured_gen;
+        if let Some(renderer) = renderer.take()
+            && same_surface
+        {
+            state.renderer = Some(renderer);
+        }
+        if same_surface
+            && let (Some(frame), Some(result)) = (frame.as_ref(), result)
+        {
+            match result {
+                Ok(rendered) => {
+                    state.apply_frame_result(rendered, frame.tab_id);
+                    if rendered {
+                        engine.mark_atlas_uploaded();
+                    } else if !frame.empty {
+                        state.force_render = true;
+                        retry = true;
+                    }
+                }
+                Err(err) => {
+                    state.known_kitty_images.clear();
+                    let message = format!("renderer submit failed: {err}");
+                    shell_log!(LOG_ERROR, "{message}");
+                    notify_event(EVENT_RENDER_ERROR, &message);
+                    state.last_error = Some(message);
+                    state.force_render = true;
+                    retry = true;
+                    invalidate_engine = true;
+                }
+            }
+        }
+        state.reap_dead_tabs();
+    }
+    drop(_flight_guard);
+    if invalidate_engine {
+        engine.invalidate_all();
+    }
+    if retry || more_pty {
+        wake_render_thread();
+    }
     true
 }
