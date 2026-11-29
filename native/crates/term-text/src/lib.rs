@@ -51,6 +51,12 @@ pub struct CachedGlyph {
 pub struct ShapedGlyph {
     pub x_px: f32,
     pub y_offset_px: f32,
+    /// First byte offset of this glyph cluster in the shaped source text
+    /// (`cosmic_text::LayoutGlyph::start`).
+    pub cluster_start: usize,
+    /// One-past-the-last byte offset of this glyph cluster
+    /// (`cosmic_text::LayoutGlyph::end`).
+    pub cluster_end: usize,
     pub glyph: CachedGlyph,
 }
 
@@ -398,14 +404,22 @@ impl TextEngine {
         if let Some(run) = buffer.layout_runs().next() {
             for glyph in run.glyphs {
                 let phys = glyph.physical((0.0, 0.0), 1.0);
-                cache_keys.push((glyph.x + glyph.x_offset, glyph.y_offset, phys.cache_key));
+                cache_keys.push((
+                    glyph.x + glyph.x_offset,
+                    glyph.y_offset,
+                    phys.cache_key,
+                    glyph.start,
+                    glyph.end,
+                ));
             }
         }
-        for (x_px, y_offset_px, ck) in cache_keys {
+        for (x_px, y_offset_px, ck, cluster_start, cluster_end) in cache_keys {
             if let Some(g) = self.rasterize_phys_glyph(ck) {
                 out.push(ShapedGlyph {
                     x_px,
                     y_offset_px,
+                    cluster_start,
+                    cluster_end,
                     glyph: g,
                 });
             }
@@ -458,9 +472,80 @@ impl TextEngine {
     }
 }
 
+/// Maps shaped glyphs back to integer terminal columns using the native
+/// `cosmic_text::LayoutGlyph` cluster start (byte offset in the shaped text).
+///
+/// A terminal cell is derived from the number of source characters before the
+/// cluster, never from accumulated fractional font advances.  This keeps
+/// ligatures anchored to their first source char and long ASCII runs exactly on
+/// the monospace grid.  Multi-byte clusters share the column of their first
+/// character (combining marks overlap their base, as in a real terminal).
+pub fn snap_shaped_columns(
+    text: &str,
+    start_col: usize,
+    run_cells: usize,
+    shaped: &[ShapedGlyph],
+    cols: &mut Vec<usize>,
+) {
+    cols.clear();
+    cols.reserve(shaped.len());
+    let last_col = start_col.saturating_add(run_cells.saturating_sub(1));
+    for sg in shaped {
+        let byte = sg.cluster_start.min(text.len());
+        let mut cell = text[..byte].chars().count();
+        if cell >= run_cells && run_cells > 0 {
+            cell = run_cells - 1;
+        }
+        cols.push(start_col.saturating_add(cell).min(last_col));
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn columns_for(engine: &mut TextEngine, text: &str, start_col: usize) -> Vec<usize> {
+        let glyphs = engine.shape_run(text, 32.0, false, false);
+        let mut cols = Vec::new();
+        snap_shaped_columns(text, start_col, text.len(), &glyphs, &mut cols);
+        assert_eq!(cols.len(), glyphs.len());
+        cols
+    }
+
+    #[test]
+    fn ligature_clusters_anchor_to_native_start() {
+        let mut engine = TextEngine::new(None, 1024);
+
+        // cosmic-text reports `===` as one cluster whose native start is the last
+        // `=` (byte 2); the wide glyph has a negative left bearing that reaches back
+        // over cells 0..2. Anchoring to cluster start 2 places it over those cells
+        // instead of letting it hang left of the run.
+        let equals = columns_for(&mut engine, "===", 7);
+        assert_eq!(equals, [9], "=== cluster must anchor at the last source char");
+
+        // `->` is a 1-cell anchor inside a 2-cell ligature; `!==` anchors at its
+        // last source char. No glyph may move left of the run start.
+        let arrows = columns_for(&mut engine, "->!==", 3);
+        assert_eq!(arrows, [4, 7]);
+        assert!(arrows.iter().all(|&col| col >= 3));
+
+        // The `a` stays at 5; the 3-cell `===` ligature anchors at 8 (its last
+        // source char) and reaches back over 6..8 without covering `a` at 5.
+        let prefixed = columns_for(&mut engine, "a===", 5);
+        assert_eq!(prefixed, [5, 8]);
+        assert!(prefixed.iter().all(|&col| col >= 5));
+    }
+
+    #[test]
+    fn long_ascii_run_never_skips_a_cell() {
+        let mut engine = TextEngine::new(None, 1024);
+        let run = "A".repeat(300);
+        let cols = columns_for(&mut engine, &run, 7);
+        assert_eq!(cols.len(), 300);
+        for (idx, &col) in cols.iter().enumerate() {
+            assert_eq!(col, 7 + idx, "glyph {idx} jumped to column {col}");
+        }
+    }
 
     #[test]
     fn shelf_packer_allocates_and_wraps() {

@@ -6,7 +6,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use term_render_vk::{CellInstance, KittyDrawQuad, VkError, VkRenderer};
-use term_text::{ShapedGlyph, TextEngine};
+use term_text::{TextEngine, snap_shaped_columns};
 use term_transport::{SessionDriver, SoftPtyDriver};
 use term_vt::{VtTerminal, cell_flags};
 
@@ -467,7 +467,7 @@ impl AppState {
                     let shaped = self.text.shape_run(&run_text, font_px, is_bold, is_italic);
                     // One cell per ASCII character; a lone non-ASCII glyph is shaped on its own.
                     let run_cells = if ch.is_ascii() { run_text.len() } else { 1 };
-                    snap_run_columns(&shaped, start_col, run_cells, self.cell_w_px, &mut run_cols);
+                    snap_shaped_columns(&run_text, start_col, run_cells, &shaped, &mut run_cols);
                     let row_y_px = TOP_PAD_PX + (r as f32) * self.cell_h_px;
                     for (sg, &col) in shaped.iter().zip(run_cols.iter()) {
                         // Glyph x comes from its integer column, never from the fractional
@@ -613,42 +613,6 @@ impl AppState {
                 tab.vt.clear_dirty_rows();
             }
         }
-    }
-}
-
-/// Fills `cols` with the integer grid column of each shaped glyph of a run that starts at
-/// `start_col` and spans `run_cells` cells.
-///
-/// Shaping advances by the font's raw advance (e.g. 20.4px) while cells are integral (20px).
-/// Deriving a glyph's x from its absolute shaped offset therefore accumulates that difference
-/// until a glyph rounds into the next cell mid-run and leaves a ghost space (`ba se-files`).
-/// Quantizing only the advance between consecutive glyphs — one cell per glyph, N cells for an
-/// N-character ligature — and deriving x from the integer column keeps any length of run on
-/// the grid.
-fn snap_run_columns(
-    shaped: &[ShapedGlyph],
-    start_col: usize,
-    run_cells: usize,
-    cell_w_px: f32,
-    cols: &mut Vec<usize>,
-) {
-    cols.clear();
-    cols.reserve(shaped.len());
-    let last_col = start_col.saturating_add(run_cells.saturating_sub(1));
-    let mut col = start_col;
-    let mut prev_x = 0.0_f32;
-    for (idx, sg) in shaped.iter().enumerate() {
-        if idx > 0 {
-            let cells = ((sg.x_px - prev_x) / cell_w_px).round();
-            let cells = if cells.is_finite() && cells > 0.0 {
-                cells as usize
-            } else {
-                0
-            };
-            col = col.saturating_add(cells).min(last_col);
-        }
-        prev_x = sg.x_px;
-        cols.push(col);
     }
 }
 
@@ -946,68 +910,4 @@ fn render_iteration() -> bool {
             }
         }
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use term_text::{AtlasUv, CachedGlyph};
-
-    /// Synthetic shaped run; `cluster_cells[i]` is the cell span of glyph `i`.
-    fn shaped_run(advance_px: f32, cluster_cells: &[u32]) -> Vec<ShapedGlyph> {
-        let mut x_px = 0.0;
-        let mut glyphs = Vec::with_capacity(cluster_cells.len());
-        for &cells in cluster_cells {
-            glyphs.push(ShapedGlyph {
-                x_px,
-                y_offset_px: 0.0,
-                glyph: CachedGlyph {
-                    uv: AtlasUv {
-                        u0: 0.0,
-                        v0: 0.0,
-                        u1: 0.0,
-                        v1: 0.0,
-                    },
-                    left: 1,
-                    top: 2,
-                    width: 8,
-                    height: 8,
-                    is_color: false,
-                },
-            });
-            x_px += advance_px * cells as f32;
-        }
-        glyphs
-    }
-
-    #[test]
-    fn long_run_never_skips_a_cell() {
-        // Real metrics at font scale 1: cell 20px, font advance 20.4px. Rounding absolute
-        // offsets put glyph 25 (25 * 20.4px) on column 26 instead of 25, opening a ghost space.
-        let glyphs = shaped_run(20.4, &[1; 300]);
-        let mut cols = Vec::new();
-        snap_run_columns(&glyphs, 7, 300, 20.0, &mut cols);
-        assert_eq!(cols.len(), 300);
-        for (idx, &col) in cols.iter().enumerate() {
-            assert_eq!(col, 7 + idx, "glyph {idx} jumped to column {col}");
-        }
-    }
-
-    #[test]
-    fn ligature_occupies_its_character_cells() {
-        // "a", "->" (one ligature glyph over two cells) and "b" over four cells.
-        let glyphs = shaped_run(20.4, &[1, 2, 1]);
-        let mut cols = Vec::new();
-        snap_run_columns(&glyphs, 3, 4, 20.0, &mut cols);
-        assert_eq!(cols, [3, 4, 6]);
-    }
-
-    #[test]
-    fn run_never_leaves_its_cells() {
-        // Degenerate shaping cannot push a glyph past the run's last cell.
-        let glyphs = shaped_run(41.0, &[1; 4]);
-        let mut cols = Vec::new();
-        snap_run_columns(&glyphs, 5, 4, 20.0, &mut cols);
-        assert_eq!(cols, [5, 7, 8, 8]);
-    }
 }
