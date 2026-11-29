@@ -1589,8 +1589,14 @@ impl VkRenderer {
         // ------------------------------------------------------------------
         let atlas_pending = atlas_r8.is_some() || atlas_rgba8.is_some();
         unsafe {
-            self.device
-                .wait_for_fences(&[self.in_flight[idx]], true, u64::MAX)?;
+            // Bounded wait: a wedged compositor must not block the render thread forever.
+            // Returning before touching the ring buffers keeps this slot waitable next frame.
+            if let Err(err) =
+                self.device
+                    .wait_for_fences(&[self.in_flight[idx]], true, GPU_SYNC_TIMEOUT_NS)
+            {
+                return Err(VkError::Vk(err));
+            }
             if atlas_pending {
                 self.wait_all_in_flight(GPU_SYNC_TIMEOUT_NS)?;
             }
@@ -1681,7 +1687,7 @@ impl VkRenderer {
         let acquire_res = unsafe {
             self.swapchain_loader.acquire_next_image(
                 self.swapchain,
-                u64::MAX,
+                GPU_SYNC_TIMEOUT_NS,
                 self.image_available[idx],
                 vk::Fence::null(),
             )

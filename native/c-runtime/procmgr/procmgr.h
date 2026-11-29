@@ -42,9 +42,14 @@ ssize_t starshell_session_read(starshell_session_t *sess, uint8_t *buf, size_t c
 /**
  * Writes input bytes to the SoftPTY master fd. NEVER blocks.
  *
- * Translation happens first (cooked-mode ISIG turns 0x03 into SIGINT and drops
- * it; ICRNL turns '\r' into '\n'), then the translated bytes are written in a
- * loop that stops as soon as the non-blocking socket would block.
+ * Translation happens first, then the translated bytes are written in a loop
+ * that stops as soon as the non-blocking socket would block:
+ *   - cooked ISIG: 0x03/0x1c/0x1a deliver SIGINT/SIGQUIT/SIGTSTP and are dropped
+ *     (SIGINT is broadcast to the session, the other two skip the shell leader so
+ *     that the shell survives and can fg/bg the stopped job);
+ *   - ICRNL (independent of ICANON): '\r' becomes '\n';
+ *   - VEOF (0x04) is always forwarded: the socketpair soft PTY cannot express a
+ *     transient zero-length read, so line editors handle ^D themselves.
  *
  * Return value is the number of *input* bytes consumed, in [0, len]:
  *   - >0: that many bytes of `buf` were accepted; drop them and submit the
@@ -54,7 +59,8 @@ ssize_t starshell_session_read(starshell_session_t *sess, uint8_t *buf, size_t c
  *   - -1: fatal error with errno set (EPIPE, ECONNRESET, EBADF, ...). The
  *         session is unusable and must be closed. SIGPIPE is never raised.
  * Note that consumed may exceed the number of bytes physically written when
- * 0x03 bytes were translated into SIGINT (they produce no output byte).
+ * VINTR/VQUIT/VSUSP bytes were translated into signals (they produce no output
+ * byte).
  */
 ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, size_t len);
 

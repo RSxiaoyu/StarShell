@@ -3,7 +3,8 @@
 
 1) dl-map-segments: file-backed PROT_EXEC mappings are denied in the app sandbox, so
    executable segments are mapped anonymously, filled via pread64, icache-flushed,
-   then mprotected with the JIT prctl (0x6a6974) toggled around mprotect.
+   then mprotected with JIT enabled (prctl 0x6a6974, open-only: the elfloader
+   never disables it, mirroring native/c-runtime/elfloader/elfloader.c).
 2) clone3: sandbox seccomp kills clone3 with SIGSYS, so always use the clone fallback.
 3) rseq: skip registration (the rseq syscall may also be trapped).
 4) dl-load: _dl_ohos_open_sidecar() resolves .starshell_sym sidecars.
@@ -51,9 +52,12 @@ HELPER = "\n".join([
     "    __asm__ volatile (\"dsb ish\\n\\tisb\" ::: \"memory\");",
     "  }",
     "#endif",
+    "  /* OHOS_PATCHED: JIT is enabled once by the elfloader (PR_SET_JIT, see",
+    "     native/c-runtime/elfloader/elfloader.c) and never disabled: toggling it",
+    "     off races concurrent JIT threads (e.g. V8 BaselineBatchCompiler).",
+    "     Re-enabling is idempotent, so only the open half remains here. */",
     "  INTERNAL_SYSCALL_CALL (prctl, 0x6a6974L, 0, 0, 0, 0);",
     "  int rc = __mprotect (map, length, c->prot);",
-    "  INTERNAL_SYSCALL_CALL (prctl, 0x6a6974L, 0, 1, 0, 0);",
     "  if (__glibc_unlikely (rc < 0))",
     "    {",
     "      __munmap (map, length);",
@@ -150,7 +154,8 @@ OPEN_VERIFY_OPEN_NEW = "\n".join([
 SIDECAR_HELPER = """
 /* OHOS_PATCHED: the HarmonyOS app sandbox denies symlink(2); guest symlinks live in
    "<path>.starshell_sym" sidecars ("STARSHELL_SYM:<target>").  Follow them here so
-   shared-object symlinks resolve during loading (8 hops, relative targets supported). */
+   shared-object symlinks resolve during loading (8 hops, relative targets supported).
+   Format mirrored in starshell_gate.c (SG_SYM_*) and fs_shim_internal.h: keep in sync. */
 static int
 _dl_ohos_open_sidecar (const char *name)
 {
@@ -275,7 +280,7 @@ def main():
         if MARK not in bti_text:
             bti_text = bti_text.replace("#include <sys/mman.h>", "#include <sys/mman.h>\n#include <sysdep.h>", 1)
             old_bti = "\tif (fd == -1)\n\t  /* Ignore failures for kernel mapped binaries.  */\n\t  __mprotect (start, len, prot);\n\telse\n\t  map->l_mach.bti_fail = __mmap (start, len, prot,\n\t\t\t\t\t MAP_FIXED|MAP_COPY|MAP_FILE,\n\t\t\t\t\t fd, off) == MAP_FAILED;"
-            new_bti = "\t/* OHOS_PATCHED: avoid file-backed PROT_EXEC mmap(MAP_FIXED) in sandbox. */\n\t(void) fd; (void) off;\n\tINTERNAL_SYSCALL_CALL (prctl, 0x6a6974L, 0, 0, 0, 0);\n\tif (__mprotect (start, len, prot) < 0)\n\t  __mprotect (start, len, prot & ~PROT_BTI);\n\tINTERNAL_SYSCALL_CALL (prctl, 0x6a6974L, 0, 1, 0, 0);"
+            new_bti = "\t/* OHOS_PATCHED: avoid file-backed PROT_EXEC mmap(MAP_FIXED) in sandbox. */\n\t(void) fd; (void) off;\n\t/* JIT is opened once by the elfloader and stays on; closing it races other\n\t   JIT threads, so no prctl off after mprotect.  Re-opening is idempotent. */\n\tINTERNAL_SYSCALL_CALL (prctl, 0x6a6974L, 0, 0, 0, 0);\n\tif (__mprotect (start, len, prot) < 0)\n\t  __mprotect (start, len, prot & ~PROT_BTI);"
             if old_bti not in bti_text:
                 sys.exit("dl-bti mmap pattern not found")
             bti_text = bti_text.replace(old_bti, new_bti, 1)

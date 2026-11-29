@@ -251,6 +251,20 @@ static int load_elf_image(const char *path,
         map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
         base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
     }
+    if (base == MAP_FAILED && ehdr.e_type == ET_EXEC && errno == EEXIST) {
+        /* The exec child inherits the app address space, and on HarmonyOS the app
+           image itself can occupy the low link-time base of non-PIE guest binaries
+           (e.g. Ubuntu python3.14 / gcc-15 at 0x400000). The child is a private
+           fork that immediately becomes the guest, so clear the overlapping
+           inherited range and retry; only fall back to MAP_FIXED if the kernel
+           still refuses the reservation. */
+        (void)munmap(hint, total_span);
+        base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+        if (base == MAP_FAILED) {
+            map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+            base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+        }
+    }
     if (base == MAP_FAILED) {
         int err = errno;
         free(phdrs);

@@ -254,6 +254,10 @@ sg_effective_umask (void)
   return g_umask_val;
 }
 
+/* OHOS_PATCHED: .starshell_sym sidecar format, mirrored in
+   native/c-runtime/shim/fs_shim_internal.h (SYM_SUFFIX / SYM_MAGIC) and in the
+   _dl_ohos_open_sidecar copy emitted by scripts/glibc-ohos/apply_patches.py.
+   Keep all three in sync. */
 #define SG_SYM_SUFFIX ".starshell_sym"
 #define SG_SYM_MAGIC "STARSHELL_SYM:"
 #define SG_SYM_MAGIC_LEN 14
@@ -653,6 +657,41 @@ sg_read_link_or_sidecar (const char *host_cand, char *target, size_t cap)
   return -1;
 }
 
+/* OHOS_PATCHED: fast path for sg_resolve_host_full.  When the whole host path
+   already exists and is not a symlink, no .starshell_sym probe and no
+   per-component readlinkat are needed: one fstatat replaces 2N failing syscalls
+   on the common plain-file case.  Anything uncertain (missing, symlink, "." or
+   ".." component, relative) returns 0 and the caller falls back to the
+   component walk, so resolution semantics are unchanged.  The "." / ".." guard
+   also preserves the sysroot clamp that only the slow path performs. */
+static int
+sg_direct_host_usable (const char *host_abs, char *out, size_t cap)
+{
+  if (!host_abs || host_abs[0] != '/')
+    return 0;
+  const char *p = host_abs;
+  while (*p)
+    {
+      while (*p == '/')
+        p++;
+      const char *comp = p;
+      while (*p && *p != '/')
+        p++;
+      size_t len = (size_t) (p - comp);
+      if ((len == 1 && comp[0] == '.') ||
+          (len == 2 && comp[0] == '.' && comp[1] == '.'))
+        return 0;
+    }
+  struct stat st;
+  if (RAW_SVC4 (__NR_newfstatat, AT_FDCWD, (long)host_abs, (long)&st,
+                AT_SYMLINK_NOFOLLOW) != 0)
+    return 0;
+  if (S_ISLNK (st.st_mode))
+    return 0;
+  sg_copy_str (out, cap, host_abs);
+  return 1;
+}
+
 static __attribute__((noinline)) int
 sg_resolve_host_full (const char *host_abs, char *out, size_t cap)
 {
@@ -661,6 +700,8 @@ sg_resolve_host_full (const char *host_abs, char *out, size_t cap)
       sg_copy_str (out, cap, host_abs ? host_abs : "");
       return 0;
     }
+  if (sg_direct_host_usable (host_abs, out, cap))
+    return 0;
   char resolved[PATH_MAX];
   char remaining[PATH_MAX];
   resolved[0] = '\0';
@@ -821,7 +862,10 @@ sg_resolve_path (int dirfd, const char *pathname, int follow_last, char *host_ou
   *last_slash = '\0';
   const char *leaf = last_slash + 1;
   char parent[PATH_MAX];
-  rc = sg_resolve_host_full (raw, parent, sizeof (parent));
+  if (sg_direct_host_usable (raw, parent, sizeof (parent)))
+    rc = 0;
+  else
+    rc = sg_resolve_host_full (raw, parent, sizeof (parent));
   if (rc != 0)
     return rc;
   size_t ppos = sg_copy_str (host_out, cap, parent);

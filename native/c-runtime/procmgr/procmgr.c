@@ -524,6 +524,44 @@ static uint32_t read_tty_flags(starshell_session_t *sess) {
     return flags;
 }
 
+/* Line-discipline control characters of the SoftPTY, using the Linux/glibc
+   defaults: VINTR=0x03 (^C), VQUIT=0x1c (^\), VSUSP=0x1a (^Z), VEOF=0x04 (^D).
+   The guest's termios c_cc[] lives in the guest glibc/tty shims, which only
+   mirror the iflag/lflag bits into sess->tty_file; per-session custom values
+   (e.g. `stty intr ^X`) are not observable here, so the standard defaults are
+   what the parent side can honour.
+   With ISIG set, VINTR/VQUIT/VSUSP deliver SIGINT/SIGQUIT/SIGTSTP and are
+   dropped from the forwarded byte stream (they produce no output byte, yet
+   still count as consumed input -- see in_after below).
+   VEOF (^D) is deliberately NOT a signal and is never swallowed: bash/readline,
+   the python REPL and vim/tmux implement ^D EOF handling themselves on the
+   forwarded bytes. A real canonical tty turns VEOF into a zero-length read
+   (temporary EOF) without closing anything; a socketpair-backed soft PTY
+   cannot express that, and faking it by closing/half-closing the socket would
+   kill the whole session instead of ending the current line, so the byte is
+   always passed through verbatim in every mode. */
+#define STARSHELL_VINTR 0x03 /* ^C  -> SIGINT when ISIG */
+#define STARSHELL_VQUIT 0x1c /* ^\  -> SIGQUIT when ISIG */
+#define STARSHELL_VSUSP 0x1a /* ^Z  -> SIGTSTP when ISIG */
+
+/* Maps a line-discipline byte to the signal it triggers under ISIG, or 0 when
+   the byte must be forwarded to the guest untouched (VEOF included). */
+static int tty_signal_for_byte(uint8_t b) {
+    switch (b) {
+    case STARSHELL_VINTR:
+        return SIGINT;
+    case STARSHELL_VQUIT:
+        return SIGQUIT;
+    case STARSHELL_VSUSP:
+        return SIGTSTP;
+    default:
+        /* VEOF (0x04) and everything else: pass through to the guest. */
+        return 0;
+    }
+}
+
+static int tty_signal_session(starshell_session_t *sess, int sig);
+
 /* The contract is "never block": the master fd is O_NONBLOCK and this function
    makes at most one forward pass over the input, stopping as soon as the socket
    buffer is full. It returns the number of *input* bytes consumed (0..len), so
@@ -537,7 +575,10 @@ ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, s
 
     uint32_t tty_flags = read_tty_flags(sess);
     int isig = (tty_flags & 4u) != 0;
-    int icrnl = (tty_flags & 1u) != 0 && (tty_flags & 8u) != 0;
+    /* ICRNL is an iflag independent of ICANON (lflag): raw-mode shells such as
+       readline leave ISIG on but clear ICRNL, and canonical mode must not be
+       required for CR->NL translation. */
+    int icrnl = (tty_flags & 8u) != 0;
 
     size_t pos = 0;
     size_t consumed = 0;
@@ -572,10 +613,13 @@ ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, s
         size_t n_out = 0;
         while (pos < len && n_out < sizeof(chunk)) {
             uint8_t b = buf[pos];
-            if (isig && b == 0x03) {
-                starshell_session_signal(sess, SIGINT);
-                pos++;
-                continue;
+            if (isig) {
+                int sig = tty_signal_for_byte(b);
+                if (sig != 0) {
+                    tty_signal_session(sess, sig);
+                    pos++;
+                    continue;
+                }
             }
             if (icrnl && b == '\r') {
                 b = '\n';
@@ -636,6 +680,46 @@ static int signal_session(pid_t sid, int sig) {
         if (session != (int)sid) continue;
         int pid = atoi(ent->d_name);
         if (pid <= 1 || pid == (int)getpid()) continue;
+        if (kill(pid, sig) == 0) delivered++;
+    }
+    closedir(dir);
+    return delivered;
+}
+
+
+/* Line-discipline signals must stop the foreground job without stopping the
+   interactive shell itself. There is no real tty/process group here, so SIGINT
+   keeps the historical whole-session delivery (that is what makes apt/dpkg
+   children interruptible), but SIGTSTP/SIGQUIT skip the session leader: if bash
+   is stopped too, nothing can run fg/bg to resume the job (no tcsetpgrp and no
+   SIGCONT recovery path in the soft PTY). */
+static int tty_signal_session(starshell_session_t *sess, int sig) {
+    pid_t sid = sess->child_pid;
+    if (sid <= 0) return 0;
+    if (sig == SIGINT) return signal_session(sid, sig);
+    int delivered = 0;
+    DIR *dir = opendir("/proc");
+    if (!dir) return 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] < 48 || ent->d_name[0] > 57) continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%s/stat", ent->d_name);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char buf[512];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        char *rp = strrchr(buf, 41);
+        if (!rp) continue;
+        char state;
+        int ppid = 0, pgrp = 0, session = 0;
+        if (sscanf(rp + 2, "%c %d %d %d", &state, &ppid, &pgrp, &session) != 4) continue;
+        if (session != (int)sid) continue;
+        int pid = atoi(ent->d_name);
+        if (pid <= 1 || pid == (int)getpid() || pid == (int)sid) continue;
         if (kill(pid, sig) == 0) delivered++;
     }
     closedir(dir);

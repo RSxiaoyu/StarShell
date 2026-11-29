@@ -6,8 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight,
-    fontdb,
+    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, fontdb,
 };
 use thiserror::Error;
 
