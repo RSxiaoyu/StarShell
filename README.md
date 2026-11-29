@@ -15,15 +15,20 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
   真实 Ubuntu `bash -i`，`apt-get install` 直接可用。
 - 2026-11-29 已修复（详见 `docs/reviews/architecture_review_2026-11-29.md` 第 8 节）：GPU 生命周期并发、
   UI 线程无界阻塞、渲染线程 panic 停摆、字形缓存回归、首启 recovery 会话不升级、rootfs 失败无提示。
-- 2026-11-29 夜单轮真机回归（Pura X）：`Smoke: PASS`；OSC 52 写入链路通过（系统剪贴板实收
-  `osc52-test`）；后台 `dataTransfer` 长时任务申请/释放与系统通知均正常；`compat_audit.sh` 当前
-  **15/20** —— 5 项失败全部是 `python3.14` / `gcc-15` 这类 **ET_EXEC** 在 elfloader 用
-  `MAP_FIXED_NOREPLACE` 映射时撞上 fork 继承的 app 低地址映射（`EEXIST`）；同轮 `apt-get update`
-  4 分钟未返回，`pi` / `dsh` / `node-pty` 检查因此未执行。elfloader 已加入“清理继承区间后重试”
-  的回退，但受单轮部署限制尚未上机复验。
-- 仍在收敛：真增量帧 / 拆锁、recovery 内置二进制的可复现重建；真机回归还缺
-  ET_EXEC/audit 20/20 复验、apt 网络诊断、IME 提交、大段粘贴压测、旋转/分屏 resize、
-  x86_64 模拟器整链路（物理键盘需真实蓝牙/USB 键盘验证）。
+- 2026-11-29 真机最终验收（Pura X，clean build）：`Smoke: PASS`；`compat_audit.sh` **20/20
+  (100% PASS)**；`pi` 1.7.0 `rc=0`、`dsh` 0.2.2-rc.5 `rc=0`、`node-pty`（dsh 全局安装）
+  `rc=0`。OSC 52 写入链路通过（系统剪贴板实收 `osc52-test`）；后台 `dataTransfer` 长时任务
+  申请/释放与系统通知均正常。
+- 同日修复**非 PIE ET_EXEC**（python3.14 / gcc-15 / cc1）在 elfloader 中的映射回归：guest
+  链接基址 0x400000 与 fork 继承的 app 镜像冲突时，改为 **原子 `MAP_FIXED`** 替换（不再先
+  `munmap`，避免 posix_spawn 子进程在空窗期崩溃）；loader 的 program headers、argv/envp/path
+  快照与 guest argv 改用 `mmap(NULL)` 高地址分配，映射后不再调用 libc 分配器。
+  `gcc -shared` 编译与 `dlopen` 用例恢复通过。
+- `apt-get update` 进程本身已不挂死/无权限错误（`rc=0`，约 145s）；设备当前 VPN 代理的
+  `198.18.0.0/15` fake-IP 导致所有 InRelease 拉取连接失败，apt 使用旧索引返回 0，属网络环境
+  问题而非 gate 回归；非代理网络下需再验一次真实拉取。
+- 仍在收敛：真增量帧 / 拆锁、recovery 内置二进制的可复现重建；真机回归还缺 IME 提交、
+  大段粘贴压测、旋转/分屏 resize、x86_64 模拟器整链路（物理键盘需真实蓝牙/USB 键盘验证）。
 - 本仓库不包含 release 签名材料（`.sign/` 已从 git 移出）；`devecocli build --build-mode release`
   可产出 `buildMode=release` 的 HAP（本地仍用调试证书签名）。`scripts/build_hap_release.ps1`
   会把 x86_64 libs 临时移出后打包，得到 arm64-only 的 release HAP（约 43.6 MiB，debug 构建仍保留双 ABI）。
