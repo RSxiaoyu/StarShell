@@ -15,7 +15,11 @@
 #include <sys/prctl.h>
 
 #ifndef SYS_getdents64
-#define SYS_getdents64 61 /* aarch64/x86_64 __NR_getdents64 */
+#if defined(__x86_64__)
+#define SYS_getdents64 217
+#else
+#define SYS_getdents64 61 /* aarch64 __NR_getdents64 */
+#endif
 #endif
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -412,7 +416,7 @@ static void xunmap(void *p, size_t bytes) {
 }
 
 static void free_str_mmap(char *s) {
-    if (s) xunmap(s, strlen(s) + 1);
+    if (s && s != MAP_FAILED) xunmap(s, strlen(s) + 1);
 }
 
 static char *dup_str_mmap(const char *s) {
@@ -425,7 +429,9 @@ static char *dup_str_mmap(const char *s) {
 static void free_strv(char **v) {
     if (!v) return;
     size_t n = 0;
-    for (; v[n]; n++) xunmap(v[n], strlen(v[n]) + 1);
+    for (; v[n]; n++) {
+        if (v[n] != MAP_FAILED) xunmap(v[n], strlen(v[n]) + 1);
+    }
     xunmap(v, (n + 1) * sizeof(char *));
 }
 
@@ -441,6 +447,7 @@ static char **dup_strv(char *const src[], int *count) {
         size_t len = strlen(src[i]) + 1;
         copy[i] = xmap(len);
         if (copy[i] == MAP_FAILED) {
+            copy[i] = NULL;
             free_strv(copy);
             *count = -1;
             return NULL;
@@ -694,6 +701,9 @@ int starshell_elf_load_and_exec(const char *elf_path,
     }
     *slot++ = 0;
     memcpy((void *)slot, auxv, sizeof(auxv));
+    /* The guest stack now owns every pointer; drop the temporary vector.
+       Without this each successful exec leaked one anonymous page. */
+    xunmap(guest_argv, sizeof(uintptr_t) * (size_t)(argc + out_envc + 2));
     for (int i = 0; envp && envp[i]; i++) {
         if (strncmp(envp[i], "STARSHELL_CRASH_DBG=", 20) == 0 && envp[i][20] != '0') {
             struct sigaction sa;
