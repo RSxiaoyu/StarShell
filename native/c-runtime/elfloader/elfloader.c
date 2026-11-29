@@ -249,6 +249,20 @@ static void crash_dbg_handler(int sig, siginfo_t *info, void *uctx) {
     signal(sig, SIG_DFL);
 }
 
+/* Kernel-side sigaction layout (asm-generic): handler, flags, restorer, mask. */
+struct starshell_kernel_sigaction {
+    void (*handler)(int);
+    unsigned long flags;
+    void (*restorer)(void);
+    unsigned long mask;
+};
+
+static int starshell_raw_rt_sigaction(int sig,
+                                      const struct starshell_kernel_sigaction *act,
+                                      struct starshell_kernel_sigaction *oact) {
+    return (int)syscall(SYS_rt_sigaction, sig, act, oact, sizeof(unsigned long));
+}
+
 int starshell_elf_load_and_exec(const char *elf_path,
                                 int argc,
                                 char *const argv[],
@@ -506,18 +520,21 @@ int starshell_elf_load_and_exec(const char *elf_path,
         }
     }
 
-    /* Emulate kernel execve() signal reset so host/parent handlers don't run under guest TLS. */
+    /* Emulate kernel execve() signal reset so host/parent handlers don't run under guest TLS.
+       Use the raw rt_sigaction syscall with the kernel's struct layout: the libc
+       sigaction() wrapper takes glibc's abort rwlock for SIGABRT, and a posix_spawn
+       child inherits that lock read-locked from its parent (spawni holds it across
+       clone), so the public wrapper deadlocks the spawned child before it can exec. */
     for (int sig = 1; sig <= 64; sig++) {
         if (sig == SIGKILL || sig == SIGSTOP) continue;
-        struct sigaction cur;
-        if (sigaction(sig, NULL, &cur) == 0) {
-            if ((cur.sa_flags & SA_SIGINFO) ||
-                (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN)) {
-                struct sigaction dfl;
-                memset(&dfl, 0, sizeof(dfl));
-                dfl.sa_handler = SIG_DFL;
-                sigaction(sig, &dfl, NULL);
-            }
+        struct starshell_kernel_sigaction cur;
+        memset(&cur, 0, sizeof(cur));
+        if (starshell_raw_rt_sigaction(sig, NULL, &cur) != 0) continue;
+        if (cur.handler != SIG_DFL && cur.handler != SIG_IGN) {
+            struct starshell_kernel_sigaction dfl;
+            memset(&dfl, 0, sizeof(dfl));
+            dfl.handler = SIG_DFL;
+            starshell_raw_rt_sigaction(sig, &dfl, NULL);
         }
     }
     sigset_t empty_mask;
