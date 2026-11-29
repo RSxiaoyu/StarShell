@@ -1,7 +1,6 @@
 #include "fs_shim_internal.h"
 
 #ifdef STARSHELL_GLIBC_EXEC
-#include <dirent.h>
 #include "../elfloader/elfloader.h"
 
 extern char **environ;
@@ -70,17 +69,6 @@ char **starshell_env_merge(char *const envp[]) {
     }
     out[j] = NULL;
     return out;
-}
-
-static const char *remap_shell_path(const char *path) {
-    if (path && (strcmp(path, "/bin/sh") == 0 || strcmp(path, "/usr/bin/sh") == 0)) {
-        const char *sh = getenv("SHELL");
-        if (sh && *sh) return sh;
-        static char sh_buf[PATH_MAX];
-        snprintf(sh_buf, sizeof(sh_buf), "%s/bin/sh", starshell_guest_root());
-        return sh_buf;
-    }
-    return path;
 }
 
 static int is_elf_file(const char *path, char *resolved_out, size_t cap) {
@@ -165,91 +153,8 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
     return rc;
 }
 
-struct shim_dirent64 {
-    uint64_t d_ino;
-    int64_t d_off;
-    unsigned short d_reclen;
-    unsigned char d_type;
-    char d_name[];
-};
-
-static void remove_tree_host(const char *path) {
-    struct stat st;
-    if (syscall(SYS_newfstatat, AT_FDCWD, path, &st, AT_SYMLINK_NOFOLLOW) < 0) return;
-    if (S_ISDIR(st.st_mode)) {
-        int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-        if (fd >= 0) {
-            char buf[8192];
-            for (;;) {
-                long n = syscall(SYS_getdents64, fd, buf, sizeof(buf));
-                if (n <= 0) break;
-                for (long off = 0; off < n;) {
-                    struct shim_dirent64 *d = (struct shim_dirent64 *)(buf + off);
-                    off += d->d_reclen;
-                    if (strcmp(d->d_name, ".") == 0 || strcmp(d->d_name, "..") == 0) continue;
-                    char child[PATH_MAX];
-                    snprintf(child, sizeof(child), "%s/%s", path, d->d_name);
-                    remove_tree_host(child);
-                }
-            }
-            close(fd);
-        }
-        syscall(SYS_unlinkat, AT_FDCWD, path, AT_REMOVEDIR);
-    } else {
-        syscall(SYS_unlinkat, AT_FDCWD, path, 0);
-    }
-    char sidecar[PATH_MAX];
-    if (starshell_make_sidecar_path(path, sidecar, sizeof(sidecar)) == 0) {
-        syscall(SYS_unlinkat, AT_FDCWD, sidecar, 0);
-    }
-}
-
-static int dpkg_cleanup_rm(int argc, char *const argv[]) {
-    if (argc < 2) return 0;
-    const char *base = strrchr(argv[0] ? argv[0] : "", '/');
-    base = base ? base + 1 : (argv[0] ? argv[0] : "");
-    if (strcmp(base, "rm") != 0) return 0;
-    int has_dpkg_new = 0;
-    for (int i = 1; i < argc; i++) {
-        if (argv[i] && strstr(argv[i], ".dpkg-new")) { has_dpkg_new = 1; break; }
-    }
-    if (!has_dpkg_new) return 0;
-    for (int i = 1; i < argc; i++) {
-        const char *arg = argv[i];
-        if (!arg || arg[0] == '-' || !strstr(arg, ".dpkg-new")) continue;
-        char host[PATH_MAX];
-        const char *mapped = starshell_guest_to_host_raw(arg, host, sizeof(host));
-        remove_tree_host(mapped);
-    }
-    return 1;
-}
-
-static int is_fake_ok_tool(const char *p) {
-    if (!p) return 0;
-    if (strstr(p, "/debconf/frontend") != NULL) return 1;
-    const char *base = strrchr(p, '/');
-    base = base ? base + 1 : p;
-    static const char *const tools[] = {
-        "ldconfig", "ldconfig.real", "groupadd", "useradd", "groupdel", "userdel",
-        "groupmod", "usermod", "chgrp", "chown", "update-ca-certificates", "install-info",
-        "addgroup", "adduser", "delgroup", "deluser",
-        "py3compile", "pycompile", "py3clean", "pypy3compile",
-    };
-    for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
-        if (strcmp(base, tools[i]) == 0) return 1;
-    }
-    return 0;
-}
-
 long starshell_execve_gate(const char *pathname, char *const argv[], char *const envp[]) {
     if (!pathname || !*pathname) return -ENOENT;
-    if (is_fake_ok_tool(pathname)) _exit(0);
-    {
-        int argc0 = 0;
-        while (argv && argv[argc0]) argc0++;
-        if (dpkg_cleanup_rm(argc0, argv)) _exit(0);
-    }
-    pathname = remap_shell_path(pathname);
     char mapped[PATH_MAX];
     pathname = starshell_remap_sys_path(pathname, mapped, sizeof(mapped));
     char resolved[PATH_MAX];
