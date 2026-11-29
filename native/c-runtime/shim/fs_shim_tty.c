@@ -2,6 +2,7 @@
 
 #ifdef STARSHELL_GLIBC_EXEC
 #include <pthread.h>
+#include <dirent.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
@@ -29,6 +30,10 @@ struct vpty_slot {
     int pts_id;
     int master_fd;
     int slave_fd;
+    dev_t master_dev;
+    ino_t master_ino;
+    dev_t slave_dev;
+    ino_t slave_ino;
     struct termios term;
     struct winsize ws;
 };
@@ -111,9 +116,32 @@ void starshell_mark_tty_fd(int fd, int on) {
     mark_tty_fd_with_pts(fd, on, pts_id);
 }
 
+/* Resolve a vpty fd by the underlying socketpair (st_dev, st_ino), which is
+   stable across dup/dup2/dup3/F_DUPFD and arbitrary fd numbers. */
+static int vpty_pts_by_inode(int fd) {
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return 0;
+    int pts = 0;
+    pthread_mutex_lock(&g_vpty_lock);
+    for (int i = 0; i < SHIM_MAX_VPTY; i++) {
+        struct vpty_slot *slot = &g_vpty[i];
+        if (!slot->active) continue;
+        if ((st.st_dev == slot->master_dev && st.st_ino == slot->master_ino) ||
+            (st.st_dev == slot->slave_dev && st.st_ino == slot->slave_ino)) {
+            pts = slot->pts_id;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_vpty_lock);
+    return pts;
+}
+
 static int pts_id_for_fd(int fd) {
     tty_fds_init();
-    return (fd >= 0 && fd < SHIM_MAX_TTY_FDS) ? g_tty_pts_id[fd] : 0;
+    int pts = (fd >= 0 && fd < SHIM_MAX_TTY_FDS) ? g_tty_pts_id[fd] : 0;
+    if (pts == 0) pts = vpty_pts_by_inode(fd);
+    return pts;
 }
 
 static struct vpty_slot *vpty_find_by_pts_locked(int pts_id) {
@@ -143,6 +171,7 @@ static int is_stdio_fd(int fd) {
     tty_fds_init();
     if (fd < 0) return 0;
     if (fd < SHIM_MAX_TTY_FDS && g_tty_fds[fd]) return 1;
+    if (vpty_pts_by_inode(fd) > 0) return 1;
     struct stat st;
     if (fstat(fd, &st) != 0) return 0;
     if (S_ISCHR(st.st_mode)) return 1;
@@ -195,6 +224,15 @@ static int alloc_vpty_pair(int flags, int *master_out, int *slave_out,
         slot->pts_id = pts_id;
         slot->master_fd = sv[0];
         slot->slave_fd = sv[1];
+        struct stat mst, sst;
+        if (fstat(sv[0], &mst) == 0) {
+            slot->master_dev = mst.st_dev;
+            slot->master_ino = mst.st_ino;
+        }
+        if (fstat(sv[1], &sst) == 0) {
+            slot->slave_dev = sst.st_dev;
+            slot->slave_ino = sst.st_ino;
+        }
         slot->term = termp ? *termp : g_glibc_termios;
         if (winp) {
             slot->ws = *winp;
@@ -332,21 +370,71 @@ long starshell_tty_open_hook(const char *guest_path, int flags, mode_t mode, int
     return -ENOENT;
 }
 
+/* True when any fd other than `skip_fd` still refers to the slot inode. Called
+   only when both creation fds were closed, so a duplicated high fd keeps the
+   vpty alive. */
+static __thread int g_vpty_scan_active;
+
+static int vpty_inode_live(const struct vpty_slot *slot, int skip_fd) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return 1;
+    int dfd = dirfd(d);
+    int live = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        int fd = atoi(de->d_name);
+        if (fd == dfd || fd == skip_fd) continue;
+        struct stat st;
+        if (fstat(fd, &st) != 0) continue;
+        if ((st.st_dev == slot->master_dev && st.st_ino == slot->master_ino) ||
+            (st.st_dev == slot->slave_dev && st.st_ino == slot->slave_ino)) {
+            live = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return live;
+}
 void starshell_tty_close_hook(int fd) {
     if (fd >= 0 && fd < SHIM_MAX_TTY_FDS) {
         g_tty_fds[fd] = 0;
         g_tty_pts_id[fd] = 0;
     }
+    int candidates[SHIM_MAX_VPTY];
+    int count = 0;
     pthread_mutex_lock(&g_vpty_lock);
     for (int i = 0; i < SHIM_MAX_VPTY; i++) {
         if (!g_vpty[i].active) continue;
         if (g_vpty[i].master_fd == fd) g_vpty[i].master_fd = -1;
         if (g_vpty[i].slave_fd == fd) g_vpty[i].slave_fd = -1;
-        if (g_vpty[i].master_fd < 0 && g_vpty[i].slave_fd < 0) {
-            g_vpty[i].active = 0;
+        if (!g_vpty_scan_active && g_vpty[i].master_fd < 0 &&
+            g_vpty[i].slave_fd < 0) {
+            candidates[count++] = i;
         }
     }
     pthread_mutex_unlock(&g_vpty_lock);
+    if (count == 0) return;
+    /* The scan opens /proc/self/fd; its closedir() re-enters close_hook, so do
+       it outside the vpty lock and guard against recursive scans. */
+    g_vpty_scan_active = 1;
+    for (int c = 0; c < count; c++) {
+        struct vpty_slot copy;
+        pthread_mutex_lock(&g_vpty_lock);
+        copy = g_vpty[candidates[c]];
+        pthread_mutex_unlock(&g_vpty_lock);
+        if (copy.active && !vpty_inode_live(&copy, fd)) {
+            pthread_mutex_lock(&g_vpty_lock);
+            struct vpty_slot *slot = &g_vpty[candidates[c]];
+            if (slot->active && slot->master_fd < 0 && slot->slave_fd < 0 &&
+                slot->master_ino == copy.master_ino &&
+                slot->slave_ino == copy.slave_ino) {
+                slot->active = 0;
+            }
+            pthread_mutex_unlock(&g_vpty_lock);
+        }
+    }
+    g_vpty_scan_active = 0;
 }
 
 __attribute__((visibility("default")))
@@ -541,9 +629,14 @@ ssize_t read(int fd, void *buf, size_t count) {
     struct pollfd p[2];
     p[0].fd = fd; p[0].events = POLLIN; p[0].revents = 0;
     p[1].fd = ev; p[1].events = POLLIN; p[1].revents = 0;
-    int rc;
-    do { rc = poll(p, 2, timeout); } while (rc < 0 && errno == EINTR);
-    if (rc < 0) return real(fd, buf, count);
+    int rc = poll(p, 2, timeout);
+    if (rc < 0) {
+        /* POSIX read(2): a signal without SA_RESTART surfaces as -1/EINTR.
+           Retrying the poll would make SIGALRM/SIGINT traps unable to
+           interrupt a blocked canonical read. */
+        if (errno == EINTR) return -1;
+        return real(fd, buf, count);
+    }
     if (p[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
         return real(fd, buf, count);
     if (p[1].revents & POLLIN) {

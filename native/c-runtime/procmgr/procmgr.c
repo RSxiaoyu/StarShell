@@ -613,7 +613,6 @@ ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, s
 }
 
 /* Deliver signal to every process in the shell session (because bash job control
-   puts foreground children in separate process groups). *//* Deliver signal to every process in the shell session (because bash job control
    puts foreground children in separate process groups). */
 static int signal_session(pid_t sid, int sig) {
     if (sid <= 0) return 0;
