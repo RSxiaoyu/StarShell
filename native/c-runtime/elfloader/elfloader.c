@@ -13,6 +13,10 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+
+#ifndef SYS_getdents64
+#define SYS_getdents64 61 /* aarch64/x86_64 __NR_getdents64 */
+#endif
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
@@ -68,6 +72,11 @@ static const char *env_lookup(char *const envp[], const char *key) {
     }
     return NULL;
 }
+
+/* Defined with the exec-time snapshot helpers; declared here because the ELF
+   header buffer must already live outside the ET_EXEC clobber range. */
+static void *xmap(size_t bytes);
+static void xunmap(void *p, size_t bytes);
 
 static int elf_prot_to_mmap(uint32_t p_flags) {
     int prot = 0;
@@ -213,14 +222,14 @@ static int load_elf_image(const char *path,
         return rc;
     }
 
-    Elf64_Phdr *phdrs = calloc(ehdr.e_phnum, sizeof(Elf64_Phdr));
-    if (!phdrs) {
+    size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
+    Elf64_Phdr *phdrs = xmap(ph_bytes);
+    if (phdrs == MAP_FAILED) {
         close(fd);
         return -ENOMEM;
     }
-    size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
     if (pread(fd, phdrs, ph_bytes, (off_t)ehdr.e_phoff) != (ssize_t)ph_bytes) {
-        free(phdrs);
+        munmap(phdrs, ph_bytes);
         close(fd);
         return -ENOEXEC;
     }
@@ -230,7 +239,7 @@ static int load_elf_image(const char *path,
     rc = validate_elf_image(fd, &ehdr, phdrs, file_size, &min_vaddr, &max_vaddr,
                             interp_path, interp_cap);
     if (rc != 0) {
-        free(phdrs);
+        munmap(phdrs, ph_bytes);
         close(fd);
         return rc;
     }
@@ -252,22 +261,18 @@ static int load_elf_image(const char *path,
         base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
     }
     if (base == MAP_FAILED && ehdr.e_type == ET_EXEC && errno == EEXIST) {
-        /* The exec child inherits the app address space, and on HarmonyOS the app
-           image itself can occupy the low link-time base of non-PIE guest binaries
-           (e.g. Ubuntu python3.14 / gcc-15 at 0x400000). The child is a private
-           fork that immediately becomes the guest, so clear the overlapping
-           inherited range and retry; only fall back to MAP_FIXED if the kernel
-           still refuses the reservation. */
-        (void)munmap(hint, total_span);
+        /* The exec child inherits the app address space, and on HarmonyOS the
+           app image itself can occupy the low link-time base of non-PIE guest
+           binaries (python3.14 / gcc-15 / cc1 at 0x400000). Replace the
+           overlapping inherited range atomically with MAP_FIXED: a separate
+           munmap() would leave a window where the range is unmapped, and a
+           posix_spawn child executing cc1 faulted inside that window. */
+        map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
         base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
-        if (base == MAP_FAILED) {
-            map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
-            base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
-        }
     }
     if (base == MAP_FAILED) {
         int err = errno;
-        free(phdrs);
+        munmap(phdrs, ph_bytes);
         close(fd);
         return -err;
     }
@@ -283,7 +288,7 @@ static int load_elf_image(const char *path,
             ssize_t got = pread(fd, (void *)seg_start, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset);
             if (got != (ssize_t)phdrs[i].p_filesz) {
                 munmap(base, total_span);
-                free(phdrs);
+                munmap(phdrs, ph_bytes);
                 close(fd);
                 return -EIO;
             }
@@ -302,14 +307,14 @@ static int load_elf_image(const char *path,
             }
             if (mrc != 0) {
                 munmap(base, total_span);
-                free(phdrs);
+                munmap(phdrs, ph_bytes);
                 close(fd);
                 return -merr;
             }
         } else if (mprotect((void *)page_start, page_end - page_start, prot) != 0) {
             int err = errno;
             munmap(base, total_span);
-            free(phdrs);
+            munmap(phdrs, ph_bytes);
             close(fd);
             return -err;
         }
@@ -338,7 +343,7 @@ static int load_elf_image(const char *path,
     if (mapped_base) *mapped_base = base;
     if (mapped_span) *mapped_span = total_span;
 
-    free(phdrs);
+    munmap(phdrs, ph_bytes);
     close(fd);
     return 0;
 }
@@ -391,6 +396,61 @@ static int starshell_raw_rt_sigaction(int sig,
     return (int)syscall(SYS_rt_sigaction, sig, act, oact, sizeof(unsigned long));
 }
 
+/* The ET_EXEC collision fallback below clears the inherited low image (e.g.
+   appspawn + the host libc brk heap around 0x400000) so a non-PIE guest can
+   land on its link-time base. Any loader state that must survive that mapping
+   is therefore allocated with mmap(NULL), which the kernel places high, never
+   with malloc/strdup. This keeps argv/envp/elf_path/ProgramHeaders valid even
+   though the low heap may be unmapped (cc1 is ~47 MB and does clobber it). */
+static void *xmap(size_t bytes) {
+    return mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
+static void xunmap(void *p, size_t bytes) {
+    if (p && p != MAP_FAILED) munmap(p, bytes);
+}
+
+static void free_str_mmap(char *s) {
+    if (s) xunmap(s, strlen(s) + 1);
+}
+
+static char *dup_str_mmap(const char *s) {
+    size_t len = strlen(s) + 1;
+    char *copy = xmap(len);
+    if (copy != MAP_FAILED) memcpy(copy, s, len);
+    return copy;
+}
+
+static void free_strv(char **v) {
+    if (!v) return;
+    size_t n = 0;
+    for (; v[n]; n++) xunmap(v[n], strlen(v[n]) + 1);
+    xunmap(v, (n + 1) * sizeof(char *));
+}
+
+static char **dup_strv(char *const src[], int *count) {
+    int n = 0;
+    while (src && src[n]) n++;
+    char **copy = xmap(((size_t)n + 1) * sizeof(char *));
+    if (copy == MAP_FAILED) {
+        *count = -1;
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        size_t len = strlen(src[i]) + 1;
+        copy[i] = xmap(len);
+        if (copy[i] == MAP_FAILED) {
+            free_strv(copy);
+            *count = -1;
+            return NULL;
+        }
+        memcpy(copy[i], src[i], len);
+    }
+    copy[n] = NULL;
+    *count = n;
+    return copy;
+}
 int starshell_elf_load_and_exec(const char *elf_path,
                                 int argc,
                                 char *const argv[],
@@ -402,12 +462,32 @@ int starshell_elf_load_and_exec(const char *elf_path,
         char **merged = starshell_env_merge(envp ? envp : environ);
         if (merged) envp = (char *const *)merged;
     }
+    /* Snapshot the caller's argv/envp/path before load_elf_image() may clear an
+       inherited ET_EXEC image at the guest base (see dup_strv). */
+    char *path_copy = dup_str_mmap(elf_path ? elf_path : "");
+    int argc_copy = 0;
+    int envc_copy = 0;
+    char **argv_copy = dup_strv(argv, &argc_copy);
+    char **envp_copy = dup_strv(envp, &envc_copy);
+    if (path_copy == MAP_FAILED || argc_copy < 0 || envc_copy < 0) {
+        free_str_mmap(path_copy);
+        free_strv(argv_copy);
+        free_strv(envp_copy);
+        return -ENOMEM;
+    }
+    elf_path = path_copy;
+    argv = (char *const *)argv_copy;
+    argc = argc_copy;
+    envp = (char *const *)envp_copy;
     starshell_elf_info_t main_info = {0};
     char interp[PATH_MAX] = {0};
     void *main_base = NULL;
     size_t main_span = 0;
     int rc = load_elf_image(elf_path, &main_info, interp, sizeof(interp), &main_base, &main_span);
     if (rc != 0) {
+        free_str_mmap(path_copy);
+        free_strv(argv_copy);
+        free_strv(envp_copy);
         return rc;
     }
 
@@ -450,6 +530,9 @@ int starshell_elf_load_and_exec(const char *elf_path,
                         "[elfloader] interp %s missing and STARSHELL_SYSROOT unset for %s\n",
                         interp, elf_path);
                 if (main_base && main_span) munmap(main_base, main_span);
+                free_str_mmap(path_copy);
+                free_strv(argv_copy);
+                free_strv(envp_copy);
                 return -ENOENT;
             }
             snprintf(resolved_interp, sizeof(resolved_interp), "%s%s", sysroot, interp);
@@ -461,6 +544,9 @@ int starshell_elf_load_and_exec(const char *elf_path,
             dprintf(STDERR_FILENO, "[elfloader] interp load %s rc=%d errno=%d\n",
                     interp_to_load, rc, errno);
             if (main_base && main_span) munmap(main_base, main_span);
+            free_str_mmap(path_copy);
+            free_strv(argv_copy);
+            free_strv(envp_copy);
             return rc;
         }
         jump_entry = interp_info.entry;
@@ -475,6 +561,9 @@ int starshell_elf_load_and_exec(const char *elf_path,
         int err = errno;
         if (ld_base && ld_span) munmap(ld_base, ld_span);
         if (main_base && main_span) munmap(main_base, main_span);
+        free_str_mmap(path_copy);
+        free_strv(argv_copy);
+        free_strv(envp_copy);
         return -err;
     }
 
@@ -537,8 +626,13 @@ int starshell_elf_load_and_exec(const char *elf_path,
     if (!has_self_exe) str_area += strlen(self_exe_env) + 1;
     sp -= str_area;
     char *str_cursor = (char *)sp;
-    uintptr_t *guest_argv = (uintptr_t *)malloc(sizeof(uintptr_t) * (size_t)(argc + out_envc + 2));
-    if (!guest_argv) return -ENOMEM;
+    uintptr_t *guest_argv = (uintptr_t *)xmap(sizeof(uintptr_t) * (size_t)(argc + out_envc + 2));
+    if (guest_argv == MAP_FAILED) {
+        free_str_mmap(path_copy);
+        free_strv(argv_copy);
+        free_strv(envp_copy);
+        return -ENOMEM;
+    }
     for (int i = 0; i < argc; i++) {
         size_t len = strlen(argv[i]) + 1;
         memcpy(str_cursor, argv[i], len);
@@ -618,32 +712,49 @@ int starshell_elf_load_and_exec(const char *elf_path,
         }
     }
 
-    /* Emulate kernel execve() FD_CLOEXEC cleanup so parent pipes (e.g. git start_command) see EOF. */
-    DIR *fddir = opendir("/proc/self/fd");
-    if (fddir) {
-        int dfd = dirfd(fddir);
-        struct dirent *de;
-        int to_close[1024];
-        int nclose = 0;
-        while ((de = readdir(fddir)) != NULL) {
-            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-            int fd = atoi(de->d_name);
-            if (fd >= 3 && fd != dfd && nclose < 1024) {
-                int fl = fcntl(fd, F_GETFD);
-                if (fl >= 0 && (fl & FD_CLOEXEC)) {
-                    to_close[nclose++] = fd;
+    /* The guest stack now owns its argv/env strings; drop the snapshots. */
+    free_str_mmap(path_copy);
+    free_strv(argv_copy);
+    free_strv(envp_copy);
+
+    /* Emulate kernel execve() FD_CLOEXEC cleanup so parent pipes (e.g. git start_command) see EOF.
+       Raw getdents64 instead of opendir/readdir: opendir() mallocs, and the ET_EXEC collision
+       above may have unmapped the low host heap, so no libc allocator calls are allowed here. */
+    {
+        int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            int to_close[1024];
+            int nclose = 0;
+            char dbuf[4096];
+            long nread;
+            while ((nread = syscall(SYS_getdents64, dfd, dbuf, sizeof(dbuf))) > 0) {
+                long off = 0;
+                while (off < nread) {
+                    struct starshell_dirent64 {
+                        uint64_t d_ino;
+                        int64_t d_off;
+                        unsigned short d_reclen;
+                        unsigned char d_type;
+                        char d_name[];
+                    } __attribute__((packed));
+                    struct starshell_dirent64 *de = (struct starshell_dirent64 *)(dbuf + off);
+                    if (de->d_reclen < 1 || off + (long)de->d_reclen > nread) break;
+                    if (de->d_name[0] >= '0' && de->d_name[0] <= '9') {
+                        int fd = atoi(de->d_name);
+                        if (fd >= 3 && fd != dfd && nclose < 1024) {
+                            int fl = fcntl(fd, F_GETFD);
+                            if (fl >= 0 && (fl & FD_CLOEXEC)) to_close[nclose++] = fd;
+                        }
+                    }
+                    off += (long)de->d_reclen;
                 }
             }
-        }
-        closedir(fddir);
-        for (int i = 0; i < nclose; i++) {
-            close(to_close[i]);
-        }
-    } else {
-        for (int fd = 3; fd < 1024; fd++) {
-            int fl = fcntl(fd, F_GETFD);
-            if (fl >= 0 && (fl & FD_CLOEXEC)) {
-                close(fd);
+            close(dfd);
+            for (int i = 0; i < nclose; i++) close(to_close[i]);
+        } else {
+            for (int fd = 3; fd < 1024; fd++) {
+                int fl = fcntl(fd, F_GETFD);
+                if (fl >= 0 && (fl & FD_CLOEXEC)) close(fd);
             }
         }
     }
