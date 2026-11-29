@@ -31,6 +31,15 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
   正常生成 `/usr/bin/vim` → `/etc/alternatives/vim` 链接（真机验证 `vim 9.1` 可执行）。
   SoftPTY 下 Vim 的退格也已修复：UI 发送 DEL(0x7f) 而该会话 Vim 的 kbs 解析为 `^H`，procmgr
   现在把 DEL 归一化为 BS（真机验证 `iabc<BS>X` 得到 `abX`）。
+- 运行时去包特化 / 单层化：`fs_shim_exec.c` 删除 21 项工具白名单与 dpkg 清树逻辑；procmgr
+  不再每 fork 创建 apt/dpkg/npmrc/policy-rc.d/.bashrc 或注入 GIT_*/DPKG_*/CURL_*，Guest 环境
+  固定为标准 Linux 路径（PATH、HOME=/root、TMPDIR=/tmp、SHELL、SSL_CERT_FILE）；gate 统一接管
+  `getdents64`（隐藏 `.starshell_sym`）、`mknodat`、`inotify_add_watch`、`truncate`、
+  `close_range`、`openat2`（宿主 syscall 被封闭时转为 openat）。真机（带工具链的 sysroot）
+  `compat_audit` 20/20，`dpkg --configure -a`、`apt-get check`、`dpkg -i`/`dpkg -r` 均 rc=0；
+  OSC 52 与后台长时任务无回退。已知限制：静态链接程序绕过 gate（静态 `ldconfig` 会看到宿主
+  `/lib`、`/etc`，`ldconfig -N` 正常）；清空应用数据后基础 rootfs 不含 gcc/python3/node/git，
+  需按需 apt 安装。
 - 仍在收敛：真增量帧 / 拆锁、recovery 内置二进制的可复现重建；真机回归还缺 IME 提交、
   大段粘贴压测、旋转/分屏 resize、x86_64 模拟器整链路（物理键盘需真实蓝牙/USB 键盘验证）。
 - 本仓库不包含 release 签名材料（`.sign/` 已从 git 移出）；`devecocli build --build-mode release`
