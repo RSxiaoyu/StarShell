@@ -23,8 +23,10 @@
 #include <sys/prctl.h>
 
 #include "../elfloader/elfloader.h"
+#include "../tty_state.h"
 
 #include <limits.h>
+#include <poll.h>
 
 static char g_files_dir[PATH_MAX] = {0};
 static char g_sysroot_dir[PATH_MAX] = {0};
@@ -69,11 +71,19 @@ typedef int (*starshell_entry_fn)(int argc, char **argv);
 
 struct starshell_session {
     int master_fd;
+    int event_fd;
     pid_t child_pid;
     uint16_t cols;
     uint16_t rows;
     char winsize_file[128];
     char tty_file[140];
+    /* Host-side n_tty state. */
+    uint8_t echo_buf[4096];
+    size_t echo_len;
+    uint8_t line_buf[4096];
+    size_t line_len;
+    uint8_t out_buf[8192];
+    size_t out_len;
 };
 
 
@@ -100,7 +110,7 @@ static void install_guest_seccomp(void) {
    exported path is Guest-absolute; the syscall gate translates it to the
    staged sysroot. Host paths appear only in the internal STARSHELL_* variables
    consumed by the guest-side shims as implementation detail. */
-static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
+static void session_child_setup(int master_fd, int event_fd, uint16_t cols, uint16_t rows,
                                 const char *ws_file, const char *sysroot_dir) {
     setsid();
 
@@ -154,6 +164,18 @@ static void session_child_setup(int master_fd, uint16_t cols, uint16_t rows,
 
     /* Internal implementation variables: host paths and private side-channels,
        consumed by the guest shims, never by guest programs. */
+    if (event_fd >= 0) {
+        int fd = event_fd;
+        if (fd <= STDERR_FILENO) {
+            fd = fcntl(event_fd, F_DUPFD, 10);
+        }
+        if (fd > STDERR_FILENO) {
+            (void)fcntl(fd, F_SETFD, 0); /* survives exec; shim read() polls it */
+            char ev_buf[16];
+            snprintf(ev_buf, sizeof(ev_buf), "%d", fd);
+            setenv("STARSHELL_TTY_EVENT_FD", ev_buf, 1);
+        }
+    }
     setenv("STARSHELL_SYSROOT", sysroot_dir, 1);
     setenv("STARSHELL_FAKE_ROOT", "1", 1);
     setenv("STARSHELL_WINSIZE_FILE", ws_file, 1);
@@ -190,8 +212,9 @@ static void make_winsize_file(const char *files_dir, char *out, size_t cap, uint
 }
 
 /* Parent side: make the master fd pollable and wrap it in a session handle. */
-static starshell_session_t *session_parent_adopt(int master_fd, pid_t pid, uint16_t cols,
-                                                 uint16_t rows, const char *ws_file) {
+static starshell_session_t *session_parent_adopt(int master_fd, int event_fd, pid_t pid,
+                                                 uint16_t cols, uint16_t rows,
+                                                 const char *ws_file) {
     int flags = fcntl(master_fd, F_GETFL, 0);
     if (flags >= 0) {
         fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
@@ -205,6 +228,7 @@ static starshell_session_t *session_parent_adopt(int master_fd, pid_t pid, uint1
         return NULL;
     }
     sess->master_fd = master_fd;
+    sess->event_fd = event_fd;
     sess->child_pid = pid;
     sess->cols = cols;
     sess->rows = rows;
@@ -228,6 +252,12 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
         return NULL;
     }
+    int ev[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ev) != 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return NULL;
+    }
 
     char ws_file[PATH_MAX];
     make_winsize_file(files_dir, ws_file, sizeof(ws_file), cols, rows);
@@ -243,15 +273,15 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
     if (pid < 0) {
         close(sv[0]);
         close(sv[1]);
+        close(ev[0]);
+        close(ev[1]);
         return NULL;
     }
 
     if (pid == 0) {
         close(sv[0]);
-        char sh_path[PATH_MAX];
-        snprintf(sh_path, sizeof(sh_path), "%s/bin/sh", sysroot_dir);
-        session_child_setup(sv[1], cols, rows, ws_file, sysroot_dir);
-        chmod(sh_path, 0755);
+        close(ev[0]);
+        session_child_setup(sv[1], ev[1], cols, rows, ws_file, sysroot_dir);
         setenv("STARSHELL_RECOVERY", "1", 1);
 
         void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
@@ -274,7 +304,8 @@ starshell_session_t *starshell_session_spawn(const char *so_path,
     }
 
     close(sv[1]);
-    return session_parent_adopt(sv[0], pid, cols, rows, ws_file);
+    close(ev[1]);
+    return session_parent_adopt(sv[0], ev[0], pid, cols, rows, ws_file);
 }
 
 starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
@@ -289,6 +320,12 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        return NULL;
+    }
+    int ev[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ev) != 0) {
+        close(sv[0]);
+        close(sv[1]);
         return NULL;
     }
 
@@ -306,12 +343,15 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
     if (pid < 0) {
         close(sv[0]);
         close(sv[1]);
+        close(ev[0]);
+        close(ev[1]);
         return NULL;
     }
 
     if (pid == 0) {
         close(sv[0]);
-        session_child_setup(sv[1], cols, rows, ws_file, sysroot_dir);
+        close(ev[0]);
+        session_child_setup(sv[1], ev[1], cols, rows, ws_file, sysroot_dir);
         /* Guest rootfs binaries load through the isolated patched glibc + fs shim. */
         char glibc_dir[PATH_MAX];
         char ld_path[PATH_MAX * 4];
@@ -336,12 +376,23 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
     }
 
     close(sv[1]);
-    return session_parent_adopt(sv[0], pid, cols, rows, ws_file);
+    close(ev[1]);
+    return session_parent_adopt(sv[0], ev[0], pid, cols, rows, ws_file);
 }
+
+static int tty_out_flush(starshell_session_t *sess);
 
 ssize_t starshell_session_read(starshell_session_t *sess, uint8_t *buf, size_t cap) {
     if (!sess || sess->master_fd < 0 || !buf || cap == 0) {
         return -1;
+    }
+    if (tty_out_flush(sess) < 0) return -1;
+    if (sess->echo_len > 0) {
+        size_t n = sess->echo_len < cap ? sess->echo_len : cap;
+        memcpy(buf, sess->echo_buf, n);
+        memmove(sess->echo_buf, sess->echo_buf + n, sess->echo_len - n);
+        sess->echo_len -= n;
+        return (ssize_t)n;
     }
     ssize_t n = read(sess->master_fd, buf, cap);
     if (n < 0) {
@@ -356,135 +407,213 @@ ssize_t starshell_session_read(starshell_session_t *sess, uint8_t *buf, size_t c
     return n;
 }
 
-static uint32_t read_tty_flags(starshell_session_t *sess) {
-    uint32_t flags = 1u | 2u | 4u | 8u;
-    if (!sess || !sess->tty_file[0]) return flags;
+/* Reads the tty state mirrored by the guest shim.  New shims write the full
+   struct; a short legacy 4-byte file still yields valid flags. */
+static void tty_read_state(starshell_session_t *sess, struct starshell_tty_state *st) {
+    starshell_tty_defaults(st);
+    if (!sess || !sess->tty_file[0]) return;
     int tfd = open(sess->tty_file, O_RDONLY | O_CLOEXEC);
-    if (tfd >= 0) {
-        uint32_t v = 0;
-        if (read(tfd, &v, sizeof(v)) == (ssize_t)sizeof(v)) {
-            flags = v;
-        }
-        close(tfd);
+    if (tfd < 0) return;
+    struct starshell_tty_state v;
+    ssize_t n = read(tfd, &v, sizeof(v));
+    close(tfd);
+    if (n == (ssize_t)sizeof(v)) {
+        *st = v;
+    } else if (n >= 4) {
+        memcpy(&st->flags, &v.flags, sizeof(st->flags));
     }
-    return flags;
 }
 
-/* Line-discipline control characters of the SoftPTY, using the Linux/glibc
-   defaults: VINTR=0x03 (^C), VQUIT=0x1c (^\), VSUSP=0x1a (^Z), VEOF=0x04 (^D).
-   The guest's termios c_cc[] lives in the guest glibc/tty shims, which only
-   mirror the iflag/lflag bits into sess->tty_file; per-session custom values
-   (e.g. `stty intr ^X`) are not observable here, so the standard defaults are
-   what the parent side can honour.
-   With ISIG set, VINTR/VQUIT/VSUSP deliver SIGINT/SIGQUIT/SIGTSTP and are
-   dropped from the forwarded byte stream (they produce no output byte, yet
-   still count as consumed input -- see in_after below).
-   VEOF (^D) is deliberately NOT a signal and is never swallowed: bash/readline,
-   the python REPL and vim/tmux implement ^D EOF handling themselves on the
-   forwarded bytes. A real canonical tty turns VEOF into a zero-length read
-   (temporary EOF) without closing anything; a socketpair-backed soft PTY
-   cannot express that, and faking it by closing/half-closing the socket would
-   kill the whole session instead of ending the current line, so the byte is
-   always passed through verbatim in every mode. */
-#define STARSHELL_VINTR 0x03 /* ^C  -> SIGINT when ISIG */
-#define STARSHELL_VQUIT 0x1c /* ^\  -> SIGQUIT when ISIG */
-#define STARSHELL_VSUSP 0x1a /* ^Z  -> SIGTSTP when ISIG */
-
-/* Maps a line-discipline byte to the signal it triggers under ISIG, or 0 when
-   the byte must be forwarded to the guest untouched (VEOF included). */
-static int tty_signal_for_byte(uint8_t b) {
-    switch (b) {
-    case STARSHELL_VINTR:
-        return SIGINT;
-    case STARSHELL_VQUIT:
-        return SIGQUIT;
-    case STARSHELL_VSUSP:
-        return SIGTSTP;
-    default:
-        /* VEOF (0x04) and everything else: pass through to the guest. */
-        return 0;
+static void tty_echo_append(starshell_session_t *sess, const void *data, size_t len) {
+    if (!data || len == 0) return;
+    if (len >= sizeof(sess->echo_buf)) {
+        memcpy(sess->echo_buf, (const uint8_t *)data + len - sizeof(sess->echo_buf),
+               sizeof(sess->echo_buf));
+        sess->echo_len = sizeof(sess->echo_buf);
+        return;
     }
+    if (sess->echo_len + len > sizeof(sess->echo_buf)) {
+        size_t drop = sess->echo_len + len - sizeof(sess->echo_buf);
+        if (drop > sess->echo_len) drop = sess->echo_len;
+        memmove(sess->echo_buf, sess->echo_buf + drop, sess->echo_len - drop);
+        sess->echo_len -= drop;
+    }
+    memcpy(sess->echo_buf + sess->echo_len, data, len);
+    sess->echo_len += len;
+}
+
+/* n_tty ECHOCTL: control bytes are echoed as "^X"; tab and newline keep their
+   normal visual representation. */
+static void tty_echo_char(starshell_session_t *sess, uint8_t b) {
+    if (b == '\t') {
+        tty_echo_append(sess, &b, 1);
+    } else if (b == '\n') {
+        static const uint8_t crlf[2] = {'\r', '\n'};
+        tty_echo_append(sess, crlf, sizeof(crlf));
+    } else if (b < 0x20 || b == 0x7f) {
+        uint8_t ctl[2] = {'^', (uint8_t)(b ^ 0x40)};
+        tty_echo_append(sess, ctl, sizeof(ctl));
+    } else {
+        tty_echo_append(sess, &b, 1);
+    }
+}
+
+static int tty_out_append(starshell_session_t *sess, const void *data, size_t len) {
+    if (len > sizeof(sess->out_buf) - sess->out_len) return -1;
+    memcpy(sess->out_buf + sess->out_len, data, len);
+    sess->out_len += len;
+    return 0;
+}
+
+static int tty_out_flush(starshell_session_t *sess) {
+    size_t off = 0;
+    while (off < sess->out_len) {
+        ssize_t n = send(sess->master_fd, sess->out_buf + off, sess->out_len - off,
+                         MSG_NOSIGNAL);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            return -1;
+        }
+    }
+    if (off > 0 && off < sess->out_len) {
+        memmove(sess->out_buf, sess->out_buf + off, sess->out_len - off);
+    }
+    sess->out_len -= off;
+    return 0;
+}
+
+/* Canonical-mode VEOF at an empty line is a transient zero-length read.  A
+   SOCK_STREAM cannot express that, so the shim's read() polls this event fd
+   and returns 0 once when a byte arrives (without closing the session). */
+static void tty_event_veof(starshell_session_t *sess) {
+    if (!sess || sess->event_fd < 0) return;
+    uint8_t ev = 1;
+    ssize_t n;
+    do {
+        n = send(sess->event_fd, &ev, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+}
+
+static void tty_signal_echo(starshell_session_t *sess, int sig) {
+    uint8_t seq[3];
+    size_t len = 0;
+    switch (sig) {
+    case SIGINT:  seq[0] = '^'; seq[1] = 'C'; len = 2; break;
+    case SIGQUIT: seq[0] = '^'; seq[1] = '\\'; len = 2; break;
+    case SIGTSTP: seq[0] = '^'; seq[1] = 'Z'; len = 2; break;
+    default: return;
+    }
+    tty_echo_append(sess, seq, len);
+    static const uint8_t crlf[2] = {'\r', '\n'};
+    tty_echo_append(sess, crlf, sizeof(crlf));
+}
+
+static void tty_erase_one(starshell_session_t *sess, int quiet) {
+    if (sess->line_len == 0) return;
+    size_t i = sess->line_len;
+    do {
+        i--;
+    } while (i > 0 && (sess->line_buf[i] & 0xc0) == 0x80);
+    sess->line_len = i;
+    if (!quiet) {
+        static const uint8_t erase[3] = {'\b', ' ', '\b'};
+        tty_echo_append(sess, erase, sizeof(erase));
+    }
+}
+
+static int tty_signal_for_state(uint8_t b, const struct starshell_tty_state *st) {
+    if (b == st->cc[2]) return SIGINT;
+    if (b == st->cc[3]) return SIGQUIT;
+    if (b == st->cc[4]) return SIGTSTP;
+    return 0;
 }
 
 static int tty_signal_session(starshell_session_t *sess, int sig);
 
-/* The contract is "never block": the master fd is O_NONBLOCK and this function
-   makes at most one forward pass over the input, stopping as soon as the socket
-   buffer is full. It returns the number of *input* bytes consumed (0..len), so
-   the caller can keep the unconsumed tail queued and retry after POLLOUT. A
-   negative return is fatal with errno set (EPIPE/ECONNRESET/EBADF/...).
-   MSG_NOSIGNAL suppresses SIGPIPE when the guest side has already closed. */
+/* Host-side n_tty line discipline.  The guest sees a plain byte stream; the
+   host performs ECHO/ECHOE, canonical line editing, VERASE/VKILL/VEOF and
+   ISIG exactly where a real tty driver would.  It never rewrites arbitrary
+   input bytes: 0x7f is only an erase in canonical mode, raw mode is verbatim. */
 ssize_t starshell_session_write(starshell_session_t *sess, const uint8_t *buf, size_t len) {
-    if (!sess || sess->master_fd < 0 || !buf) {
-        return -1;
-    }
+    if (!sess || sess->master_fd < 0 || !buf) return -1;
+    if (tty_out_flush(sess) < 0) return -1;
+    if (sess->out_len > 0) return 0; /* previous committed output still pending */
 
-    uint32_t tty_flags = read_tty_flags(sess);
-    int isig = (tty_flags & 4u) != 0;
-    /* ICRNL is an iflag independent of ICANON (lflag): raw-mode shells such as
-       readline leave ISIG on but clear ICRNL, and canonical mode must not be
-       required for CR->NL translation. */
-    int icrnl = (tty_flags & 8u) != 0;
-
+    struct starshell_tty_state st;
+    tty_read_state(sess, &st);
+    int icanon = (st.flags & STARSHELL_TTY_ICANON) != 0;
+    int echo = (st.flags & STARSHELL_TTY_ECHO) != 0;
+    int isig = (st.flags & STARSHELL_TTY_ISIG) != 0;
+    int icrnl = (st.flags & STARSHELL_TTY_ICRNL) != 0;
     size_t pos = 0;
-    size_t consumed = 0;
+    int fatal = 0;
 
-    /* Cooked mode: translate a bounded chunk, flush it, repeat. Translation is
-       stateless across calls, so any unconsumed tail is re-translated
-       identically on the next attempt. in_after[i] is the 1-based input offset
-       that produced chunk[i]: a partial write still reports exactly the input
-       bytes whose translated form reached the socket. */
-    uint8_t chunk[256];
-    size_t in_after[256];
     while (pos < len) {
-        size_t n_out = 0;
-        while (pos < len && n_out < sizeof(chunk)) {
-            uint8_t b = buf[pos];
-            if (isig) {
-                int sig = tty_signal_for_byte(b);
-                if (sig != 0) {
-                    tty_signal_session(sess, sig);
-                    pos++;
-                    continue;
+        uint8_t b = buf[pos];
+        if (isig) {
+            int sig = tty_signal_for_state(b, &st);
+            if (sig != 0) {
+                sess->line_len = 0;
+                if (echo) tty_signal_echo(sess, sig);
+                (void)tty_signal_session(sess, sig);
+                pos++;
+                continue;
+            }
+        }
+        if (icanon) {
+            if (b == '\n' || (icrnl && b == '\r')) {
+                if (tty_out_append(sess, sess->line_buf, sess->line_len) != 0 ||
+                    tty_out_append(sess, "\n", 1) != 0) {
+                    break;
+                }
+                sess->line_len = 0;
+                if (echo) tty_echo_char(sess, '\n');
+            } else if (b == st.cc[0] || b == 0x08) {
+                tty_erase_one(sess, !echo);
+            } else if (b == st.cc[5]) {
+                int had = sess->line_len > 0;
+                while (sess->line_len > 0) tty_erase_one(sess, !echo);
+                if (echo && !had) tty_echo_append(sess, "\a", 1);
+            } else if (b == st.cc[1]) {
+                if (sess->line_len > 0) {
+                    if (tty_out_append(sess, sess->line_buf, sess->line_len) != 0) break;
+                    sess->line_len = 0;
+                } else {
+                    tty_event_veof(sess);
+                }
+            } else {
+                if (sess->line_len < sizeof(sess->line_buf)) {
+                    sess->line_buf[sess->line_len++] = b;
+                    if (echo) tty_echo_char(sess, b);
+                } else if (echo) {
+                    tty_echo_append(sess, "\a", 1);
                 }
             }
-            /* The UI backspace sends DEL (0x7f). Vim's terminfo lookup in a
-               SoftPTY session resolves kbs to ^H, so DEL would be inserted
-               literally; translate it to BS here for every guest program
-               (readline, vim, nano, less all treat ^H as backspace). */
-            if (b == 0x7f) {
-                b = 0x08;
-            }
-            if (icrnl && b == '\r') {
-                b = '\n';
-            }
-            chunk[n_out] = b;
-            in_after[n_out] = pos + 1;
-            n_out++;
+            pos++;
+        } else {
+            if (icrnl && b == '\r') b = '\n';
+            if (tty_out_append(sess, &b, 1) != 0) break;
+            if (echo) tty_echo_char(sess, b);
             pos++;
         }
-        size_t off = 0;
-        while (off < n_out) {
-            ssize_t n = send(sess->master_fd, chunk + off, n_out - off, MSG_NOSIGNAL);
-            if (n > 0) {
-                off += (size_t)n;
-                consumed = in_after[off - 1];
-            } else if (n == 0) {
-                return (ssize_t)consumed;
-            } else if (errno == EINTR) {
-                continue;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return (ssize_t)consumed;
-            } else {
-                return -1;
-            }
+        if (sess->out_len >= sizeof(sess->out_buf) - 512) {
+            if (tty_out_flush(sess) < 0) { fatal = 1; break; }
+            if (sess->out_len > 0) break;
         }
-        consumed = pos;
     }
-    return (ssize_t)consumed;
+    if (!fatal && tty_out_flush(sess) < 0) return -1;
+    return (ssize_t)pos;
 }
 
 /* Deliver signal to every process in the shell session (because bash job control
+   puts foreground children in separate process groups). *//* Deliver signal to every process in the shell session (because bash job control
    puts foreground children in separate process groups). */
 static int signal_session(pid_t sid, int sig) {
     if (sid <= 0) return 0;
@@ -625,6 +754,10 @@ void starshell_session_close(starshell_session_t *sess) {
     if (sess->master_fd >= 0) {
         close(sess->master_fd);
         sess->master_fd = -1;
+    }
+    if (sess->event_fd >= 0) {
+        close(sess->event_fd);
+        sess->event_fd = -1;
     }
     if (sess->child_pid > 0) {
         pid_t pid = sess->child_pid;

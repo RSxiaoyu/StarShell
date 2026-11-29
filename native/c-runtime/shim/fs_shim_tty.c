@@ -2,11 +2,14 @@
 
 #ifdef STARSHELL_GLIBC_EXEC
 #include <pthread.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <termios.h>
+
+#include "../tty_state.h"
 
 #ifndef TIOCGPTN
 #define TIOCGPTN 0x80045430UL
@@ -45,20 +48,35 @@ static struct termios g_glibc_termios = {
     .c_oflag = OPOST | ONLCR,
     .c_cflag = CS8 | CREAD | CLOCAL,
     .c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN,
+    .c_cc = {
+        [VINTR] = STARSHELL_TTY_VINTR,
+        [VQUIT] = STARSHELL_TTY_VQUIT,
+        [VERASE] = STARSHELL_TTY_VERASE,
+        [VKILL] = STARSHELL_TTY_VKILL,
+        [VEOF] = STARSHELL_TTY_VEOF,
+        [VSUSP] = STARSHELL_TTY_VSUSP,
+    },
 };
 
 static void sync_tty_flags(const struct termios *t) {
     const char *tty_file = getenv("STARSHELL_TTY_FILE");
     if (!tty_file || !*tty_file || !t) return;
-    uint32_t flags = 0;
-    if (t->c_lflag & ICANON) flags |= 1u;
-    if (t->c_lflag & ECHO)   flags |= 2u;
-    if (t->c_lflag & ISIG)   flags |= 4u;
-    if (t->c_iflag & ICRNL)  flags |= 8u;
+    struct starshell_tty_state st;
+    memset(&st, 0, sizeof(st));
+    if (t->c_lflag & ICANON) st.flags |= STARSHELL_TTY_ICANON;
+    if (t->c_lflag & ECHO)   st.flags |= STARSHELL_TTY_ECHO;
+    if (t->c_lflag & ISIG)   st.flags |= STARSHELL_TTY_ISIG;
+    if (t->c_iflag & ICRNL)  st.flags |= STARSHELL_TTY_ICRNL;
+    st.cc[0] = (uint8_t)t->c_cc[VERASE];
+    st.cc[1] = (uint8_t)t->c_cc[VEOF];
+    st.cc[2] = (uint8_t)t->c_cc[VINTR];
+    st.cc[3] = (uint8_t)t->c_cc[VQUIT];
+    st.cc[4] = (uint8_t)t->c_cc[VSUSP];
+    st.cc[5] = (uint8_t)t->c_cc[VKILL];
     int tfd = (int)syscall(SYS_openat, AT_FDCWD, tty_file,
                            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (tfd >= 0) {
-        (void)write(tfd, &flags, sizeof(flags));
+        (void)write(tfd, &st, sizeof(st));
         close(tfd);
     }
 }
@@ -484,5 +502,77 @@ long starshell_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
         return tcsetattr(fd, 0, (const struct termios *)arg) == 0 ? 0 : -errno;
     }
     return 0;
+}
+
+/* ---- n_tty VEOF event bridge -------------------------------------------------
+   A SOCK_STREAM cannot express the transient zero-length read of VEOF.  The
+   host line discipline writes one byte to this event socketpair when VEOF is
+   pressed on an empty canonical line; read() returns 0 once, then blocks for
+   more input exactly like a real tty. */
+typedef ssize_t (*shim_real_read_fn)(int, void *, size_t);
+
+static shim_real_read_fn shim_real_read(void) {
+    static shim_real_read_fn real;
+    if (!real) real = (shim_real_read_fn)dlsym(RTLD_NEXT, "read");
+    return real;
+}
+
+static int shim_tty_event_fd(void) {
+    static int cached = -2;
+    if (cached == -2) {
+        const char *env = getenv("STARSHELL_TTY_EVENT_FD");
+        cached = (env && *env) ? atoi(env) : -1;
+    }
+    return cached;
+}
+
+__attribute__((visibility("default")))
+ssize_t read(int fd, void *buf, size_t count) {
+    shim_real_read_fn real = shim_real_read();
+    if (!real) { errno = EIO; return -1; }
+    if (count == 0 || !is_stdio_fd(fd)) return real(fd, buf, count);
+    if (pts_id_for_fd(fd) > 0) return real(fd, buf, count);
+    if (!(g_glibc_termios.c_lflag & ICANON)) return real(fd, buf, count);
+    int ev = shim_tty_event_fd();
+    if (ev < 0) return real(fd, buf, count);
+
+    int fl = fcntl(fd, F_GETFL);
+    int timeout = (fl >= 0 && (fl & O_NONBLOCK)) ? 0 : -1;
+    struct pollfd p[2];
+    p[0].fd = fd; p[0].events = POLLIN; p[0].revents = 0;
+    p[1].fd = ev; p[1].events = POLLIN; p[1].revents = 0;
+    int rc;
+    do { rc = poll(p, 2, timeout); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return real(fd, buf, count);
+    if (p[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
+        return real(fd, buf, count);
+    if (p[1].revents & POLLIN) {
+        uint8_t token;
+        (void)real(ev, &token, 1);
+        return 0;
+    }
+    return real(fd, buf, count);
+}
+
+/* Some guests (GNU stty, libc internals) reach ioctl through hidden aliases
+   that bypass the gate hook registration path. Interpose the public ioctl for
+   tty fds as well; non-tty requests and unhandled tty requests go to the real
+   implementation. */
+typedef int (*shim_real_ioctl_fn)(int, unsigned long, ...);
+
+__attribute__((visibility("default")))
+int ioctl(int fd, unsigned long request, ...) {
+    va_list ap;
+    void *arg = NULL;
+    va_start(ap, request);
+    arg = va_arg(ap, void *);
+    va_end(ap);
+    int handled = 0;
+    long rc = starshell_tty_ioctl_hook(fd, request, arg, &handled);
+    if (handled) return (int)rc;
+    static shim_real_ioctl_fn real;
+    if (!real) real = (shim_real_ioctl_fn)dlsym(RTLD_NEXT, "ioctl");
+    if (!real) { errno = EIO; return -1; }
+    return real(fd, request, arg);
 }
 #endif
