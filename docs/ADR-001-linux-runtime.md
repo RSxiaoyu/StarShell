@@ -1,6 +1,6 @@
 # ADR-001：Linux 运行时路线与破坏性重构边界
 
-- 状态：提议（等待确认）
+- 状态：已接受（2026-11-27 确认；2026-11-29 边界纠偏）
 - 日期：2026-11-26
 - 决策范围：StarShell 从"终端模拟器 + 精简用户态"转向"可运行绝大多数 Linux 软件的环境"
 - 基线：git 提交 da481bc（源码快照；native/vendor 为 submodule，其本地改动另存 docs/vendor-patches/）
@@ -23,7 +23,7 @@
 | symlink EACCES | 真机验证 | npm、apt 包、git 大量依赖软链；当前用"复制+sidecar"补偿，语义不成立 |
 | 无 /dev/ptmx | 真机验证 | 必须自建 tty 语义（termios/TIOCGWINSZ/pgrp/SIGWINCH） |
 | prctl(0x6a6974) 可用（本机） | caps jit=true | 可匿名映射可执行内存；但接口未公开，随系统版本失效 |
-| glibc 2.39 打无文件映射补丁 | rawfile/glibc | 每代 glibc 升级都要重打；补丁面越大风险越高 |
+| glibc 2.43 打无文件映射补丁 | rawfile/glibc | 每代 glibc 升级都要重打；补丁面越大风险越高 |
 | 手写 apt 只解 data.tar | term-apt:291-312 | 不跑 postinst/alternatives → vim.basic、npm postinstall 类必坏 |
 | 内置 toybox 先于 ELF 派发 | exec_shim.c:61-71 | apt 装的同名命令永远被劫持，生态不可预测 |
 | 文本栈 cosmic-text | 依赖图 154 crates | 与"Linux 环境"目标无关，但拖慢构建/增大产物体积 |
@@ -60,12 +60,12 @@ term-bridge（会话、渲染调度、状态）     ← 保留，present 模型�
 │ loader + patched glibc：DT_NEEDED/TLS/IFUNC/init_array/     │
 │          static-pie/clone3/rseq（补丁面最小化）              │
 ├────────────────────────────────────────────────────────────┤
-│ rootfs：Ubuntu noble arm64 基础镜像（只读）+ 可写 overlay    │
+│ rootfs：Ubuntu 26.04.1 arm64 基础镜像（只读）+ 可写 overlay │
 │   /usr/bin/{apt,dpkg,perl,dash,bash,coreutils,node,npm}     │
 │   /var/lib/dpkg、/etc/alternatives 真实存在                 │
 └────────────────────────────────────────────────────────────┘
         │
-qemu-user（仅当 loader/caps 失败时的降级通道）
+recovery shell（无 prctl-rwx 时的回退；qemu-user 已删除）
 ```
 
 ### 破坏性清单（确认后执行）
@@ -93,7 +93,7 @@ qemu-user（仅当 loader/caps 失败时的降级通道）
 
 ## 6. 风险与边界
 
-- prctl JIT 未公开：能力探测 + 系统版本门控 + 自动降级 qemu；设置项可关闭。
+- prctl JIT 未公开：能力探测 + 系统版本门控 + 无法启用时回退 recovery shell（qemu 兜底已删除）；设置项可关闭。
 - glibc 补丁维护：补丁面最小化、锁定版本、构建脚本入库（当前 scripts/ 只有半成品）。
 - 应用市场合规：apt/网络/JIT 需准备说明与"无 JIT 模式"。
 - 性能预期：原生路径接近真机；qemu 兜底路径 npm 类负载会明显变慢，需在 UI 提示当前运行模式。
@@ -134,5 +134,5 @@ M1 验收按上述规格细化（不是"能跑 bash"就算过）：
 - QEMU TCG 同样需要可执行内存（无 prctl-rwx 时也无法运行），保留 7.6MB 的
   `libqemu_aarch64.so` 只增加包体、不提供真实兜底；
 - 因此删除 qemu 分支与库：无 `prctl-rwx` 的设备直接回退 recovery shell 并在日志中明确提示；
-- 运行时边界收敛为唯一一条：**Ubuntu 24.04 / glibc 2.39**（arm64 真机、x86_64 模拟器），
-  启动时日志打印 guest runtime 与 rootfs 状态。
+- 运行时边界收敛为唯一一条：**Ubuntu 26.04.1 LTS（resolute）/ glibc 2.43**：arm64 真机使用补丁版
+  `ohos-2.43-r6`，x86_64 模拟器使用 rootfs 自带 glibc；启动时日志打印 guest runtime 与 rootfs 状态。

@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust host check + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('native/Cargo.lock') }}
+      # term-bridge 与 C 运行时需要 OHOS NDK，只在 HAP job 里编译；这里覆盖主机可编译的 crate。
+      - name: cargo check (host crates)
+        working-directory: native
+        run: cargo check --locked -p term-vt -p term-text -p term-render-vk
+      - name: cargo test (host crates)
+        working-directory: native
+        run: cargo test --locked -p term-vt -p term-text -p term-render-vk
+
+  hap:
+    name: HarmonyOS HAP build (placeholder)
+    # 占位：需要 Windows runner + DevEco/OHOS NDK + 签名 secrets。仓库还没有 vendored hvigorw，
+    # 因此默认关闭；配置仓库变量 ENABLE_HAP_BUILD=true 并注入下面的 secrets 后才会运行：
+    #   OHOS_NDK_HOME        DevEco SDK 的 native 目录绝对路径
+    #   OHOS_SIGNING_BASE64  .sign/sign-config.json5 的 base64（签名材料，不入库）
+    if: ${{ vars.ENABLE_HAP_BUILD == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Restore signing config from secrets
+        shell: pwsh
+        env:
+          OHOS_SIGNING_BASE64: ${{ secrets.OHOS_SIGNING_BASE64 }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:OHOS_SIGNING_BASE64)) { throw 'missing secret OHOS_SIGNING_BASE64' }
+          New-Item -ItemType Directory -Force .sign | Out-Null
+          [IO.File]::WriteAllBytes("$PWD/.sign/sign-config.json5", [Convert]::FromBase64String($env:OHOS_SIGNING_BASE64))
+      - name: Build native libraries
+        shell: pwsh
+        env:
+          OHOS_NDK_HOME: ${{ secrets.OHOS_NDK_HOME }}
+        run: pwsh -NoProfile -File scripts/build_native.ps1 -Arch arm64-v8a
+      - name: Assemble HAP (placeholder)
+        shell: pwsh
+        run: |
+          # Requires the DevEco CLI (`devecocli`) on PATH plus signing secrets above.
+          # The wrapper builds arm64 native libs, parks x86_64 libs, runs a clean
+          # release build and restores the debug ABIs afterwards.
+          pwsh -NoProfile -File scripts/build_hap_release.ps1
+          $module = 'entry/build/default/intermediates/package/default/module.json'
+          $mode = (Get-Content $module -Raw | ConvertFrom-Json).app.buildMode
+          if ($mode -ne 'release') { throw "expected buildMode=release, got $mode" }
+          $hap = Get-Item 'entry/build/default/outputs/default/entry-default-signed.hap'
+          Write-Host ("release HAP: {0:N2} MiB" -f ($hap.Length / 1MB))

@@ -1,0 +1,12 @@
+[submodule "native/vendor/dropbear"]
+	path = native/vendor/dropbear
+	url = https://github.com/mkj/dropbear.git
+[submodule "native/vendor/ghostty"]
+	path = native/vendor/ghostty
+	url = https://github.com/ghostty-org/ghostty.git
+[submodule "native/vendor/mksh"]
+	path = native/vendor/mksh
+	url = https://github.com/MirBSD/mksh.git
+[submodule "native/vendor/toybox"]
+	path = native/vendor/toybox
+	url = https://github.com/landley/toybox.git

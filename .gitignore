@@ -15,6 +15,8 @@
 /native/target/
 /native/crates/*/dist/
 /entry/libs/
+# release packaging parks x86_64 libs here (scripts/build_hap_release.ps1)
+/entry/libs-*/
 /entry.zip
 /native/c-runtime.zip
 
@@ -25,6 +27,9 @@
 
 # External reference checkouts (not build dependencies)
 /reference/
+
+# Local signing material (machine paths + encrypted key passwords; never commit)
+/.sign/
 
 # Local experiments / captures / agent config
 /.agents/

@@ -26,7 +26,7 @@
 | **文本整形与光栅化** | 纯 Rust **[`cosmic-text`](https://github.com/pop-os/cosmic-text)**（底层即 `rustybuzz` + `swash` + `fontdb`，或直接使用 `rustybuzz` + `swash`） | MIT/Apache-2.0 | 零 C/C++ 交叉编译负担，原生支持编程连字、CJK 宽字符回退、彩色 Emoji 与亚像素渲染；针对鸿蒙沙箱无 `fontconfig` 环境，通过 `fontdb` 显式加载随包等宽主字体 + `/system/fonts/` 系统回退字体，并经动态矩形装箱（Shelf/Guillotine）维护单张 `R8`（灰度字形）+ `RGBA8`（彩色 Emoji/Kitty 图像）Vulkan 纹理图集。 |
 | **ArkTS ↔ Native 桥接** | [`ohos-rs`](https://github.com/ohos-rs/ohos-rs)（`napi-ohos`） | MIT | 基于 `napi-rs` 的鸿蒙 Rust N-API 生态标准，零样板代码生成 `.d.ts` 类型声明；输入/控制指令走 N-API，渲染帧循环全驻留 Native 线程。 |
 | **默认交互 Shell 与基础命令** | **`mksh` / `zsh`** + **`toybox`** + **`dropbear`**（随包原生 `.so`） | ISC/0BSD/MIT | 借鉴 [`a-Shell`](https://github.com/holzschu/a-shell) 与 [BetterSH](https://atomgit.com/qq_35859034/BetterSH/blob/main/feature/bsh_main/src/main/resources/rawfile/tools/install-dsh.sh) 路线：基础命令编为随包签名 `.so` 经 `fork + dlopen` 毫秒直启，100% 原生 ARM64 速度且默认即支持完整 POSIX 管道/重定向。 |
-| **Termux 级 Linux 兼容底座** | **无文件映射补丁版 `glibc 2.39+` / `musl` + `shim` 家族 + 条件性 `elfloader` (`prctl('jit')`)** | MIT/LGPL | 保留 `glibc 2.39+` 无文件映射补丁路线（与系统 `musl` 进程隔离，支撑 Ubuntu `apt` 生态）。在鸿蒙 `exec=no(errno=13)`、`symlink=EACCES`、`/dev/ptmx=EACCES` 沙箱下，**`elfloader` + `prctl('jit')`（`route=prctl-rwx`）作为条件性加速路径**原生直跑 aarch64 ELF；无 JIT 设备自动降级 `qemu-user (TCI)`，x86_64 走 `box64`。 |
+| **Termux 级 Linux 兼容底座** | **无文件映射补丁版 `glibc 2.43` + `shim` 家族 + 条件性 `elfloader` (`prctl('jit')`)** | MIT/LGPL | 保留 `glibc 2.43`（Ubuntu 26.04.1 LTS）无文件映射补丁路线（与系统 `musl` 进程隔离，支撑 Ubuntu `apt` 生态）。在鸿蒙 `exec=no(errno=13)`、`symlink=EACCES`、`/dev/ptmx=EACCES` 沙箱下，**`elfloader` + `prctl('jit')`（`route=prctl-rwx`）作为条件性加速路径**原生直跑 aarch64 ELF；无 `prctl-rwx` 的设备不提供 QEMU 兜底，直接回退 recovery shell；x86_64 模拟器使用 rootfs 自带 glibc 原生执行（无 box64）。 |
 | **包管理与软件生态** | 内置 HTTPS **`apt`**（直连 Ubuntu Ports `main universe`）+ GitHub 托管 **`ohos-pkg`** | MIT | 抛弃单点私有源，默认开启国内 HTTPS 镜像（如清华/阿里云 `ubuntu-ports`）与 `main universe` 组件，自动求解依赖、代偿软链并隔离底层 `libc6/libstdc++6`。 |
 
 ---
@@ -92,8 +92,8 @@ StarShell/
    - 默认驱动为本地 `SoftPTY + procmgr`；无缝扩展原生 SSH/Mosh 驱动，以及未来华为下放手机端「融合开发引擎」/ KVM 后的 MicroVM `vsock` 驱动。
 2. **三层自适应执行路由（`procmgr`）**：
    - **Route A（内置 `.so`）**：命中 `mksh`/`toybox`/`dropbear`/`apt`/`python`/`node` 等命令表 → `fork() + dlopen()` 直调入口符号，零翻译、零装载延迟。
-   - **Route B（条件性加速：`elfloader` 原生直跑）**：`apt` 安装的 Ubuntu `arm64` ELF，在 `caps.jit == true`（`prctl('jit', 0)` 成功）时走条件性加速路径，由 `elfloader` + 无文件映射补丁版 `glibc 2.39+` / `musl` 匿名读入并清理 icache（`dc cvau` / `ic ivau`）后直接跳转执行，**100% 原生 ARM64 性能**。
-   - **Route C（无 JIT / 跨架构兜底）**：`caps.jit == false` 时退回 `qemu-user (TCI)`；x86_64 ELF 在有 JIT 时交 `box64`。
+   - **Route B（条件性加速：`elfloader` 原生直跑）**：`apt` 安装的 Ubuntu `arm64` ELF，在 `caps.jit == true`（`prctl('jit', 0)` 成功）时走条件性加速路径，由 `elfloader` + 无文件映射补丁版 `glibc 2.43` 匿名读入并清理 icache（`dc cvau` / `ic ivau`）后直接跳转执行，**100% 原生 ARM64 性能**。
+   - **Route C（无 JIT / 跨架构）**：`caps.jit == false` 时不再提供兜底，回退 recovery shell 并在日志明确提示；x86_64 ELF 由模拟器上 rootfs 自带 glibc 原生执行（无 qemu-user / box64）。
 3. **`apt` 生态防坑规则**：
    - 强制排除列表：`libc6 libc6-dev libgcc-s1 libstdc++6 libcrypt1 gcc-14-base`（始终使用随包打过无文件映射补丁的底层库，避免 ABI 错位崩溃）。
    - 解包软链代偿：`.so` 软链展平为副本或解析表，`bin/` 下命令软链生成薄包装脚本。
@@ -126,12 +126,12 @@ StarShell/
 
 ### Milestone 3：Termux 级 `elfloader` + `shim` + `apt` 生态闭环
 - **任务**：
-  1. 实现 `caps` 能力探测（`fork`/`exec`/`jit`）、条件性 `elfloader`、无文件映射补丁版 `glibc 2.39` / `musl` 与 `shim` 家族。
-  2. 集成原生 HTTPS `apt` 引擎（默认 `https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports`，`noble`，`main universe`）。
+  1. 实现 `caps` 能力探测（`fork`/`exec`/`jit`）、条件性 `elfloader`、无文件映射补丁版 `glibc 2.43` 与 `shim` 家族。
+  2. 集成原生 HTTPS `apt` 引擎（默认 `https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports`，`resolute`，`main universe`）。
 - **验收门禁**：
   - `apt update && apt install htop jq tmux git` 全程无报错。
-  - **有 JIT 设备**（`caps.jit == true`）：通过 `elfloader` + 补丁版 `glibc 2.39` 以原生速度（非 QEMU）正常运行上述工具。
-  - **无 JIT 设备**（`caps.jit == false`）：自动降级 `qemu-user (TCI)`，上述工具功能完整可用。
+  - **有 JIT 设备**（`caps.jit == true`）：通过 `elfloader` + 补丁版 `glibc 2.43` 以原生速度（非 QEMU）正常运行上述工具。
+  - **无 JIT 设备**（`caps.jit == false`）：不提供 QEMU 兜底，回退 recovery shell；上述工具不可用。
   - 软链密集场景（`npm install` / `pip install` / `git clone`）通过 `fs_shim` 验收测试。
 
 ### Milestone 4：前沿差异化能力（Modern Terminal Features）

@@ -1,5 +1,9 @@
 # M3 status (node/npm in the Ubuntu runtime)
 
+> 版本基线说明（2026-11-29）：本文时间线中出现的 24.04 / glibc 2.39 是当时的调试基线。当前交付基线已升级为
+> **Ubuntu 26.04.1 LTS (resolute) / glibc 2.43**：arm64 使用补丁版 `ohos-2.43-r6`，x86_64 模拟器使用
+> rootfs 自带 glibc。运行时边界见 README 与 `architecture_spec.md` 的「2026-11-28 运行时边界更新」。
+
 ## What works
 
 - `apt-get update` on the phone (Pura X) against `ports.ubuntu.com` noble/noble-updates/noble-security:
@@ -201,7 +205,7 @@ first segment maps offset 0 at vaddr 0.
 - qemu-user fallback removed (`libqemu_aarch64.so`, 7.6 MB) after confirming everyone
   supported device exposes `prctl-rwx`; exec of guest ELF now always goes through the
   in-process ELF loader. HAP: 81.0 MB -> 73.8 MB.
-- Only Ubuntu 24.04 (glibc 2.39) rootfs is supported; startup logs the guest runtime.
+- Ubuntu 26.04.1 LTS (glibc 2.43) rootfs is the current baseline; startup logs the guest runtime.
 
 ## 2026-11-28 M3 closure: V8 JIT prctl fix & npm background-script workaround
 

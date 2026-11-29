@@ -1,5 +1,8 @@
 # M2 进展：真机脚本批测 12/16 通过（2026-11-26 22:34）
 
+> 说明（2026-11-29）：本文件名为 `M1-STATUS`，但内容实际记录的是 **M2（包管理/工具链）** 进展。
+> M1（渲染闭环）状态见 `architecture_spec.md` 第 6 节与 `M2-STATUS.md`。
+
 ## 本轮修复
 - **errno 根因**：shim 把 glibc `syscall()` 的 -1 误当 -errno 取反，所有失败路径 errno 变成 EPERM(1)。修正后 `cat 不存在文件` 恢复 ENOENT，git 可正常读取 .git。
 - **假 root 的 stat 归属**：`getuid()=0` 但文件 stat uid 仍是 app uid，导致 git 报 dubious ownership。现在 stat/lstat/fstatat 在假 root 下把 st_uid/st_gid 伪装为 0，git init/add/commit/log 全部通过。
