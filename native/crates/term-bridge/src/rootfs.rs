@@ -301,7 +301,6 @@ pub fn start_rootfs_stage(archive: String, dest: String) -> bool {
             let result = extract_rootfs(Path::new(&archive), Path::new(&dest));
             if result.is_ok() {
                 materialize_x86_64_interp(&dest);
-                crate::respawn_after_stage();
             }
             let mut detail = ROOTFS_STAGE_DETAIL
                 .lock()
@@ -467,15 +466,47 @@ fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
 
     // The sandbox denies symlink(2): every archive symlink becomes a
     // `<linkpath>.starshell_sym` sidecar instead of a real link, copy or directory.
+    //
+    // The x86_64 emulator target runs the stock Ubuntu glibc (no patched gate,
+    // so ld.so's own library opens are not interposed): there, file symlinks
+    // are materialized as hardlinks/copies so ld.so can find e.g. libtinfo.so.6,
+    // while directory symlinks (merged-/usr /bin, /lib) stay sidecars resolved
+    // by the libc-level fs shim.
+    let materialize_file_links = std::fs::read_to_string(dest.join(ABI_MARKER))
+        .map(|abi| abi.trim().starts_with("x86_64"))
+        .unwrap_or(false);
     let mut sidecars = 0u64;
+    let mut materialized = 0u64;
     for (relative, target) in &symlinks {
-        if write_symlink_sidecar(&dest.join(relative), target)? {
+        let link = dest.join(relative);
+        if materialize_file_links {
+            let raw = target.trim_start_matches('/');
+            let candidate = if target.starts_with('/') {
+                rootfs_normalize(Path::new(raw))
+            } else {
+                let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+                rootfs_normalize(&parent.join(raw))
+            };
+            let source = dest.join(&candidate);
+            if source.is_file() && !link.exists() {
+                if let Some(parent) = link.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let ok = std::fs::hard_link(&source, &link).is_ok()
+                    || std::fs::copy(&source, &link).is_ok();
+                if ok {
+                    materialized += 1;
+                    continue;
+                }
+            }
+        }
+        if write_symlink_sidecar(&link, target)? {
             sidecars += 1;
         }
     }
 
     let summary = format!(
-        "files={files} dirs={dirs} symlinks={} sidecars={sidecars} hardlinks={}",
+        "files={files} dirs={dirs} symlinks={} sidecars={sidecars} materialized={materialized} hardlinks={}",
         symlinks.len(),
         hardlinks.len()
     );

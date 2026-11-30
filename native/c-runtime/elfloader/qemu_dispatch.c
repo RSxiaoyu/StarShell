@@ -13,13 +13,17 @@
 #include "elfloader.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
 #include <unistd.h>
+
+#include "../tty_state.h"
 
 /* Runs inside a posix_spawn/vfork child, so it must stay lock-free: plain
    write(2) instead of stdio (a parent thread may hold the stdio lock). */
@@ -60,6 +64,129 @@ static void starshell_log_cb(const char *msg)
     starshell_diag_parts("[starshell] ", msg, "\n", NULL);
 }
 
+static int starshell_qemu_library_load(void);
+
+/* ---- Soft-PTY ioctl emulation (QEMU global mode) --------------------------
+ *
+ * In global QEMU mode the guest talks to the socketpair-backed SoftPTY without
+ * any guest-side tty shim, so termios/window-size ioctls must be answered by
+ * the emulator.  The n_tty line discipline itself stays in procmgr, which reads
+ * the same side-channel files before forwarding input. */
+static void starshell_tty_state_load(struct starshell_tty_state *st)
+{
+    const char *path;
+    int fd;
+
+    starshell_tty_defaults(st);
+    path = getenv("STARSHELL_TTY_FILE");
+    if (!path || !*path) return;
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    {
+        struct starshell_tty_state disk;
+        ssize_t n = read(fd, &disk, sizeof(disk));
+        close(fd);
+        if (n == (ssize_t)sizeof(disk)) *st = disk;
+    }
+}
+
+static void starshell_tty_state_store(const struct starshell_tty_state *st)
+{
+    const char *path = getenv("STARSHELL_TTY_FILE");
+    int fd;
+
+    if (!path || !*path) return;
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    (void)write(fd, st, sizeof(*st));
+    close(fd);
+}
+
+/* Linux kernel termios c_cc indices (the ABI struct uses kernel layout). */
+#define SS_VINTR 0
+#define SS_VQUIT 1
+#define SS_VERASE 2
+#define SS_VKILL 3
+#define SS_VEOF 4
+#define SS_VTIME 5
+#define SS_VMIN 6
+#define SS_VSUSP 10
+
+static int starshell_tty_ioctl(int fd, unsigned long request, void *arg)
+{
+    (void)fd;
+    if (!arg) return -1;
+    switch (request) {
+    case 0x5401: { /* TCGETS */
+        struct starshell_tty_state st;
+        struct starshell_tty_termios *t = arg;
+        memset(t, 0, sizeof(*t));
+        starshell_tty_state_load(&st);
+        if (st.flags & STARSHELL_TTY_ICRNL) t->c_iflag |= ICRNL;
+        t->c_oflag = OPOST | ONLCR;
+        t->c_cflag = B38400 | CS8 | CREAD | HUPCL;
+        t->c_lflag = IEXTEN;
+        if (st.flags & STARSHELL_TTY_ICANON) t->c_lflag |= ICANON | ECHOE | ECHOK;
+        if (st.flags & STARSHELL_TTY_ECHO) t->c_lflag |= ECHO | ECHOCTL;
+        if (st.flags & STARSHELL_TTY_ISIG) t->c_lflag |= ISIG;
+        t->c_cc[SS_VINTR] = st.cc[2];
+        t->c_cc[SS_VQUIT] = st.cc[3];
+        t->c_cc[SS_VERASE] = st.cc[0];
+        t->c_cc[SS_VKILL] = st.cc[5];
+        t->c_cc[SS_VEOF] = st.cc[1];
+        t->c_cc[SS_VMIN] = 1;
+        t->c_cc[SS_VTIME] = 0;
+        t->c_cc[SS_VSUSP] = st.cc[4];
+        return 0;
+    }
+    case 0x5402: /* TCSETS */
+    case 0x5403: /* TCSETSW */
+    case 0x5404: /* TCSETSF */
+    {
+        const struct starshell_tty_termios *t = arg;
+        struct starshell_tty_state st;
+
+        starshell_tty_defaults(&st);
+        st.flags = 0;
+        if (t->c_lflag & ICANON) st.flags |= STARSHELL_TTY_ICANON;
+        if (t->c_lflag & ECHO) st.flags |= STARSHELL_TTY_ECHO;
+        if (t->c_lflag & ISIG) st.flags |= STARSHELL_TTY_ISIG;
+        if (t->c_iflag & ICRNL) st.flags |= STARSHELL_TTY_ICRNL;
+        st.cc[0] = t->c_cc[SS_VERASE];
+        st.cc[1] = t->c_cc[SS_VEOF];
+        st.cc[2] = t->c_cc[SS_VINTR];
+        st.cc[3] = t->c_cc[SS_VQUIT];
+        st.cc[4] = t->c_cc[SS_VSUSP];
+        st.cc[5] = t->c_cc[SS_VKILL];
+        starshell_tty_state_store(&st);
+        return 0;
+    }
+    case 0x5413: { /* TIOCGWINSZ */
+        struct starshell_tty_winsize *ws = arg;
+        const char *path = getenv("STARSHELL_WINSIZE_FILE");
+        int fd;
+
+        memset(ws, 0, sizeof(*ws));
+        if (!path || !*path) return -1;
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return -1;
+        {
+            unsigned short dims[2] = {0, 0};
+            ssize_t n = read(fd, dims, sizeof(dims));
+            close(fd);
+            if (n != (ssize_t)sizeof(dims)) return -1;
+            ws->ws_col = dims[0];
+            ws->ws_row = dims[1];
+        }
+        return 0;
+    }
+    case 0x540B: /* TCFLSH */
+        return 0;
+    default:
+        return -1;
+    }
+}
+
 static int starshell_host_exec_native(const char *guest_path,
                                       char *const argv[],
                                       char *const envp[])
@@ -89,6 +216,36 @@ static int starshell_host_run_static(const starshell_host_ops *self,
         return -ENOSYS;
     }
     already_invoked = 1;
+    if (starshell_qemu_library_load() != 0) {
+        return -ENOENT;
+    }
+    return g_qemu_entry(guest_path, argv, envp, &self->qemu_ops);
+}
+
+/* ---- Global QEMU mode (no JIT / no native loader) ----------------------- */
+
+static int starshell_qemu_library_load(void);
+
+static starshell_qemu_host_ops g_global_ops;
+
+int starshell_qemu_global_dispatch(const char *guest_path, int argc,
+                                   char *const argv[], char *const envp[])
+{
+    (void)argc;
+    if (starshell_qemu_library_load() != 0) {
+        return -ENOENT;
+    }
+    g_global_ops.exec_native = NULL;
+    g_global_ops.log = starshell_log_cb;
+    g_global_ops.tty_ioctl = starshell_tty_ioctl;
+    return g_qemu_entry(guest_path, argv, envp, &g_global_ops);
+}
+
+static int starshell_qemu_library_load(void)
+{
+    if (g_qemu_entry) {
+        return 0;
+    }
     if (!g_qemu_handle) {
         g_qemu_handle = dlopen(STARSHELL_QEMU_LIB, RTLD_NOW | RTLD_LOCAL);
         if (!g_qemu_handle) {
@@ -109,7 +266,7 @@ static int starshell_host_run_static(const starshell_host_ops *self,
             return -ENOENT;
         }
     }
-    return g_qemu_entry(guest_path, argv, envp, &self->qemu_ops);
+    return 0;
 }
 
 static unsigned long starshell_read_tp(void)
@@ -136,6 +293,7 @@ void starshell_host_ops_publish(void)
     g_host_ops.run_static = starshell_host_run_static;
     g_host_ops.qemu_ops.exec_native = starshell_host_exec_native;
     g_host_ops.qemu_ops.log = starshell_log_cb;
+    g_host_ops.qemu_ops.tty_ioctl = starshell_tty_ioctl;
     snprintf(value, sizeof(value), "%p", (void *)&g_host_ops);
     setenv(STARSHELL_HOST_OPS_ENV, value, 1);
 }

@@ -14,12 +14,22 @@ $libs = Join-Path $root "entry\libs"
 $x86 = Join-Path $libs "x86_64"
 # Park outside entry/libs: hvigor treats every subdirectory of libs as an ABI.
 $parked = Join-Path $root "entry\libs-x86_64-parked"
+# The arm64 release package must not carry the emulator rootfs (~35 MB).
+$x86Rootfs = Join-Path $root "entry\src\main\resources\rawfile\rootfs-x86_64"
+# Park outside resources/: hvigor treats every subdirectory there as a qualifier.
+$parkedRootfs = Join-Path $root "entry\rawfile-x86_64-parked"
 $restored = $false
+$restoredRootfs = $false
 try {
     if (Test-Path $x86) {
         if (Test-Path $parked) { Remove-Item -Recurse -Force $parked }
         Move-Item $x86 $parked
         Write-Host "==> parked x86_64 libs for release packaging" -ForegroundColor Yellow
+    }
+    if (Test-Path $x86Rootfs) {
+        if (Test-Path $parkedRootfs) { Remove-Item -Recurse -Force $parkedRootfs }
+        Move-Item $x86Rootfs $parkedRootfs
+        Write-Host "==> parked x86_64 rootfs for release packaging" -ForegroundColor Yellow
     }
     Write-Host "==> clean + assemble release HAP" -ForegroundColor Cyan
     & devecocli build clean
@@ -31,9 +41,13 @@ finally {
         Move-Item $parked $x86
         $restored = $true
     }
+    if ((Test-Path $parkedRootfs) -and -not (Test-Path $x86Rootfs)) {
+        Move-Item $parkedRootfs $x86Rootfs
+        $restoredRootfs = $true
+    }
 }
 
 $hap = Join-Path $root "entry\build\default\outputs\default\entry-default-signed.hap"
 if (-not (Test-Path $hap)) { throw "signed HAP not found: $hap" }
 $size = [math]::Round((Get-Item $hap).Length / 1MB, 2)
-Write-Host ("==> release HAP: {0} ({1} MiB, x86_64 libs {2})" -f $hap, $size, $(if ($restored) { "excluded" } else { "included" })) -ForegroundColor Green
+Write-Host ("==> release HAP: {0} ({1} MiB, x86_64 libs {2}, x86_64 rootfs {3})" -f $hap, $size, $(if ($restored) { "excluded" } else { "included" }), $(if ($restoredRootfs) { "excluded" } else { "included" })) -ForegroundColor Green

@@ -15,22 +15,14 @@ typedef struct starshell_session starshell_session_t;
 void starshell_set_files_dir(const char *files_dir);
 
 /**
- * Spawns an interactive terminal session backed by a SoftPTY socketpair.
- * Child calls setsid(), attaches stdin/stdout/stderr to the slave fd,
- * sets TERM=xterm-256color, LINES/COLUMNS, and invokes `symbol_name(argc, argv)`.
- */
-starshell_session_t *starshell_session_spawn(const char *so_path,
-                                             const char *symbol_name,
-                                             const char *const *argv,
-                                             uint16_t cols,
-                                             uint16_t rows);
-
-/**
  * Spawns an interactive terminal session that runs a real guest ELF binary
- * (e.g. the staged Ubuntu `/usr/bin/bash`) through the STARShell elfloader
- * with the patched glibc + `libfs_shim_glibc.so`. Same SoftPTY/env setup as
- * `starshell_session_spawn`, minus the recovery-only applet dispatch.
+ * (e.g. the staged Ubuntu `/usr/bin/bash`).  With jit/prctl-rwx the elfloader
+ * runs it natively; without it the whole guest runs under the TCI emulator
+ * with no glibc-ohos injection.  Same SoftPTY/env setup either way.
  */
+/** 1 when guest programs must run under the global QEMU TCI fallback. */
+int starshell_qemu_global_mode(void);
+
 starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
                                                  const char *const *argv,
                                                  uint16_t cols,

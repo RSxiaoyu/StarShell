@@ -330,7 +330,103 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  
  /* For the 64-bit guest on 32-bit host case we must emulate
   * getdents using getdents64, because otherwise the host
-@@ -7719,8 +7783,10 @@
+@@ -5652,11 +5716,19 @@
+     { 0, 0, },
+ };
+ 
++/* StarShell soft-PTY ioctl emulation (implemented after the termios thunk
++ * tables below). */
++static bool starshell_soft_tty_ioctl(int fd, int cmd, abi_long arg);
++
+ /* ??? Implement proper locking for ioctls.  */
+ /* do_ioctl() Must return target values and target errnos. */
+ static abi_long do_ioctl(int fd, int cmd, abi_long arg)
+ {
+     const IOCTLEntry *ie;
++
++    if (starshell_soft_tty_ioctl(fd, cmd, arg)) {
++        return 0;
++    }
+     const argtype *arg_type;
+     abi_long ret;
+     uint8_t buf_temp[MAX_STRUCT_SIZE];
+@@ -5919,6 +5991,75 @@
+     .print = print_termios,
+ };
+ 
++/* StarShell soft-PTY: the session terminal is a socketpair, so host ioctl()
++ * cannot describe it.  procmgr keeps the n_tty line discipline; the emulator
++ * only translates target termios/winsize structs and forwards them through the
++ * host ops.  Guest and host structs are converted with qemu's own thunk
++ * tables, so this stays correct for every target layout. */
++static bool starshell_soft_tty_ioctl(int fd, int cmd, abi_long arg)
++{
++    const starshell_qemu_host_ops *ops = starshell_host_ops;
++    struct starshell_tty_termios hterm;
++    struct starshell_tty_winsize hwin;
++    struct target_termios tterm;
++    struct target_winsize twin;
++    void *guest;
++
++    if (!ops || !ops->tty_ioctl || fd < 0 || fd > 2 || arg == 0) {
++        return false;
++    }
++
++    switch (cmd) {
++    case TARGET_TCGETS:
++        memset(&hterm, 0, sizeof(hterm));
++        if (ops->tty_ioctl(fd, TARGET_TCGETS, &hterm) != 0) {
++            return false;
++        }
++        host_to_target_termios(&tterm, &hterm);
++        guest = lock_user(VERIFY_WRITE, arg, sizeof(tterm), 0);
++        if (!guest) {
++            return false;
++        }
++        memcpy(guest, &tterm, sizeof(tterm));
++        unlock_user(guest, arg, sizeof(tterm));
++        return true;
++    case TARGET_TCSETS:
++    case TARGET_TCSETSW:
++    case TARGET_TCSETSF:
++        guest = lock_user(VERIFY_READ, arg, sizeof(tterm), 1);
++        if (!guest) {
++            return false;
++        }
++        memcpy(&tterm, guest, sizeof(tterm));
++        unlock_user(guest, arg, 0);
++        memset(&hterm, 0, sizeof(hterm));
++        target_to_host_termios(&hterm, &tterm);
++        ops->tty_ioctl(fd, TARGET_TCSETS, &hterm);
++        return true;
++    case TARGET_TIOCGWINSZ:
++        memset(&hwin, 0, sizeof(hwin));
++        if (ops->tty_ioctl(fd, TARGET_TIOCGWINSZ, &hwin) != 0) {
++            return false;
++        }
++        memset(&twin, 0, sizeof(twin));
++        twin.ws_row = hwin.ws_row;
++        twin.ws_col = hwin.ws_col;
++        twin.ws_xpixel = hwin.ws_xpixel;
++        twin.ws_ypixel = hwin.ws_ypixel;
++        guest = lock_user(VERIFY_WRITE, arg, sizeof(twin), 0);
++        if (!guest) {
++            return false;
++        }
++        memcpy(guest, &twin, sizeof(twin));
++        unlock_user(guest, arg, sizeof(twin));
++        return true;
++    case TARGET_TCFLSH:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ /* If the host does not provide these bits, they may be safely discarded. */
+ #ifndef MAP_SYNC
+ #define MAP_SYNC 0
+@@ -7719,8 +7860,10 @@
  #endif
          __put_user(host_st->st_mode, &target_st->st_mode);
          __put_user(host_st->st_nlink, &target_st->st_nlink);
@@ -343,7 +439,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          __put_user(host_st->st_rdev, &target_st->st_rdev);
          __put_user(host_st->st_size, &target_st->st_size);
          __put_user(host_st->st_blksize, &target_st->st_blksize);
-@@ -7753,8 +7819,10 @@
+@@ -7753,8 +7896,10 @@
  #endif
          __put_user(host_st->st_mode, &target_st->st_mode);
          __put_user(host_st->st_nlink, &target_st->st_nlink);
@@ -356,7 +452,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          __put_user(host_st->st_rdev, &target_st->st_rdev);
          /* XXX: better use of kernel struct */
          __put_user(host_st->st_size, &target_st->st_size);
-@@ -7790,8 +7858,10 @@
+@@ -7790,8 +7935,10 @@
      __put_user(host_stx->stx_blksize, &target_stx->stx_blksize);
      __put_user(host_stx->stx_attributes, &target_stx->stx_attributes);
      __put_user(host_stx->stx_nlink, &target_stx->stx_nlink);
@@ -369,7 +465,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      __put_user(host_stx->stx_mode, &target_stx->stx_mode);
      __put_user(host_stx->stx_ino, &target_stx->stx_ino);
      __put_user(host_stx->stx_size, &target_stx->stx_size);
-@@ -8285,7 +8355,9 @@
+@@ -8285,7 +8432,9 @@
      for (i = 0; i < 44; i++) {
          if (i == 0) {
              /* pid */
@@ -380,7 +476,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          } else if (i == 1) {
              /* app name */
              gchar *bin = g_strrstr(ts->bprm->argv[0], "/");
-@@ -8296,7 +8368,9 @@
+@@ -8296,7 +8445,9 @@
              g_string_assign(buf, "R "); /* we are running right now */
          } else if (i == 3) {
              /* ppid */
@@ -391,7 +487,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          } else if (i == 4) {
              /* pgid */
              g_string_printf(buf, FMT_pid " ", getpgrp());
-@@ -8367,7 +8441,9 @@
+@@ -8367,7 +8518,9 @@
              filename += strlen("self/");
          } else if (*filename >= '1' && *filename <= '9') {
              char myself[80];
@@ -402,7 +498,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              if (!strncmp(filename, myself, strlen(myself))) {
                  filename += strlen(myself);
              } else {
-@@ -8569,7 +8645,29 @@
+@@ -8569,7 +8722,29 @@
      }
  
      char reloc[PATH_MAX];
@@ -433,7 +529,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  
      if (safe) {
          return safe_openat(dirfd, reloc, flags, mode);
-@@ -8614,9 +8712,36 @@
+@@ -8614,9 +8789,36 @@
      } else {
          char reloc[PATH_MAX];
          //  TODO: support how.resolve
@@ -473,7 +569,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      }
  
      fd_trans_unregister(ret);
-@@ -8624,8 +8749,220 @@
+@@ -8624,8 +8826,220 @@
      return ret;
  }
  
@@ -694,7 +790,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      ssize_t ret;
  
      if (!pathname || !buf) {
-@@ -8649,6 +8986,10 @@
+@@ -8649,6 +9063,10 @@
          ret = MIN(strlen(user), bufsiz);
          /* We cannot NUL terminate the string. */
          memcpy(buf, user, ret);
@@ -705,7 +801,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      } else {
          char reloc[PATH_MAX];
          ret = get_errno(readlink(relocate_path_at(AT_FDCWD, pathname, reloc, false), buf, bufsiz));
-@@ -8667,6 +9008,232 @@
+@@ -8667,6 +9085,237 @@
      return ret;
  }
  
@@ -867,7 +963,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +    starshell_close_cloexec_fds();
 +    exec_path = g_strdup(host_path);
 +    target_set_brk(info->brk);
-+    starshell_reset_signals();
++    starshell_signal_reset_after_exec();
 +    target_cpu_copy_regs(cpu_env(thread_cpu), &regs);
 +    siglongjmp(starshell_exec_jmp, 1);
 +    return 0;
@@ -887,7 +983,12 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +    }
 +    dynamic = starshell_elf_is_dynamic(fd);
 +    close(fd);
-+    if (dynamic) {
++    /*
++     * Global QEMU mode supplies no native loader (exec_native == NULL): every
++     * image, dynamically linked or not, is replaced in-process by qemu's own
++     * loader_exec() so execve() keeps normal qemu-user semantics.
++     */
++    if (dynamic && starshell_host_ops && starshell_host_ops->exec_native) {
 +        ret = starshell_exec_handoff(host_path, argp, envp);
 +    } else {
 +        ret = starshell_exec_static_image(host_path, argp, envp);
@@ -938,7 +1039,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  static int execve_elf(const char *program, const char **argv, const char* const *envp)
  {
      const char* qemu = get_qemu_abs_path();
-@@ -8763,8 +9330,22 @@
+@@ -8763,8 +9412,22 @@
      }
  
      if (is_elf(buff)) {
@@ -961,7 +1062,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          return execve_shebang(p, argp, envp);
      } else {
          errno = ENOEXEC;
-@@ -8857,15 +9438,19 @@
+@@ -8857,15 +9520,19 @@
      if (is_proc_myself(p, "exe")) {
          exe = exec_path;
      }
@@ -983,7 +1084,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      }
      ret = get_errno(ret);
  
-@@ -9089,6 +9674,9 @@
+@@ -9089,6 +9756,9 @@
          return hlen;
      }
  
@@ -993,7 +1094,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      tdirp = lock_user(VERIFY_WRITE, arg2, count, 0);
      if (!tdirp) {
          return -TARGET_EFAULT;
-@@ -9576,6 +10164,24 @@
+@@ -9576,6 +10246,24 @@
  #if defined(__NR_close_range) && defined(TARGET_NR_close_range)
      case TARGET_NR_close_range:
          ret = get_errno(sys_close_range(arg1, arg2, arg3));
@@ -1018,7 +1119,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          if (ret == 0 && !(arg3 & CLOSE_RANGE_CLOEXEC)) {
              abi_long fd, maxfd;
              maxfd = MIN(arg2, target_fd_max);
-@@ -9657,6 +10263,7 @@
+@@ -9657,6 +10345,7 @@
      case TARGET_NR_linkat:
          {
              void * p2 = NULL;
@@ -1026,7 +1127,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              if (!arg2 || !arg4)
                  return -TARGET_EFAULT;
              p  = lock_user_string(arg2);
-@@ -9747,7 +10354,7 @@
+@@ -9747,7 +10436,7 @@
      case TARGET_NR_unlink:
          if (!(p = lock_user_string(arg1)))
              return -TARGET_EFAULT;
@@ -1035,7 +1136,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg1, 0);
          return ret;
  #endif
-@@ -9755,7 +10362,7 @@
+@@ -9755,7 +10444,7 @@
      case TARGET_NR_unlinkat:
          if (!(p = lock_user_string(arg2)))
              return -TARGET_EFAULT;
@@ -1044,7 +1145,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg2, 0);
          return ret;
  #endif
-@@ -9822,7 +10429,7 @@
+@@ -9822,7 +10511,7 @@
  #endif
  #ifdef TARGET_NR_getpid
      case TARGET_NR_getpid:
@@ -1053,7 +1154,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #endif
      case TARGET_NR_mount:
          {
-@@ -10053,7 +10660,7 @@
+@@ -10053,7 +10742,7 @@
          if (!(p = lock_user_string(arg2))) {
              return -TARGET_EFAULT;
          }
@@ -1062,7 +1163,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg2, 0);
          return ret;
  #endif
-@@ -10062,9 +10669,7 @@
+@@ -10062,9 +10751,7 @@
          if (!(p = lock_user_string(arg2))) {
              return -TARGET_EFAULT;
          }
@@ -1073,7 +1174,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg2, 0);
          return ret;
  #endif
-@@ -10090,7 +10695,7 @@
+@@ -10090,7 +10777,7 @@
              if (!p || !p2)
                  ret = -TARGET_EFAULT;
              else
@@ -1082,7 +1183,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              unlock_user(p2, arg2, 0);
              unlock_user(p, arg1, 0);
          }
-@@ -10100,6 +10705,7 @@
+@@ -10100,6 +10787,7 @@
      case TARGET_NR_renameat:
          {
              void *p2;
@@ -1090,7 +1191,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              p  = lock_user_string(arg2);
              p2 = lock_user_string(arg4);
              if (!p || !p2) {
-@@ -10107,7 +10713,14 @@
+@@ -10107,7 +10795,14 @@
              } else {
                  relocate_path_at(arg1, p, reloc, false);
                  relocate_path_at(arg3, p2, reloc2, false);
@@ -1106,7 +1207,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                      errno = EACCES;
                      ret = get_errno(-1);
                  } else {
-@@ -10161,10 +10774,7 @@
+@@ -10161,10 +10856,7 @@
              if (!p || !p2) {
                  ret = -TARGET_EFAULT;
              } else {
@@ -1118,7 +1219,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              }
              unlock_user(p2, arg4, 0);
              unlock_user(p, arg2, 0);
-@@ -10175,20 +10785,16 @@
+@@ -10175,20 +10867,16 @@
      case TARGET_NR_mkdir:
          if (!(p = lock_user_string(arg1)))
              return -TARGET_EFAULT;
@@ -1141,7 +1242,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              unlock_user(p, arg2, 0);
              return ret;
          }
-@@ -10197,7 +10803,7 @@
+@@ -10197,7 +10885,7 @@
      case TARGET_NR_rmdir:
          if (!(p = lock_user_string(arg1)))
              return -TARGET_EFAULT;
@@ -1150,7 +1251,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg1, 0);
          return ret;
  #endif
-@@ -10266,6 +10872,11 @@
+@@ -10266,6 +10954,11 @@
      case TARGET_NR_setpgid:
          return get_errno(setpgid(arg1, arg2));
      case TARGET_NR_umask:
@@ -1162,7 +1263,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          return get_errno(umask(arg1));
      case TARGET_NR_chroot:
          if (!(p = lock_user_string(arg1)))
-@@ -10299,7 +10910,8 @@
+@@ -10299,7 +10992,8 @@
  #endif
  #ifdef TARGET_NR_getppid /* not on alpha */
      case TARGET_NR_getppid:
@@ -1172,7 +1273,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #endif
  #ifdef TARGET_NR_getpgrp
      case TARGET_NR_getpgrp:
-@@ -10870,15 +11482,12 @@
+@@ -10870,15 +11564,12 @@
      case TARGET_NR_symlink:
          {
              void *p2;
@@ -1189,7 +1290,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              unlock_user(p2, arg2, 0);
              unlock_user(p, arg1, 0);
          }
-@@ -10888,15 +11497,12 @@
+@@ -10888,15 +11579,12 @@
      case TARGET_NR_symlinkat:
          {
              void *p2;
@@ -1206,7 +1307,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              unlock_user(p2, arg3, 0);
              unlock_user(p, arg1, 0);
          }
-@@ -10918,6 +11524,7 @@
+@@ -10918,6 +11606,7 @@
      case TARGET_NR_readlinkat:
          {
              void *p2;
@@ -1214,7 +1315,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              p  = lock_user_string(arg2);
              p2 = lock_user(VERIFY_WRITE, arg3, arg4, 0);
              if (!p || !p2) {
-@@ -10935,6 +11542,10 @@
+@@ -10935,6 +11624,10 @@
                  ret = MIN(strlen(user), arg4);
                  /* We cannot NUL terminate the string. */
                  memcpy(p2, user, ret);
@@ -1225,7 +1326,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              } else {
                  ret = get_errno(readlinkat(arg1, relocate_path_at(arg1, p, reloc, false), p2, arg4));
                  if (ret > 0) {
-@@ -11076,6 +11687,11 @@
+@@ -11076,6 +11769,11 @@
          if (!(p = lock_user_string(arg2))) {
              return -TARGET_EFAULT;
          }
@@ -1237,7 +1338,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          ret = get_errno(safe_fchmodat2(arg1, relocate_path_at(arg1, p, reloc,
                                                               !(arg4 & AT_SYMLINK_NOFOLLOW)),
                                         arg3, arg4));
-@@ -11360,7 +11976,12 @@
+@@ -11360,7 +12058,12 @@
          if (!(p = lock_user_string(arg1))) {
              return -TARGET_EFAULT;
          }
@@ -1251,7 +1352,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg1, 0);
          goto do_stat;
  #endif
-@@ -12233,7 +12854,12 @@
+@@ -12233,7 +12936,12 @@
          if (!(p = lock_user_string(arg1))) {
              return -TARGET_EFAULT;
          }
@@ -1265,7 +1366,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg1, 0);
          if (!is_error(ret))
              ret = host_to_target_stat64(cpu_env, arg2, &st);
-@@ -12256,6 +12882,12 @@
+@@ -12256,6 +12964,12 @@
          if (!(p = lock_user_string(arg2))) {
              return -TARGET_EFAULT;
          }
@@ -1278,7 +1379,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          ret = get_errno(fstatat(arg1, relocate_path_at(arg1, p, reloc, !(arg4 & AT_SYMLINK_NOFOLLOW)), &st, arg4));
          unlock_user(p, arg2, 0);
          if (!is_error(ret))
-@@ -12273,6 +12905,24 @@
+@@ -12273,6 +12987,24 @@
              if (p == NULL) {
                  return -TARGET_EFAULT;
              }
@@ -1303,7 +1404,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #if defined(__NR_statx)
              {
                  /*
-@@ -12291,7 +12941,7 @@
+@@ -12291,7 +13023,7 @@
                      }
                  }
  
@@ -1312,7 +1413,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                      unlock_user(p, arg2, 0);
                      return ret;
                  }
-@@ -12307,6 +12957,7 @@
+@@ -12307,6 +13039,7 @@
                      return -TARGET_EFAULT;
                  }
                  memset(target_stx, 0, sizeof(*target_stx));
@@ -1320,7 +1421,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                  __put_user(major(st.st_dev), &target_stx->stx_dev_major);
                  __put_user(minor(st.st_dev), &target_stx->stx_dev_minor);
                  __put_user(st.st_ino, &target_stx->stx_ino);
-@@ -13434,7 +14085,17 @@
+@@ -13434,7 +14167,17 @@
                  if (!(p = lock_user_string(arg2))) {
                      return -TARGET_EFAULT;
                  }
@@ -1339,7 +1440,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                  unlock_user(p, arg2, 0);
              }
          }
-@@ -13463,7 +14124,17 @@
+@@ -13463,7 +14206,17 @@
                  if (!p) {
                      return -TARGET_EFAULT;
                  }
@@ -1358,11 +1459,56 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                  unlock_user(p, arg2, 0);
              }
          }
+diff --git a/linux-user/signal.c b/linux-user/signal.c
+--- a/linux-user/signal.c
++++ b/linux-user/signal.c
+@@ -670,6 +670,28 @@
+     trace_signal_table_init(count);
+ }
+ 
++/* StarShell: reset guest signal state after an in-process execve() image
++ * replacement.  The host rt-signal mapping is process-global and already
++ * installed; re-running signal_table_init() there cannot allocate the
++ * reserved rt signals again, so only the guest-visible state is cleared. */
++void starshell_signal_reset_after_exec(void)
++{
++    TaskState *ts = get_task_state(thread_cpu);
++    int i;
++
++    memset(sigact_table, 0, sizeof(sigact_table));
++    for (i = 0; i < TARGET_NSIG; i++) {
++        sigact_table[i]._sa_handler = TARGET_SIG_DFL;
++    }
++    memset(ts->sigtab, 0, sizeof(ts->sigtab));
++    memset(&ts->sync_signal, 0, sizeof(ts->sync_signal));
++    sigemptyset(&ts->signal_mask);
++    sigemptyset(&ts->sigsuspend_mask);
++    ts->in_sigsuspend = 0;
++    ts->signal_pending = 0;
++    memset(&ts->sigaltstack_used, 0, sizeof(ts->sigaltstack_used));
++}
++
+ void signal_init(const char *rtsig_map)
+ {
+     TaskState *ts = get_task_state(thread_cpu);
+diff --git a/linux-user/signal-common.h b/linux-user/signal-common.h
+--- a/linux-user/signal-common.h
++++ b/linux-user/signal-common.h
+@@ -57,6 +57,9 @@
+ 
+ void process_pending_signals(CPUArchState *cpu_env);
+ void signal_init(const char *rtsig_map);
++
++/* StarShell: guest-signal reset after in-process execve (no host re-init). */
++void starshell_signal_reset_after_exec(void);
+ void queue_signal(CPUArchState *env, int sig, int si_type,
+                   target_siginfo_t *info);
+ void host_to_target_siginfo(target_siginfo_t *tinfo, const siginfo_t *info);
 diff --git a/linux-user/starshell_host.h b/linux-user/starshell_host.h
 new file mode 100644
 --- /dev/null
 +++ b/linux-user/starshell_host.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,69 @@
 +/*
 + * StarShell QEMU user-mode host ABI.
 + *
@@ -1378,6 +1524,25 @@ new file mode 100644
 +#define LINUX_USER_STARSHELL_HOST_H
 +
 +#include <setjmp.h>
++#include <stdint.h>
++
++/* Kernel termios layout (linux/termios.h, NCCS == 19), matching the host
++ * termios that qemu's target_to_host_termios() produces. */
++struct starshell_tty_termios {
++    uint32_t c_iflag;
++    uint32_t c_oflag;
++    uint32_t c_cflag;
++    uint32_t c_lflag;
++    uint8_t c_line;
++    uint8_t c_cc[19];
++};
++
++struct starshell_tty_winsize {
++    uint16_t ws_row;
++    uint16_t ws_col;
++    uint16_t ws_xpixel;
++    uint16_t ws_ypixel;
++};
 +
 +typedef struct starshell_qemu_host_ops {
 +    /* Load and run a dynamically linked guest ELF natively.  Returns a
@@ -1386,6 +1551,8 @@ new file mode 100644
 +                       char *const envp[]);
 +    /* Diagnostic logging into the StarShell session log. */
 +    void (*log)(const char *msg);
++    /* Soft-PTY termios/window-size ioctl emulation (0 when handled). */
++    int (*tty_ioctl)(int fd, unsigned long request, void *arg);
 +} starshell_qemu_host_ops;
 +
 +/* Exported entry point of libqemu_aarch64.so. */

@@ -25,6 +25,7 @@
 #include "../elfloader/elfloader.h"
 #include "../elfloader/qemu_host.h"
 #include "../tty_state.h"
+#include "caps.h"
 
 #include <limits.h>
 #include <poll.h>
@@ -195,6 +196,32 @@ static void session_child_setup(int master_fd, int event_fd, uint16_t cols, uint
     install_guest_seccomp();
 }
 
+/* Global QEMU mode: no jit/prctl-rwx available (or forced for testing).
+   Cached because the capability probe forks and runs a child. */
+int starshell_qemu_global_mode(void) {
+    static int mode = -1;
+    if (mode >= 0) {
+        return mode;
+    }
+    {
+        const char *force = getenv("STARSHELL_FORCE_QEMU");
+        if (force && *force && force[0] != '0') {
+            mode = 1;
+            return mode;
+        }
+    }
+#if defined(__aarch64__)
+    {
+        starshell_caps_t caps = starshell_probe_caps();
+        mode = caps.can_jit_rwx ? 0 : 1;
+    }
+#else
+    /* The x86_64 emulator allows file-backed exec and has no libqemu build. */
+    mode = 0;
+#endif
+    return mode;
+}
+
 /* Creates the shared winsize side-channel file consumed by the TTY shim's TIOCGWINSZ. */
 static void make_winsize_file(const char *files_dir, char *out, size_t cap, uint16_t cols, uint16_t rows) {
     static unsigned int ws_seq = 0;
@@ -242,77 +269,6 @@ static starshell_session_t *session_parent_adopt(int master_fd, int event_fd, pi
     return sess;
 }
 
-starshell_session_t *starshell_session_spawn(const char *so_path,
-                                             const char *symbol_name,
-                                             const char *const *argv,
-                                             uint16_t cols,
-                                             uint16_t rows) {
-    const char *files_dir = starshell_files_dir();
-    const char *sysroot_dir = starshell_sysroot_dir();
-    if (!so_path || !symbol_name || !files_dir || !sysroot_dir) {
-        return NULL;
-    }
-
-    int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
-        return NULL;
-    }
-    int ev[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ev) != 0) {
-        close(sv[0]);
-        close(sv[1]);
-        return NULL;
-    }
-
-    char ws_file[PATH_MAX];
-    make_winsize_file(files_dir, ws_file, sizeof(ws_file), cols, rows);
-
-    int argc = 0;
-    if (argv) {
-        while (argv[argc]) {
-            argc++;
-        }
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(sv[0]);
-        close(sv[1]);
-        close(ev[0]);
-        close(ev[1]);
-        return NULL;
-    }
-
-    if (pid == 0) {
-        close(sv[0]);
-        close(ev[0]);
-        session_child_setup(sv[1], ev[1], cols, rows, ws_file, sysroot_dir);
-        setenv("STARSHELL_RECOVERY", "1", 1);
-
-        void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
-        if (!handle) {
-            dprintf(STDERR_FILENO, "starshell: dlopen(%s) failed: %s\r\n", so_path, dlerror());
-            _exit(121);
-        }
-
-        dlerror();
-        starshell_entry_fn entry = (starshell_entry_fn)dlsym(handle, symbol_name);
-        if (!entry) {
-            dprintf(STDERR_FILENO, "starshell: dlsym(%s) failed: %s\r\n", symbol_name, dlerror());
-            _exit(122);
-        }
-
-        char *default_argv[] = {(char *)symbol_name, NULL};
-        int rc = entry(argc > 0 ? argc : 1, argc > 0 ? (char **)argv : default_argv);
-        fflush(NULL);
-        _exit(rc);
-    }
-
-    close(sv[1]);
-    close(ev[1]);
-    return session_parent_adopt(sv[0], ev[0], pid, cols, rows, ws_file);
-}
-
 starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
                                                  const char *const *argv,
                                                  uint16_t cols,
@@ -357,6 +313,29 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         close(sv[0]);
         close(ev[0]);
         session_child_setup(sv[1], ev[1], cols, rows, ws_file, sysroot_dir);
+        if (starshell_qemu_global_mode()) {
+            /* No jit/prctl-rwx: run the whole guest under the TCI emulator.
+               No glibc-ohos / LD_PRELOAD injection -- Ubuntu's own ld.so and
+               libc run inside qemu, and execve images stay in-process. */
+            char guest_path[PATH_MAX];
+            size_t root_len = strlen(sysroot_dir);
+            if (strncmp(elf_path, sysroot_dir, root_len) == 0 &&
+                elf_path[root_len] == '/') {
+                snprintf(guest_path, sizeof(guest_path), "%s", elf_path + root_len);
+            } else {
+                snprintf(guest_path, sizeof(guest_path), "%s", elf_path);
+            }
+            setenv("NODE_OPTIONS", "--jitless", 1);
+            {
+                extern char **environ;
+                int rc = starshell_qemu_global_dispatch(
+                    guest_path, argc, (char *const *)argv, environ);
+                dprintf(STDERR_FILENO,
+                        "starshell: qemu global(%s) failed: rc=%d\r\n",
+                        guest_path, rc);
+            }
+            _exit(126);
+        }
         /* Guest rootfs binaries load through the isolated patched glibc + fs shim. */
         char glibc_dir[PATH_MAX];
         char ld_path[PATH_MAX * 4];

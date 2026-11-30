@@ -158,10 +158,6 @@ pub struct TabSession {
     pub vt: VtTerminal,
     pub driver: Option<Box<dyn SessionDriver>>,
     pub dead: bool,
-    /// True when this is the bundled recovery shell rather than the rootfs bash.
-    pub is_recovery: bool,
-    /// Set on the first user keystroke: only a pristine recovery session may be upgraded.
-    pub user_input_seen: bool,
 }
 
 pub struct AppState {

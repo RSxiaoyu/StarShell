@@ -151,109 +151,52 @@ struct StarshellCaps {
 
 unsafe extern "C" {
     fn starshell_probe_caps() -> StarshellCaps;
+    fn starshell_qemu_global_mode() -> c_int;
 }
 
-/// Spawns the default session: the real rootfs bash when the runtime is staged,
-/// otherwise the bundled mksh recovery shell.
-/// Returns `(driver, spawn_error, is_recovery)`.
-fn spawn_shell(cols: u16, rows: u16) -> (Option<Box<dyn SessionDriver>>, Option<String>, bool) {
-    let caps = unsafe { starshell_probe_caps() };
-    // The x86_64 emulator allows file-backed exec, so guest ELFs do not need prctl-rwx.
-    let can_run_guest = caps.can_jit_rwx || cfg!(target_arch = "x86_64");
-    if can_run_guest
-        && let Some(bash) = rootfs::rootfs_shell()
-        && let Some(path) = bash.to_str()
-    {
-        match SoftPtyDriver::spawn_elf(path, &["bash", "-i"], cols, rows) {
-            Ok(driver) => {
-                shell_log!(LOG_INFO, "session: rootfs bash ({path})");
-                return (Some(Box::new(driver)), None, false);
-            }
-            Err(err) => shell_log!(LOG_WARN, "rootfs bash spawn failed: {err}"),
+/// True when guest programs must run under the global QEMU TCI fallback.
+fn qemu_global_mode() -> bool {
+    unsafe { starshell_qemu_global_mode() != 0 }
+}
+
+/// Execution route reported in logs/banner.
+fn runtime_route_label(caps: &StarshellCaps) -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "native(emulator)"
+    } else if qemu_global_mode() {
+        if caps.can_jit_rwx {
+            "qemu-tci(forced)"
+        } else {
+            "qemu-tci(no prctl-rwx)"
         }
+    } else {
+        "elfloader(prctl-rwx)"
     }
-    shell_log!(LOG_WARN, "session: recovery mksh (rootfs bash unavailable)");
-    match SoftPtyDriver::spawn("libmksh.so", "starshell_mksh_main", &["mksh", "-i"], cols, rows) {
-        Ok(driver) => (Some(Box::new(driver)), None, true),
+}
+
+/// Spawns the real rootfs bash: native loader with jit/prctl-rwx, or the
+/// global TCI emulator without it.  Returns `(None, None)` while the rootfs is
+/// still staging, so the UI can keep the initialization overlay up instead of
+/// showing a placeholder shell.
+fn spawn_shell(cols: u16, rows: u16) -> (Option<Box<dyn SessionDriver>>, Option<String>) {
+    let Some(bash) = rootfs::rootfs_shell() else {
+        return (None, None);
+    };
+    let Some(path) = bash.to_str() else {
+        return (None, Some("rootfs bash path is not valid UTF-8".to_string()));
+    };
+    match SoftPtyDriver::spawn_elf(path, &["bash", "-i"], cols, rows) {
+        Ok(driver) => {
+            shell_log!(LOG_INFO, "session: rootfs bash ({path})");
+            (Some(Box::new(driver)), None)
+        }
         Err(err) => {
-            let message = format!("initial shell spawn failed: {err}");
+            let message = format!("rootfs bash spawn failed: {err}");
             shell_log!(LOG_ERROR, "{message}");
-            (None, Some(message), true)
+            (None, Some(message))
         }
     }
 }
-
-/// Starts a real shell once the runtime finishes staging if the first-launch
-/// session had to fall back before `/usr/bin/bash` existed.
-pub(crate) fn respawn_after_stage() {
-    let Ok(mut guard) = STATE.lock() else {
-        return;
-    };
-    let Some(state) = guard.as_mut() else {
-        return;
-    };
-    // First launch starts in the recovery shell because rootfs extraction is async.
-    // Upgrade that pristine session in place as soon as the real bash exists.
-    let has_live = state.tabs.iter().any(|tab| !tab.dead);
-    let target = state
-        .tabs
-        .iter()
-        .position(|tab| !tab.dead && tab.is_recovery && !tab.user_input_seen);
-    let idx = match target {
-        Some(index) => index,
-        None if !has_live => state.active_tab,
-        None => return,
-    };
-    let Some(tab_id) = state.tabs.get(idx).map(|tab| tab.id) else {
-        return;
-    };
-    let (cols, rows) = {
-        let vt = &state.tabs[idx].vt;
-        (vt.cols(), vt.rows())
-    };
-    let (driver, spawn_error, recovery) = spawn_shell(cols, rows);
-    if recovery {
-        shell_log!(
-            LOG_WARN,
-            "rootfs staged but bash spawn failed: {}",
-            spawn_error.unwrap_or_default()
-        );
-        return;
-    }
-    let Some(driver) = driver else {
-        shell_log!(
-            LOG_ERROR,
-            "post-stage session spawn failed: {}",
-            spawn_error.unwrap_or_default()
-        );
-        return;
-    };
-    let mut vt = match VtTerminal::new(cols, rows) {
-        Ok(vt) => vt,
-        Err(err) => {
-            shell_log!(LOG_ERROR, "post-stage vt init failed: {err}");
-            return;
-        }
-    };
-    install_clipboard_sink(&mut vt);
-    vt.write_bytes(
-        format!("\x1b[38;2;125;207;255mStarShell Tab #{tab_id}\x1b[0m\r\n").as_bytes(),
-    );
-    let old_driver = state.tabs[idx].driver.replace(driver);
-    state.tabs[idx].vt = vt;
-    state.tabs[idx].dead = false;
-    state.tabs[idx].is_recovery = false;
-    state.active_tab = idx;
-    let _ = finish_mutation(state, true);
-    shell_log!(
-        LOG_INFO,
-        "recovery session upgraded to rootfs bash (tab {tab_id})"
-    );
-    drop(guard);
-    wake_render_thread();
-    reap_driver_detached(old_driver);
-}
-
 /// Drops a session driver off the UI thread: closing a session may waitpid for the child.
 pub(crate) fn reap_driver_detached(driver: Option<Box<dyn SessionDriver>>) {
     let Some(driver) = driver else {
@@ -294,7 +237,6 @@ pub fn write_input(data: String) -> Result<bool> {
         }
         // Ctrl+C stays a normal byte: the guest line discipline decides whether it
         // becomes SIGINT (ISIG) or reaches a raw-mode program such as vim.
-        tab.user_input_seen = true;
         let driver = tab
             .driver
             .as_mut()
@@ -342,7 +284,6 @@ pub fn handle_key_event(action: u8, key_code: i32, mods: u16, utf8: String) -> R
             .tabs
             .get_mut(idx)
             .ok_or_else(|| bridge_error("active session disappeared"))?;
-        tab.user_input_seen = true;
         let driver = tab
             .driver
             .as_mut()
@@ -518,9 +459,11 @@ pub fn create_tab() -> Result<u32> {
         .map_err(|err| bridge_error(format!("vt init failed: {err}")))?;
     install_clipboard_sink(&mut vt);
     vt.write_bytes(format!("\x1b[38;2;125;207;255mStarShell Tab #{id}\x1b[0m\r\n").as_bytes());
-    let (driver, spawn_error, is_recovery) = spawn_shell(cols, rows);
+    let (driver, spawn_error) = spawn_shell(cols, rows);
     let driver = driver.ok_or_else(|| {
-        bridge_error(spawn_error.unwrap_or_else(|| "failed to spawn session".to_string()))
+        bridge_error(spawn_error.unwrap_or_else(|| {
+            "Linux runtime is not ready yet".to_string()
+        }))
     })?;
     shell_log!(LOG_INFO, "session spawned id={id} cols={cols} rows={rows}");
     state.next_tab_id += 1;
@@ -529,8 +472,6 @@ pub fn create_tab() -> Result<u32> {
         vt,
         driver: Some(driver),
         dead: false,
-        is_recovery,
-        user_input_seen: false,
     });
     state.active_tab = state.tabs.len() - 1;
     let _ = finish_mutation(state, true);
@@ -951,22 +892,21 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         (((height as f32 - TOP_PAD_PX - 16.0) / metrics.cell_h).floor().clamp(8.0, 120.0)) as u16;
 
     let caps = unsafe { starshell_probe_caps() };
-    let route = if caps.can_jit_rwx {
-        "elfloader(prctl-rwx)"
-    } else {
-        "unsupported(no prctl-rwx)"
-    };
+    let route = runtime_route_label(&caps);
     let guest_arch = if cfg!(target_arch = "x86_64") {
         "amd64"
     } else {
         "arm64"
     };
-    let can_run_guest = caps.can_jit_rwx || cfg!(target_arch = "x86_64");
     let has_rootfs = rootfs::rootfs_shell().is_some();
-    let shell_label = if can_run_guest && has_rootfs {
-        "ubuntu bash"
+    let shell_label = if has_rootfs {
+        if qemu_global_mode() {
+            "ubuntu bash (qemu tci)"
+        } else {
+            "ubuntu bash"
+        }
     } else {
-        "recovery mksh"
+        "initializing"
     };
     let runtime_label = if has_rootfs {
         rootfs::runtime_description(guest_arch)
@@ -974,10 +914,10 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         "none".to_string()
     };
     shell_log!(LOG_INFO, "guest runtime: {runtime_label}");
-    if !can_run_guest {
+    if qemu_global_mode() {
         shell_log!(
             LOG_WARN,
-            "prctl-rwx unavailable: guest ELF execution is unsupported on this device, using the recovery shell"
+            "prctl-rwx unavailable: running the whole guest under the qemu TCI fallback"
         );
     }
     shell_log!(
@@ -992,34 +932,38 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         shell_label
     );
 
-    let mut vt =
-        VtTerminal::new(cols, rows).map_err(|err| bridge_error(format!("vt init failed: {err}")))?;
-    install_clipboard_sink(&mut vt);
-    let banner = format!(
-        "\x1b[1;38;2;125;207;255mStarShell\x1b[0m \x1b[38;2;158;206;106m{shell_label}\x1b[0m | caps: fork={} exec={} jit={} (err={}) -> {}\r\n",
-        caps.can_fork, caps.can_exec, caps.can_jit_rwx, caps.jit_errno, route
-    );
-    vt.write_bytes(banner.as_bytes());
-
-    let (driver, last_error, is_recovery) = spawn_shell(cols, rows);
-    if driver.is_some() {
-        shell_log!(
-            LOG_INFO,
-            "initial session spawned cols={cols} rows={rows} shell={shell_label}"
+    let mut tabs = Vec::new();
+    let mut last_error = None;
+    if has_rootfs {
+        let mut vt = VtTerminal::new(cols, rows)
+            .map_err(|err| bridge_error(format!("vt init failed: {err}")))?;
+        install_clipboard_sink(&mut vt);
+        let banner = format!(
+            "\x1b[1;38;2;125;207;255mStarShell\x1b[0m \x1b[38;2;158;206;106m{shell_label}\x1b[0m | caps: fork={} exec={} jit={} (err={}) -> {}\r\n",
+            caps.can_fork, caps.can_exec, caps.can_jit_rwx, caps.jit_errno, route
         );
-    }
-
-    Ok(AppState {
-        tabs: vec![TabSession {
+        vt.write_bytes(banner.as_bytes());
+        let (driver, spawn_error) = spawn_shell(cols, rows);
+        if driver.is_some() {
+            shell_log!(
+                LOG_INFO,
+                "initial session spawned cols={cols} rows={rows} shell={shell_label}"
+            );
+        } else {
+            last_error = spawn_error;
+        }
+        tabs.push(TabSession {
             id: 1,
             vt,
             driver,
             dead: false,
-            is_recovery,
-            user_input_seen: false,
-        }],
+        });
+    }
+
+    Ok(AppState {
+        tabs,
         active_tab: 0,
-        next_tab_id: 2,
+        next_tab_id: if has_rootfs { 2 } else { 1 },
         renderer,
         metrics_dirty: false,
         reset_atlas_requested: false,
@@ -1042,8 +986,7 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         surface_valid: true,
         known_kitty_images: HashMap::new(),
         last_error,
-    })
-}
+    })}
 
 fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
     let xc = NativeXComponent::new(xcomponent);

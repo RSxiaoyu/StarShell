@@ -141,7 +141,7 @@ rm -rf "$WORK/obj" && mkdir -p "$WORK/obj"
     --disable-rdma --disable-libusb --disable-usb-redir --disable-vde --disable-vhost-net \
     --disable-vhost-user --disable-virglrenderer --disable-virtfs --disable-xen --disable-libdw --disable-werror \
     --enable-linux-user --enable-starshell-libqemu \
-    --disable-debug-info --disable-debug-tcg --disable-tcg-interpreter )
+    --disable-debug-info --disable-debug-tcg --enable-tcg-interpreter )
 
 echo "==> build libqemu_aarch64.so"
 ( cd "$WORK/obj" && ninja libqemu_aarch64.so )

@@ -43,9 +43,6 @@
 /entry/src/main/resources/rawfile/rootfs/
 /entry/src/main/resources/rawfile/rootfs-x86_64/
 
-# Cross-built guest glibc shims
-/entry/src/main/resources/rawfile/glibc-x86_64/
-
 # libqemu_aarch64.so build output (scripts/qemu-ohos/build.sh)
 /scripts/qemu-ohos/build/
 

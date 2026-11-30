@@ -142,6 +142,11 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
     await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);
     await installRaw('scripts/e2e_journey.sh', `${sysroot}/usr/local/bin/e2e_journey.sh`, true);
     await installRaw('scripts/vt_visual_check.sh', `${sysroot}/usr/local/bin/vt_visual_check.sh`, true);
+    if (isX86(abi)) {
+      // The emulator runs the stock Ubuntu glibc; only the libc-level fs shim
+      // is needed (path relocation + sidecars), not a patched libc.
+      await installRaw('glibc-x86_64/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, true);
+    }
     if (!isX86(abi)) {
       await installRaw('glibc/ld-linux-aarch64.so.1', `${glibcDir}/ld-linux-aarch64.so.1`, true);
       await installRaw('glibc/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, true);

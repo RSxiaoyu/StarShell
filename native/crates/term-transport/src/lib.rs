@@ -59,13 +59,6 @@ pub trait SessionDriver: Send {
 #[cfg(feature = "softpty")]
 unsafe extern "C" {
     fn starshell_set_files_dir(files_dir: *const c_char);
-    fn starshell_session_spawn(
-        so_path: *const c_char,
-        symbol_name: *const c_char,
-        argv: *const *const c_char,
-        cols: u16,
-        rows: u16,
-    ) -> *mut c_void;
     fn starshell_session_spawn_elf(
         elf_path: *const c_char,
         argv: *const *const c_char,
@@ -105,50 +98,8 @@ unsafe impl Send for SoftPtyDriver {}
 
 #[cfg(feature = "softpty")]
 impl SoftPtyDriver {
-    /// Spawns a bundled `.so` applet (e.g. `libmksh.so` / `starshell_mksh_main`).
-    pub fn spawn(
-        so_name: &str,
-        symbol_name: &str,
-        args: &[&str],
-        cols: u16,
-        rows: u16,
-    ) -> Result<Self, TransportError> {
-        let c_so = CString::new(so_name).map_err(|e| TransportError::SpawnFailed(e.to_string()))?;
-        let c_sym =
-            CString::new(symbol_name).map_err(|e| TransportError::SpawnFailed(e.to_string()))?;
-        let c_args: Vec<CString> = args
-            .iter()
-            .filter_map(|s| CString::new(*s).ok())
-            .collect();
-        let mut ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-        ptrs.push(core::ptr::null());
-
-        let raw = unsafe {
-            starshell_session_spawn(
-                c_so.as_ptr(),
-                c_sym.as_ptr(),
-                if args.is_empty() {
-                    core::ptr::null()
-                } else {
-                    ptrs.as_ptr()
-                },
-                cols,
-                rows,
-            )
-        };
-        if raw.is_null() {
-            return Err(TransportError::SpawnFailed(format!(
-                "fork/socketpair failed for {so_name}:{symbol_name}"
-            )));
-        }
-        Ok(Self {
-            raw,
-            pending: Vec::new(),
-        })
-    }
-
-    /// Spawns a staged guest ELF (e.g. the rootfs `/usr/bin/bash`) through the
-    /// elfloader + patched glibc, keeping the same SoftPTY / env setup.
+    /// Spawns a staged guest ELF (e.g. the rootfs `/usr/bin/bash`).  procmgr
+    /// picks the native elfloader or the global TCI emulator per caps.
     pub fn spawn_elf(
         elf_path: &str,
         args: &[&str],

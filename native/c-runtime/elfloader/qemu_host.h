@@ -24,12 +24,34 @@
 extern "C" {
 #endif
 
+/* Kernel termios layout (linux/termios.h, NCCS == 19).  qemu converts guest
+ * termios structs into this layout before calling tty_ioctl(). */
+struct starshell_tty_termios {
+    unsigned int c_iflag;
+    unsigned int c_oflag;
+    unsigned int c_cflag;
+    unsigned int c_lflag;
+    unsigned char c_line;
+    unsigned char c_cc[19];
+};
+
+struct starshell_tty_winsize {
+    unsigned short ws_row;
+    unsigned short ws_col;
+    unsigned short ws_xpixel;
+    unsigned short ws_ypixel;
+};
+
 typedef struct starshell_qemu_host_ops {
     /* Native exec of a guest ELF: returns negative errno on failure, and does
-       not return when the image was loaded and control transferred. */
+       not return when the image was loaded and control transferred.  NULL
+       selects the global QEMU mode: every execve() image is loaded in-process
+       by qemu's loader_exec(). */
     int (*exec_native)(const char *guest_path, char *const argv[], char *const envp[]);
     /* Diagnostic sink; the message is a NUL-terminated string. */
     void (*log)(const char *msg);
+    /* Soft-PTY termios/window-size ioctl emulation.  Returns 0 when handled. */
+    int (*tty_ioctl)(int fd, unsigned long request, void *arg);
 } starshell_qemu_host_ops;
 
 typedef int (*starshell_qemu_main_fn)(const char *guest_path,
@@ -72,6 +94,11 @@ void starshell_host_ops_publish(void);
 /* musl side: run a pure static ELF directly (initial program from procmgr). */
 int starshell_qemu_host_dispatch(const char *guest_path, int argc,
                                  char *const argv[], char *const envp[]);
+
+/* musl side: global QEMU mode (no native loader).  Runs any guest program in
+   the emulator; execve() images stay in-process (ops->exec_native == NULL). */
+int starshell_qemu_global_dispatch(const char *guest_path, int argc,
+                                   char *const argv[], char *const envp[]);
 
 /* glibc side: dispatch a pure static ELF through the published musl runtime.
    Returns a negative errno only when the bridge is unavailable. */

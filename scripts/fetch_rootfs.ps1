@@ -13,7 +13,9 @@ $assets = @{
     }
     'x86_64' = @{
         Url  = 'https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-amd64.tar.gz'
-        Sha  = '6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9'
+        # cdimage regenerated the amd64 26.04.1 base image after the original pin;
+        # this hash matches the current release (arm64 is unchanged).
+        Sha  = 'a496a960472ce474a59590b8987d3a1135d3cbef1991f3b1abe8cacfea8bf85a'
         Dest = 'entry\src\main\resources\rawfile\rootfs-x86_64\ubuntu-base.tar.gz'
     }
 }
