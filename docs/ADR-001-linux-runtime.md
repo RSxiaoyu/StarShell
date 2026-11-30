@@ -3,7 +3,7 @@
 - 状态：已接受（2026-11-27 确认；2026-11-29 边界纠偏）
 - 日期：2026-11-26
 - 决策范围：StarShell 从"终端模拟器 + 精简用户态"转向"可运行绝大多数 Linux 软件的环境"
-- 基线：git 提交 da481bc（源码快照；native/vendor 为 submodule，其本地改动另存 docs/vendor-patches/）
+- 基线：git 提交 da481bc（源码快照；native/vendor 为 submodule）
 
 ## 1. 目标量化
 
