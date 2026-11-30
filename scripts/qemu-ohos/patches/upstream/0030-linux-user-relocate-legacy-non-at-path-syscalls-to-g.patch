@@ -1,0 +1,113 @@
+From 612a2841366a485e70a4cd08b8d7ba44ec230d88 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 17 Oct 2026 21:32:47 +0800
+Subject: [PATCH 30/33] linux-user: relocate legacy non-at path syscalls to
+ guest rootfs
+
+glibc still issues the legacy non-*at syscalls on x86_64; relocate their
+paths through relocate_path_at() so they resolve inside the guest rootfs
+instead of the host.  Misplaced or unrelocated paths were observable as
+chown/chmod/mkdir/utime operating on (or failing to find) host paths.
+
+Relocated (follow-symlink as noted):
+  chmod, utime, utimes, chown, chown32          (follow = true)
+  mkdir, lchown                                 (follow = false)
+
+Audit also fixed the still-raw paths in faccessat2 and fchmodat2, honoring
+AT_SYMLINK_NOFOLLOW.  chmod/chown follow symlinks; mkdir/lchown do not.
+---
+ linux-user/syscall.c | 25 ++++++++++++++++---------
+ 1 file changed, 16 insertions(+), 9 deletions(-)
+
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+index ff200188..c1ee825e 100644
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -9806,7 +9806,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+     case TARGET_NR_chmod:
+         if (!(p = lock_user_string(arg1)))
+             return -TARGET_EFAULT;
+-        ret = get_errno(chmod(p, arg2));
++        ret = get_errno(chmod(relocate_path_at(AT_FDCWD, p, reloc, true), arg2));
+         unlock_user(p, arg1, 0);
+         return ret;
+ #endif
+@@ -9993,7 +9993,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+             }
+             if (!(p = lock_user_string(arg1)))
+                 return -TARGET_EFAULT;
+-            ret = get_errno(utime(p, host_tbuf));
++            ret = get_errno(utime(relocate_path_at(AT_FDCWD, p, reloc, true), host_tbuf));
+             unlock_user(p, arg1, 0);
+         }
+         return ret;
+@@ -10013,7 +10013,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+             }
+             if (!(p = lock_user_string(arg1)))
+                 return -TARGET_EFAULT;
+-            ret = get_errno(utimes(p, tvp));
++            ret = get_errno(utimes(relocate_path_at(AT_FDCWD, p, reloc, true), tvp));
+             unlock_user(p, arg1, 0);
+         }
+         return ret;
+@@ -10062,7 +10062,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+         if (!(p = lock_user_string(arg2))) {
+             return -TARGET_EFAULT;
+         }
+-        ret = get_errno(faccessat(arg1, p, arg3, arg4));
++        ret = get_errno(faccessat(arg1, relocate_path_at(arg1, p, reloc,
++                                                         !(arg4 & AT_SYMLINK_NOFOLLOW)),
++                                  arg3, arg4));
+         unlock_user(p, arg2, 0);
+         return ret;
+ #endif
+@@ -10173,7 +10175,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+     case TARGET_NR_mkdir:
+         if (!(p = lock_user_string(arg1)))
+             return -TARGET_EFAULT;
+-        ret = get_errno(mkdir(p, arg2));
++        ret = get_errno(mkdir(relocate_path_at(AT_FDCWD, p, reloc, false), arg2));
+         unlock_user(p, arg1, 0);
+         return ret;
+ #endif
+@@ -11074,7 +11076,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+         if (!(p = lock_user_string(arg2))) {
+             return -TARGET_EFAULT;
+         }
+-        ret = get_errno(safe_fchmodat2(arg1, p, arg3, arg4));
++        ret = get_errno(safe_fchmodat2(arg1, relocate_path_at(arg1, p, reloc,
++                                                             !(arg4 & AT_SYMLINK_NOFOLLOW)),
++                                       arg3, arg4));
+         unlock_user(p, arg2, 0);
+         return ret;
+ #endif
+@@ -12325,7 +12329,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+     case TARGET_NR_lchown:
+         if (!(p = lock_user_string(arg1)))
+             return -TARGET_EFAULT;
+-        ret = get_errno(lchown(p, low2highuid(arg2), low2highgid(arg3)));
++        ret = get_errno(lchown(relocate_path_at(AT_FDCWD, p, reloc, false),
++                              low2highuid(arg2), low2highgid(arg3)));
+         unlock_user(p, arg1, 0);
+         return ret;
+ #endif
+@@ -12525,7 +12530,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+     case TARGET_NR_chown:
+         if (!(p = lock_user_string(arg1)))
+             return -TARGET_EFAULT;
+-        ret = get_errno(chown(p, low2highuid(arg2), low2highgid(arg3)));
++        ret = get_errno(chown(relocate_path_at(AT_FDCWD, p, reloc, true),
++                              low2highuid(arg2), low2highgid(arg3)));
+         unlock_user(p, arg1, 0);
+         return ret;
+ #endif
+@@ -12871,7 +12877,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+     case TARGET_NR_chown32:
+         if (!(p = lock_user_string(arg1)))
+             return -TARGET_EFAULT;
+-        ret = get_errno(chown(p, arg2, arg3));
++        ret = get_errno(chown(relocate_path_at(AT_FDCWD, p, reloc, true),
++                              arg2, arg3));
+         unlock_user(p, arg1, 0);
+         return ret;
+ #endif

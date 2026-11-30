@@ -1,0 +1,59 @@
+From fd76aff17a3467185f511167241fd4b572e74164 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 17 Oct 2026 22:29:22 +0800
+Subject: [PATCH 33/33] linux-user: use portable signal-set union instead of
+ glibc-only sigorset
+
+The OHOS (musl) C library does not provide sigorset(), so the signal-mask
+restore added in 88761ada broke the OHOS cross build with an undefined
+symbol at link time. Replace it with a small portable helper.
+---
+ linux-user/signal.c | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/linux-user/signal.c b/linux-user/signal.c
+index 98892e7f..f9f74889 100644
+--- a/linux-user/signal.c
++++ b/linux-user/signal.c
+@@ -195,6 +195,23 @@ int block_signals(void)
+     return qatomic_xchg(&ts->signal_pending, 1);
+ }
+ 
++/* glibc provides sigorset(), but the OHOS (musl) C library does not.
++ * dest = left | right, safe even if dest aliases left or right.
++ */
++static void host_sigorset(sigset_t *dest, const sigset_t *left,
++                          const sigset_t *right)
++{
++    int i;
++
++    for (i = 1; i <= NSIG; ++i) {
++        if (sigismember(left, i) || sigismember(right, i)) {
++            sigaddset(dest, i);
++        } else {
++            sigdelset(dest, i);
++        }
++    }
++}
++
+ /* Wrapper for sigprocmask function
+  * Emulates a sigprocmask in a safe way for the guest. Note that set and oldset
+  * are host signal set, not guest ones. Returns -QEMU_ERESTARTSYS if
+@@ -219,7 +236,7 @@ int do_sigprocmask(int how, const sigset_t *set, sigset_t *oldset)
+ 
+         switch (how) {
+         case SIG_BLOCK:
+-            sigorset(&ts->signal_mask, &ts->signal_mask, set);
++            host_sigorset(&ts->signal_mask, &ts->signal_mask, set);
+             break;
+         case SIG_UNBLOCK:
+             for (i = 1; i <= NSIG; ++i) {
+@@ -1330,7 +1347,7 @@ static void handle_pending_signal(CPUArchState *cpu_env, int sig,
+         /* block signals in the handler */
+         blocked_set = ts->in_sigsuspend ?
+             &ts->sigsuspend_mask : &ts->signal_mask;
+-        sigorset(&ts->signal_mask, blocked_set, &set);
++        host_sigorset(&ts->signal_mask, blocked_set, &set);
+         ts->in_sigsuspend = 0;
+ 
+         /* if the CPU is in VM86 mode, we restore the 32 bit values */

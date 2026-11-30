@@ -1,0 +1,25 @@
+From fbf4dfe992360efd2f7846e811a4ec08a8506744 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 17 Oct 2026 21:23:51 +0800
+Subject: [PATCH 29/33] linux-user: keep fchownat path relocation on non-OHOS
+ build
+
+---
+ linux-user/syscall.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+index 15b9b137..ff200188 100644
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -12459,8 +12459,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+ #else
+         if (!(p = lock_user_string(arg2)))
+             return -TARGET_EFAULT;
+-        ret = get_errno(fchownat(arg1, p, low2highuid(arg3),
+-                                 low2highgid(arg4), arg5));
++        ret = get_errno(fchownat(arg1, relocate_path_at(arg1, p, reloc, true),
++                                 low2highuid(arg3), low2highgid(arg4), arg5));
+         unlock_user(p, arg2, 0);
+         return ret;
+ #endif

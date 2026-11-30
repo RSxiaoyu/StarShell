@@ -1,0 +1,127 @@
+From d1ab8802871938401edc8a07f3fe5fe0e9a75166 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 17 Oct 2026 19:03:25 +0800
+Subject: [PATCH 21/33] re-enable utimensat and utimensat_time64 syscalls
+
+---
+ linux-user/syscall.c | 104 +++++++++++++++++++++----------------------
+ 1 file changed, 51 insertions(+), 53 deletions(-)
+
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+index c3ec284f..ea1163f4 100644
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -13238,62 +13238,60 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+ 
+ #if defined(TARGET_NR_utimensat)
+     case TARGET_NR_utimensat:
+-        // {
+-        //     struct timespec *tsp, ts[2];
+-        //     if (!arg3) {
+-        //         tsp = NULL;
+-        //     } else {
+-        //         if (target_to_host_timespec(ts, arg3)) {
+-        //             return -TARGET_EFAULT;
+-        //         }
+-        //         if (target_to_host_timespec(ts + 1, arg3 +
+-        //                                     sizeof(struct target_timespec))) {
+-        //             return -TARGET_EFAULT;
+-        //         }
+-        //         tsp = ts;
+-        //     }
+-        //     if (!arg2)
+-        //         ret = get_errno(sys_utimensat(arg1, NULL, tsp, arg4));
+-        //     else {
+-        //         if (!(p = lock_user_string(arg2))) {
+-        //             return -TARGET_EFAULT;
+-        //         }
+-        //         ret = get_errno(sys_utimensat(arg1, relocate_path_at(arg1, p, reloc, true), tsp, arg4));
+-        //         unlock_user(p, arg2, 0);
+-        //     }
+-        // }
+-        // return ret;
+-        return 0;
++        {
++            struct timespec *tsp, ts[2];
++            if (!arg3) {
++                tsp = NULL;
++            } else {
++                if (target_to_host_timespec(ts, arg3)) {
++                    return -TARGET_EFAULT;
++                }
++                if (target_to_host_timespec(ts + 1, arg3 +
++                                            sizeof(struct target_timespec))) {
++                    return -TARGET_EFAULT;
++                }
++                tsp = ts;
++            }
++            if (!arg2)
++                ret = get_errno(sys_utimensat(arg1, NULL, tsp, arg4));
++            else {
++                if (!(p = lock_user_string(arg2))) {
++                    return -TARGET_EFAULT;
++                }
++                ret = get_errno(sys_utimensat(arg1, relocate_path_at(arg1, p, reloc, true), tsp, arg4));
++                unlock_user(p, arg2, 0);
++            }
++        }
++        return ret;
+ #endif
+ #ifdef TARGET_NR_utimensat_time64
+     case TARGET_NR_utimensat_time64:
+-        // {
+-        //     struct timespec *tsp, ts[2];
+-        //     if (!arg3) {
+-        //         tsp = NULL;
+-        //     } else {
+-        //         if (target_to_host_timespec64(ts, arg3)) {
+-        //             return -TARGET_EFAULT;
+-        //         }
+-        //         if (target_to_host_timespec64(ts + 1, arg3 +
+-        //                              sizeof(struct target__kernel_timespec))) {
+-        //             return -TARGET_EFAULT;
+-        //         }
+-        //         tsp = ts;
+-        //     }
+-        //     if (!arg2)
+-        //         ret = get_errno(sys_utimensat(arg1, NULL, tsp, arg4));
+-        //     else {
+-        //         p = lock_user_string(arg2);
+-        //         if (!p) {
+-        //             return -TARGET_EFAULT;
+-        //         }
+-        //         ret = get_errno(sys_utimensat(arg1, relocate_path_at(arg1, p, reloc, true), tsp, arg4));
+-        //         unlock_user(p, arg2, 0);
+-        //     }
+-        // }
+-        // return ret;
+-        return 0;
++        {
++            struct timespec *tsp, ts[2];
++            if (!arg3) {
++                tsp = NULL;
++            } else {
++                if (target_to_host_timespec64(ts, arg3)) {
++                    return -TARGET_EFAULT;
++                }
++                if (target_to_host_timespec64(ts + 1, arg3 +
++                                     sizeof(struct target__kernel_timespec))) {
++                    return -TARGET_EFAULT;
++                }
++                tsp = ts;
++            }
++            if (!arg2)
++                ret = get_errno(sys_utimensat(arg1, NULL, tsp, arg4));
++            else {
++                p = lock_user_string(arg2);
++                if (!p) {
++                    return -TARGET_EFAULT;
++                }
++                ret = get_errno(sys_utimensat(arg1, relocate_path_at(arg1, p, reloc, true), tsp, arg4));
++                unlock_user(p, arg2, 0);
++            }
++        }
++        return ret;
+ #endif
+ #ifdef TARGET_NR_futex
+     case TARGET_NR_futex:

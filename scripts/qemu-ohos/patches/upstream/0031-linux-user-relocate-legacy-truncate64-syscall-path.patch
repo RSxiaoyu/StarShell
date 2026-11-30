@@ -1,0 +1,26 @@
+From fc09b9849e717f770e60b37f1c29fa2598394677 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 17 Oct 2026 21:45:20 +0800
+Subject: [PATCH 31/33] linux-user: relocate legacy truncate64 syscall path
+
+truncate64 is the non-*at variant used by 32-bit targets; pass the relocated
+guest path to the host truncate instead of the raw pointer.
+---
+ linux-user/syscall.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+index c1ee825e..49066c7e 100644
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -12207,7 +12207,9 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+     case TARGET_NR_truncate64:
+         if (!(p = lock_user_string(arg1)))
+             return -TARGET_EFAULT;
+-	ret = target_truncate64(cpu_env, p, arg2, arg3, arg4);
++        ret = target_truncate64(cpu_env,
++                                relocate_path_at(AT_FDCWD, p, reloc, true),
++                                arg2, arg3, arg4);
+         unlock_user(p, arg1, 0);
+         return ret;
+ #endif

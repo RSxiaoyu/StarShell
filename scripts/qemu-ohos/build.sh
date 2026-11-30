@@ -1,0 +1,153 @@
+#!/bin/bash
+# Reproducible build of libqemu_aarch64.so (QEMU 10.1.0 linux-user, OHOS arm64).
+#
+# Requirements:
+#   OHOS_LINUX_NDK  path to the Linux OHOS SDK native toolchain directory
+#                   (contains llvm/bin/aarch64-unknown-linux-ohos-clang and sysroot/).
+#   meson, ninja, pkg-config, python3, tar, curl/wget, gcc toolchain for the
+#   build machine (linux x86_64 recommended, WSL works).
+#
+# Usage: scripts/qemu-ohos/build.sh [--clean]
+# Output: scripts/qemu-ohos/build/libqemu_aarch64.so
+set -euo pipefail
+
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd -- "$HERE/../.." && pwd)
+WORK=${QEMU_OHOS_WORK:-$HOME/.cache/starshell-qemu-ohos}
+DL=$WORK/dl
+SRC=$WORK/src
+PREFIX=$WORK/prefix
+BUILD=$HERE/build
+JOBS=${QEMU_OHOS_JOBS:-$(nproc)}
+
+NDK=${OHOS_LINUX_NDK:-${OHOS_SDK_HOME:+$OHOS_SDK_HOME/native}}
+if [ -z "${NDK:-}" ] || [ ! -x "$NDK/llvm/bin/aarch64-unknown-linux-ohos-clang" ]; then
+  echo "error: set OHOS_LINUX_NDK to the Linux OHOS SDK native dir (llvm/ + sysroot/)" >&2
+  exit 1
+fi
+
+CC="$NDK/llvm/bin/aarch64-unknown-linux-ohos-clang"
+CXX="$NDK/llvm/bin/aarch64-unknown-linux-ohos-clang++"
+AR="$NDK/llvm/bin/llvm-ar"
+RANLIB="$NDK/llvm/bin/llvm-ranlib"
+STRIP="$NDK/llvm/bin/llvm-strip"
+
+# Pinned upstream sources (SHA-256).
+ZLIB_VER=1.3.1
+ZLIB_SHA=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
+ZLIB_URL=https://zlib.net/fossils/zlib-$ZLIB_VER.tar.gz
+PCRE2_VER=10.44
+PCRE2_SHA=86b9cb0aa3bcb7994faa88018292bc704cdbb708e785f7c74352ff6ea7d3175b
+PCRE2_URL=https://github.com/PCRE2Project/pcre2/releases/download/pcre2-$PCRE2_VER/pcre2-$PCRE2_VER.tar.gz
+LIBFFI_VER=3.4.6
+LIBFFI_SHA=b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e
+LIBFFI_URL=https://github.com/libffi/libffi/releases/download/v$LIBFFI_VER/libffi-$LIBFFI_VER.tar.gz
+GLIB_VER=2.82.0
+GLIB_SHA=f4c82ada51366bddace49d7ba54b33b4e4d6067afa3008e4847f41cb9b5c38d3
+GLIB_URL=https://download.gnome.org/sources/glib/2.82/glib-$GLIB_VER.tar.xz
+QEMU_VER=10.1.0
+QEMU_SHA=e0517349b50ca73ebec2fa85b06050d5c463ca65c738833bd8fc1f15f180be51
+QEMU_URL=https://download.qemu.org/qemu-$QEMU_VER.tar.xz
+
+fetch() {
+  local url=$1 file=$2 sha=$3
+  mkdir -p "$DL"
+  if [ ! -f "$DL/$file" ]; then
+    echo "==> fetch $file"
+    curl -fL --retry 3 -o "$DL/$file.part" "$url"
+    mv "$DL/$file.part" "$DL/$file"
+  fi
+  echo "$sha  $DL/$file" | sha256sum -c - >/dev/null || {
+    echo "error: SHA-256 mismatch for $file" >&2; exit 1; }
+}
+
+if [ "${1:-}" = "--clean" ]; then rm -rf "$WORK" "$BUILD"; fi
+mkdir -p "$DL" "$SRC" "$PREFIX" "$BUILD"
+
+# ---- static dependencies (must be PIC: they are linked into the .so) ----
+if [ ! -f "$PREFIX/lib/libglib-2.0.a" ]; then
+  fetch "$ZLIB_URL" "zlib-$ZLIB_VER.tar.gz" "$ZLIB_SHA"
+  fetch "$PCRE2_URL" "pcre2-$PCRE2_VER.tar.gz" "$PCRE2_SHA"
+  fetch "$LIBFFI_URL" "libffi-$LIBFFI_VER.tar.gz" "$LIBFFI_SHA"
+  fetch "$GLIB_URL" "glib-$GLIB_VER.tar.xz" "$GLIB_SHA"
+  echo "==> zlib"
+  rm -rf "$SRC/zlib" && mkdir -p "$SRC/zlib" && tar -xzf "$DL/zlib-$ZLIB_VER.tar.gz" -C "$SRC/zlib" --strip-components=1
+  ( cd "$SRC/zlib" && CHOST=aarch64-linux-ohos CC="$CC" CFLAGS=-fPIC AR="$AR" RANLIB="$RANLIB" \
+      ./configure --prefix="$PREFIX" --static && make -j"$JOBS" && make install )
+  echo "==> pcre2"
+  rm -rf "$SRC/pcre2" && mkdir -p "$SRC/pcre2" && tar -xzf "$DL/pcre2-$PCRE2_VER.tar.gz" -C "$SRC/pcre2" --strip-components=1
+  ( cd "$SRC/pcre2" && CC="$CC" CFLAGS=-fPIC AR="$AR" RANLIB="$RANLIB" \
+      ./configure --host=aarch64-linux-gnu --prefix="$PREFIX" --disable-shared --enable-static \
+        --disable-pcre2grep --disable-pcre2test && make -j"$JOBS" && make install )
+  echo "==> libffi"
+  rm -rf "$SRC/libffi" && mkdir -p "$SRC/libffi" && tar -xzf "$DL/libffi-$LIBFFI_VER.tar.gz" -C "$SRC/libffi" --strip-components=1
+  ( cd "$SRC/libffi" && CC="$CC" CFLAGS=-fPIC AR="$AR" RANLIB="$RANLIB" \
+      ./configure --host=aarch64-linux-gnu --prefix="$PREFIX" --disable-shared --enable-static \
+      && make -j"$JOBS" && make install )
+  echo "==> glib"
+  rm -rf "$SRC/glib" && mkdir -p "$SRC/glib" && tar -xJf "$DL/glib-$GLIB_VER.tar.xz" -C "$SRC/glib" --strip-components=1
+  cat > "$WORK/ohos-cross.txt" <<EOF
+[binaries]
+c = '$CC'
+cpp = '$CXX'
+ar = '$AR'
+strip = '$STRIP'
+pkg-config = '$(command -v pkg-config)'
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true
+EOF
+  export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+  ( cd "$SRC/glib" && meson setup _build --cross-file "$WORK/ohos-cross.txt" --prefix="$PREFIX" \
+      -Ddefault_library=static -Db_staticpic=true -Dtests=false -Dinstalled_tests=false \
+      -Ddocumentation=false -Dselinux=disabled -Dlibmount=disabled -Dlibelf=disabled \
+      -Ddtrace=disabled -Dsystemtap=disabled -Dsysprof=disabled -Dglib_debug=disabled \
+      --buildtype=release && meson compile -C _build && meson install -C _build --destdir "$WORK/glib-dest" )
+  mkdir -p "$PREFIX"
+  cp -a "$WORK/glib-dest$PREFIX/." "$PREFIX/"
+  rm -rf "$WORK/glib-dest"
+fi
+
+# ---- QEMU linux-user as a dlopen()able shared library ----
+fetch "$QEMU_URL" "qemu-$QEMU_VER.tar.xz" "$QEMU_SHA"
+if [ ! -d "$SRC/qemu/linux-user" ]; then
+  rm -rf "$SRC/qemu" && mkdir -p "$SRC/qemu"
+  tar -xJf "$DL/qemu-$QEMU_VER.tar.xz" -C "$SRC/qemu" --strip-components=1
+  for p in "$HERE"/patches/upstream/*.patch "$HERE"/patches/*.patch; do
+    [ -e "$p" ] || continue
+    echo "==> apply $(basename "$p")"
+    ( cd "$SRC/qemu" && patch -p1 -s < "$p" )
+  done
+fi
+
+export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+export CC CXX AR RANLIB STRIP
+export PATH="$NDK/llvm/bin:$PATH"
+rm -rf "$WORK/obj" && mkdir -p "$WORK/obj"
+( cd "$WORK/obj" && \
+  "$SRC/qemu/configure" --target-list=aarch64-linux-user --cross-prefix= --host-cc=cc \
+    --extra-cflags='-D__user= -D_LINUX_SYSINFO_H' \
+    --disable-system --disable-tools --disable-docs --disable-guest-agent --disable-plugins \
+    --disable-brlapi --disable-curl --disable-gcrypt --disable-gnutls --disable-nettle \
+    --disable-opengl --disable-seccomp --disable-vnc --disable-curses --disable-gtk \
+    --disable-sdl --disable-vte --disable-linux-aio --disable-cap-ng --disable-libiscsi \
+    --disable-libnfs --disable-lzo --disable-snappy --disable-bzip2 --disable-glusterfs \
+    --disable-rdma --disable-libusb --disable-usb-redir --disable-vde --disable-vhost-net \
+    --disable-vhost-user --disable-virglrenderer --disable-virtfs --disable-xen --disable-libdw --disable-werror \
+    --enable-linux-user --enable-starshell-libqemu \
+    --disable-debug-info --disable-debug-tcg --disable-tcg-interpreter )
+
+echo "==> build libqemu_aarch64.so"
+( cd "$WORK/obj" && ninja libqemu_aarch64.so )
+"$STRIP" --strip-unneeded "$WORK/obj/libqemu_aarch64.so"
+cp "$WORK/obj/libqemu_aarch64.so" "$BUILD/libqemu_aarch64.so"
+echo "==> $BUILD/libqemu_aarch64.so"
+ls -l "$BUILD/libqemu_aarch64.so"
+"$NDK/llvm/bin/llvm-readelf" -d "$BUILD/libqemu_aarch64.so" | grep NEEDED || true
+"$NDK/llvm/bin/llvm-nm" -D --defined-only "$BUILD/libqemu_aarch64.so" | grep starshell || true

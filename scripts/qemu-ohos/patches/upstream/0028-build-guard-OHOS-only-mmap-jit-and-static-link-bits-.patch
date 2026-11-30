@@ -1,0 +1,255 @@
+From 410e3e5ef237b96fe73f6e9c9239714f45dfdce7 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 17 Oct 2026 20:57:07 +0800
+Subject: [PATCH 28/33] build: guard OHOS-only mmap/jit and static-link bits
+ behind __OHOS__
+
+Host builds keep the upstream behaviour:
+
+  - mmap/elfload: keep MAP_FIXED_NOREPLACE (OHOS strips it)
+  - tcg/region.c, util/osdep.c: PRCTL_SET_JITFORT calls are OHOS-only
+  - tcg/i386: host keeps the upstream arch_prctl() declaration
+  - include/qemu/osdep.h: gate <sys/prctl.h> + PRCTL_SET_JITFORT
+  - meson.build: static glib/gmodule only when __OHOS__ is defined
+
+host_machine.system() is 'linux' for the OHOS target too (the OHOS
+compilers define __linux__), so the __OHOS__ compiler macro is used
+instead of the system name.
+---
+ include/qemu/osdep.h      |  2 ++
+ linux-user/elfload.c      |  4 ++++
+ linux-user/mmap.c         | 30 ++++++++++++++++++++++++++++-
+ meson.build               | 40 ++++++++++++++++++++++++++++-----------
+ tcg/i386/tcg-target.c.inc |  4 ++++
+ tcg/region.c              |  4 ++++
+ util/osdep.c              |  4 ++++
+ 7 files changed, 76 insertions(+), 12 deletions(-)
+
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index 29c03228..00dbaf6d 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -166,9 +166,11 @@ QEMU_EXTERN_C int daemon(int, int);
+ 
+ #if defined(CONFIG_POSIX) && !defined(EMSCRIPTEN)
+ #include "system/os-posix.h"
++#ifdef __OHOS__
+ #include <sys/prctl.h>
+ #define PRCTL_SET_JITFORT   0x6a6974
+ #endif
++#endif
+ 
+ #if defined(EMSCRIPTEN)
+ #include "system/os-wasm.h"
+diff --git a/linux-user/elfload.c b/linux-user/elfload.c
+index 78958b2f..ebee497f 100644
+--- a/linux-user/elfload.c
++++ b/linux-user/elfload.c
+@@ -2791,7 +2791,11 @@ static int pgb_try_mmap(uintptr_t addr, uintptr_t addr_last, bool keep)
+     size_t size = addr_last - addr + 1;
+     void *p = mmap((void *)addr, size, PROT_NONE,
+                    MAP_ANONYMOUS | MAP_PRIVATE |
++#ifdef __OHOS__
+                    MAP_NORESERVE, -1, 0);
++#else
++                   MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
++#endif
+     int ret;
+ 
+     if (p == MAP_FAILED) {
+diff --git a/linux-user/mmap.c b/linux-user/mmap.c
+index a1a5248f..26154aa8 100644
+--- a/linux-user/mmap.c
++++ b/linux-user/mmap.c
+@@ -372,7 +372,11 @@ static bool mmap_frag(abi_ulong real_start, abi_ulong start, abi_ulong last,
+         //  unset MAP_FIXED_NOREPLACE for OHOS
+         void *p = mmap(host_start, host_page_size,
+                        target_to_host_prot(prot),
++#ifdef __OHOS__
+                        flags & (~MAP_FIXED_NOREPLACE) | MAP_ANONYMOUS, -1, 0);
++#else
++                       flags | MAP_ANONYMOUS, -1, 0);
++#endif
+         if (p != host_start) {
+             if (p != MAP_FAILED) {
+                 do_munmap(p, host_page_size);
+@@ -606,7 +610,11 @@ static abi_long mmap_h_eq_g(abi_ulong start, abi_ulong len,
+     }
+ 
+     //  unset MAP_FIXED_NOREPLACE for OHOS
++#ifdef __OHOS__
+     p = mmap(want_p, len, host_prot, flags & (~MAP_FIXED_NOREPLACE), fd, offset);
++#else
++    p = mmap(want_p, len, host_prot, flags, fd, offset);
++#endif
+     if (p == MAP_FAILED) {
+         return -1;
+     }
+@@ -688,9 +696,17 @@ static abi_long mmap_h_lt_g(abi_ulong start, abi_ulong len, int host_prot,
+     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+         //  unset MAP_FIXED_NOREPLACE for OHOS
+         if (fileend_adj) {
++#ifdef __OHOS__
+             p = mmap(want_p, len, host_prot, flags & (~MAP_FIXED_NOREPLACE) | MAP_ANONYMOUS, -1, 0);
++#else
++            p = mmap(want_p, len, host_prot, flags | MAP_ANONYMOUS, -1, 0);
++#endif
+         } else {
++#ifdef __OHOS__
+             p = mmap(want_p, len, host_prot, flags & (~MAP_FIXED_NOREPLACE), fd, offset);
++#else
++            p = mmap(want_p, len, host_prot, flags, fd, offset);
++#endif
+         }
+         if (p != want_p) {
+             if (p != MAP_FAILED) {
+@@ -702,7 +718,6 @@ static abi_long mmap_h_lt_g(abi_ulong start, abi_ulong len, int host_prot,
+         }
+ 
+         if (fileend_adj) {
+-            //  unset MAP_FIXED_NOREPLACE for OHOS
+             void *t = mmap(p, len - fileend_adj, host_prot,
+                            (flags & ~MAP_FIXED_NOREPLACE) | MAP_FIXED,
+                            fd, offset);
+@@ -878,13 +893,26 @@ static abi_long mmap_h_gt_g(abi_ulong start, abi_ulong len,
+ 
+     //  unset MAP_FIXED_NOREPLACE for OHOS
+     if (flags & MAP_ANONYMOUS) {
++#ifdef __OHOS__
+         p = mmap(want_p, host_len, host_prot, flags & (~MAP_FIXED_NOREPLACE), -1, 0);
++#else
++        p = mmap(want_p, host_len, host_prot, flags, -1, 0);
++#endif
+     } else if (!misaligned_offset) {
++#ifdef __OHOS__
+         p = mmap(want_p, host_len, host_prot, flags & (~MAP_FIXED_NOREPLACE), fd,
+                  offset + real_start - start);
++#else
++        p = mmap(want_p, host_len, host_prot, flags, fd,
++                 offset + real_start - start);
++#endif
+     } else {
+         p = mmap(want_p, host_len, host_prot | PROT_WRITE,
++#ifdef __OHOS__
+                  flags & (~MAP_FIXED_NOREPLACE) | MAP_ANONYMOUS, -1, 0);
++#else
++                 flags | MAP_ANONYMOUS, -1, 0);
++#endif
+     }
+     if (p != want_p) {
+         if (p != MAP_FAILED) {
+diff --git a/meson.build b/meson.build
+index 13f07975..aa24d257 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1042,18 +1042,36 @@ have_xen_pci_passthrough = get_option('xen_pci_passthrough') \
+ # You should also check if any of the glib.version() checks
+ # below can also be removed.
+ glib_req_ver = '>=2.66.0'
+-# always link glib and gmodule statically on OHOS
+-glib_pc = dependency('glib-2.0', version: glib_req_ver, required: true,
+-                    method: 'pkg-config', static: true)
+-glib_cflags = []
+-if enable_modules
+-  gmodule = dependency('gmodule-export-2.0', version: glib_req_ver, required: true,
+-                       method: 'pkg-config', static: true)
+-elif get_option('plugins')
+-  gmodule = dependency('gmodule-no-export-2.0', version: glib_req_ver, required: true,
+-                       method: 'pkg-config', static: true)
++# OHOS needs glib and gmodule linked statically.  Note that host_machine.system()
++# is 'linux' for the OHOS target as well (OHOS compilers define __linux__), so
++# detect it from the compiler-defined __OHOS__ macro instead.  Host builds keep
++# the upstream dynamic dependency.
++if cc.get_define('__OHOS__') != ''
++  glib_pc = dependency('glib-2.0', version: glib_req_ver, required: true,
++                      method: 'pkg-config', static: true)
++  glib_cflags = []
++  if enable_modules
++    gmodule = dependency('gmodule-export-2.0', version: glib_req_ver, required: true,
++                         method: 'pkg-config', static: true)
++  elif get_option('plugins')
++    gmodule = dependency('gmodule-no-export-2.0', version: glib_req_ver, required: true,
++                         method: 'pkg-config', static: true)
++  else
++    gmodule = not_found
++  endif
+ else
+-  gmodule = not_found
++  glib_pc = dependency('glib-2.0', version: glib_req_ver, required: true,
++                      method: 'pkg-config')
++  glib_cflags = []
++  if enable_modules
++    gmodule = dependency('gmodule-export-2.0', version: glib_req_ver, required: true,
++                         method: 'pkg-config')
++  elif get_option('plugins')
++    gmodule = dependency('gmodule-no-export-2.0', version: glib_req_ver, required: true,
++                         method: 'pkg-config')
++  else
++    gmodule = not_found
++  endif
+ endif
+ 
+ # This workaround is required due to a bug in pkg-config file for glib as it
+diff --git a/tcg/i386/tcg-target.c.inc b/tcg/i386/tcg-target.c.inc
+index 240ac15a..9e5b2497 100644
+--- a/tcg/i386/tcg-target.c.inc
++++ b/tcg/i386/tcg-target.c.inc
+@@ -2123,10 +2123,14 @@ static HostAddress x86_guest_base = {
+ #if defined(__x86_64__) && defined(__linux__)
+ # include <asm/prctl.h>
+ # include <sys/prctl.h>
++#ifdef __OHOS__
+ int arch_prctl(int code, unsigned long addr)
+ {
+     return syscall(SYS_arch_prctl, code, addr);
+ }
++#else
++int arch_prctl(int code, unsigned long addr);
++#endif
+ static inline int setup_guest_base_seg(void)
+ {
+     if (arch_prctl(ARCH_SET_GS, guest_base) == 0) {
+diff --git a/tcg/region.c b/tcg/region.c
+index 4c63893e..b9275589 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -583,13 +583,17 @@ static int alloc_code_gen_buffer_splitwx_memfd(size_t size, Error **errp)
+         goto fail;
+     }
+ 
++#ifdef __OHOS__
+     //  required by OHOS
+     prctl(PRCTL_SET_JITFORT, 0, 0);
++#endif
+ 
+     buf_rx = mmap(NULL, size, host_prot_read_exec(), MAP_SHARED, fd, 0);
+ 
++#ifdef __OHOS__
+     //  required by OHOS
+     prctl(PRCTL_SET_JITFORT, 0, 1);
++#endif
+ 
+     if (buf_rx == MAP_FAILED) {
+         error_setg_errno(errp, errno,
+diff --git a/util/osdep.c b/util/osdep.c
+index 56bf1036..36c6cba9 100644
+--- a/util/osdep.c
++++ b/util/osdep.c
+@@ -84,6 +84,7 @@ static int qemu_mprotect__osdep(void *addr, size_t size, int prot)
+     }
+     return 0;
+ #else
++#ifdef __OHOS__
+     if (prot & PROT_EXEC) {
+         //  required by OHOS
+         prctl(PRCTL_SET_JITFORT, 0, 0);
+@@ -94,6 +95,9 @@ static int qemu_mprotect__osdep(void *addr, size_t size, int prot)
+         prctl(PRCTL_SET_JITFORT, 0, 1);
+     }
+     if (ret) {
++#else
++    if (mprotect(addr, size, prot)) {
++#endif
+         error_report("%s: mprotect failed: %s", __func__, strerror(errno));
+         return -1;
+     }

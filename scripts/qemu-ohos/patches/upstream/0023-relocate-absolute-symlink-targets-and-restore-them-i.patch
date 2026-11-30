@@ -1,0 +1,188 @@
+From 23e066708fbf870db701b5277e102a20d013f039 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 17 Oct 2026 19:38:27 +0800
+Subject: [PATCH 23/33] relocate absolute symlink targets and restore them in
+ readlink
+
+symlink()/symlinkat() stored the guest target verbatim, so an absolute target
+such as /etc became a real host symlink that the host kernel resolved outside
+the rootfs.  Relocate absolute targets that are not already under the rootfs
+base and not /mnt/host-root/... paths; leave relative targets alone.  readlink
+then round-trips: it restores a stored target under the rootfs base back to its
+guest-visible form and passes anything else through unchanged.
+
+Also drop the redundant separator when relocating absolute paths so the
+relocated host path is <base>/etc instead of <base>//etc, which keeps the
+readlink round-trip exact.
+---
+ include/qemu/path.h  |  2 ++
+ linux-user/syscall.c | 14 ++++++---
+ util/path.c          | 70 ++++++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 80 insertions(+), 6 deletions(-)
+
+diff --git a/include/qemu/path.h b/include/qemu/path.h
+index 21e4606d..baee0caf 100644
+--- a/include/qemu/path.h
++++ b/include/qemu/path.h
+@@ -3,7 +3,9 @@
+ 
+ void init_paths(const char *prefix);
+ char *relocate_path_at(int host_dirfd, const char *guest_path, char *out, bool follow_symlink);
++char *relocate_symlink_target(const char *target, char *out);
+ char *restore_path(const char* host_path, char* out);
++char *restore_symlink_target(const char* host_path, char* out);
+ char* resolve_with_path_env(const char* path_env, int dirfd, const char* name, char* out);
+ char* resolve_abs_with_cwd(const char* path, char* out);
+ 
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+index ea1163f4..246de659 100644
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -8636,7 +8636,7 @@ ssize_t do_guest_readlink(const char *pathname, char *buf, size_t bufsiz)
+             memcpy(tmp, buf, ret);
+             tmp[ret] = '\0';
+ 
+-            restore_path(tmp, reloc);
++            restore_symlink_target(tmp, reloc);
+ 
+             snprintf(buf, bufsiz, "%s", reloc);
+             ret = MIN(strlen(reloc), bufsiz);
+@@ -10766,12 +10766,15 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+     case TARGET_NR_symlink:
+         {
+             void *p2;
++            char reloc_target[PATH_MAX];
+             p = lock_user_string(arg1);
+             p2 = lock_user_string(arg2);
+             if (!p || !p2)
+                 ret = -TARGET_EFAULT;
+             else
+-                ret = get_errno(symlink(p, relocate_path_at(AT_FDCWD, p2, reloc, false)));
++                ret = get_errno(symlink(
++                    relocate_symlink_target(p, reloc_target),
++                    relocate_path_at(AT_FDCWD, p2, reloc, false)));
+             unlock_user(p2, arg2, 0);
+             unlock_user(p, arg1, 0);
+         }
+@@ -10781,12 +10784,15 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+     case TARGET_NR_symlinkat:
+         {
+             void *p2;
++            char reloc_target[PATH_MAX];
+             p  = lock_user_string(arg1);
+             p2 = lock_user_string(arg3);
+             if (!p || !p2)
+                 ret = -TARGET_EFAULT;
+             else
+-                ret = get_errno(symlinkat(p, arg2, relocate_path_at(arg2, p2, reloc, false)));
++                ret = get_errno(symlinkat(
++                    relocate_symlink_target(p, reloc_target), arg2,
++                    relocate_path_at(arg2, p2, reloc, false)));
+             unlock_user(p2, arg3, 0);
+             unlock_user(p, arg1, 0);
+         }
+@@ -10832,7 +10838,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+                     memcpy(tmp, p2, ret);
+                     tmp[ret] = '\0';
+ 
+-                    restore_path(tmp, reloc);
++                    restore_symlink_target(tmp, reloc);
+ 
+                     snprintf(p2, arg4, "%s", reloc);
+                     ret = MIN(strlen(reloc), arg4);
+diff --git a/util/path.c b/util/path.c
+index d9e13f95..aa98082b 100644
+--- a/util/path.c
++++ b/util/path.c
+@@ -84,9 +84,8 @@ const char* do_relocate_path(const char* guest, char* out)
+             strcpy(host_path, guest + strlen("/mnt/host-root"));
+         }
+         else {
+-            //  absolute
++            //  absolute (guest already starts with '/')
+             strcpy(host_path, base);
+-            strcat(host_path, "/");
+             strcat(host_path, guest);
+         }
+     }
+@@ -345,6 +344,35 @@ char* relocate_path_at(int host_dirfd, const char* guest_path, char* out, bool f
+     return out;
+ }
+ 
++/*
++ * Relocate the target string of a symlink.  Symlink targets are stored
++ * verbatim by the host kernel, so an absolute target must be rewritten to the
++ * relocated host path, otherwise following the link would escape the guest
++ * rootfs.  Relative targets are resolved against the link's own directory
++ * (already inside the rootfs) and must be left alone, and /mnt/host-root/...
++ * targets already denote host paths and are left alone too.
++ */
++char* relocate_symlink_target(const char* target, char* out)
++{
++    strncpy(out, target, PATH_MAX - 1);
++    out[PATH_MAX - 1] = '\0';
++
++    if (!base || target[0] != '/') {
++        //  relative target (or no rootfs configured): leave untouched
++        return out;
++    }
++    if (strcmp(target, "/mnt/host-root") == 0
++        || strstr(target, "/mnt/host-root/") == target) {
++        //  already a host path
++        return out;
++    }
++    if (strstr(target, base) == target) {
++        //  already inside the rootfs
++        return out;
++    }
++    return relocate_path_at(AT_FDCWD, target, out, false);
++}
++
+ char* restore_path(const char* host_path, char* out)
+ {
+     if (host_path[0] != '/') {
+@@ -376,6 +404,44 @@ reuse:
+     return out;
+ }
+ 
++/*
++ * Convert the raw contents of a symlink back to the path a guest expects to
++ * read from readlink(2).  A target under the rootfs base is a host path this
++ * layer created and is restored to its guest-relative form; anything else is
++ * already a guest-visible path (an absolute guest path, e.g. one baked into an
++ * extracted rootfs, or an explicit /mnt/host-root/... host path) and is
++ * returned unchanged.
++ */
++char* restore_symlink_target(const char* host_path, char* out)
++{
++    if (!base || host_path[0] != '/') {
++        goto reuse;
++    }
++
++    char buf_base[PATH_MAX];
++    strcpy(buf_base, base);
++    int len = strlen(buf_base);
++    if (len == 0 || buf_base[len - 1] != '/') {
++        strcat(buf_base, "/");
++    }
++
++    if (strcmp(host_path, base) == 0) {
++        //  root of rootfs
++        strcpy(out, "/");
++        return out;
++    }
++    if (strstr(host_path, buf_base) == host_path) {
++        strcpy(out, host_path + strlen(buf_base) - 1);
++        return out;
++    }
++
++reuse:
++    //  not a relocated host path: already a guest-visible path
++    strncpy(out, host_path, PATH_MAX - 1);
++    out[PATH_MAX - 1] = '\0';
++    return out;
++}
++
+ char* resolve_with_path_env(const char* path_env, int dirfd, const char* name, char* out)
+ {
+     if (!path_env || !name || !out) return NULL;

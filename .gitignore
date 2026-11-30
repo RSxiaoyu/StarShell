@@ -33,6 +33,7 @@
 
 # Local experiments / captures / agent config
 /.agents/
+/.exp-tmp/
 /1/
 /entry/1/
 /ss_*.png
@@ -45,6 +46,12 @@
 # Cross-built guest glibc shims
 /entry/src/main/resources/rawfile/glibc-x86_64/
 
+# libqemu_aarch64.so build output (scripts/qemu-ohos/build.sh)
+/scripts/qemu-ohos/build/
+
 # Python bytecode
 __pycache__/
 *.pyc
+# Acceptance probe build outputs (tests/static-elf)
+/tests/static-elf/go/out/
+/tests/static-elf/fs/out/

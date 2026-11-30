@@ -1,0 +1,35 @@
+From 164a51b4cf5dd25138c86bba79675de4ed623868 Mon Sep 17 00:00:00 2001
+From: hackeris <hackeris@qq.com>
+Date: Sat, 17 Oct 2026 18:53:58 +0800
+Subject: [PATCH 18/33] path: write resolved host path and honor
+ convert_to_abs_path failure
+
+---
+ util/path.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/util/path.c b/util/path.c
+index ff28f361..d9e13f95 100644
+--- a/util/path.c
++++ b/util/path.c
+@@ -119,6 +119,7 @@ static bool convert_to_abs_path(int host_dirfd, const char* guest_path, char* ou
+         //  not in base
+         char host_full_path[PATH_MAX];
+         snprintf(host_full_path, sizeof(host_full_path), "%s/%s", host_path, guest_path);
++        strcpy(out, host_full_path);
+         return true;
+     }
+ 
+@@ -323,7 +324,11 @@ static bool real_exists(const char* path)
+ char* relocate_path_at(int host_dirfd, const char* guest_path, char* out, bool follow_symlink)
+ {
+     char host_full_path[PATH_MAX];
+-    convert_to_abs_path(host_dirfd, guest_path, host_full_path);
++    if (!convert_to_abs_path(host_dirfd, guest_path, host_full_path)) {
++        strncpy(out, guest_path, PATH_MAX - 1);
++        out[PATH_MAX - 1] = '\0';
++        return out;
++    }
+ 
+     if (follow_symlink
+         && !skip_relocation(guest_path)
