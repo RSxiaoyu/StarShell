@@ -264,6 +264,16 @@ pub(crate) fn reap_driver_detached(driver: Option<Box<dyn SessionDriver>>) {
         .spawn(move || drop(driver));
 }
 
+/// Reaps several former session drivers on a detached thread (reset flow).
+pub(crate) fn reap_drivers_detached(mut drivers: Vec<Box<dyn SessionDriver>>) {
+    if drivers.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("starshell-reap-all".to_string())
+        .spawn(move || drivers.clear());
+}
+
 /// Writes UTF-8 input bytes (IME, virtual keys, commands) into the active SoftPTY.
 #[napi]
 pub fn write_input(data: String) -> Result<bool> {
@@ -490,9 +500,18 @@ pub fn create_tab() -> Result<u32> {
         .as_mut()
         .ok_or_else(|| bridge_error("terminal surface is not ready"))?;
     let idx = state.active_tab;
-    let (cols, rows) = {
-        let vt = &state.tabs[idx].vt;
-        (vt.cols(), vt.rows())
+    // The reset flow closes every session, so a new tab may be the first one.
+    let (cols, rows) = match state.tabs.get(idx) {
+        Some(tab) => (tab.vt.cols(), tab.vt.rows()),
+        None => {
+            let cols = ((state.width as f32 - SIDE_PAD_PX * 2.0) / state.cell_w_px.max(1.0))
+                .floor()
+                .clamp(20.0, 240.0) as u16;
+            let rows = ((state.height as f32 - TOP_PAD_PX - 16.0) / state.cell_h_px.max(1.0))
+                .floor()
+                .clamp(8.0, 120.0) as u16;
+            (cols, rows)
+        }
     };
     let id = state.next_tab_id;
     let mut vt = VtTerminal::new(cols, rows)
@@ -578,6 +597,38 @@ pub fn close_tab(tab_id: u32) -> Result<u32> {
     wake_render_thread();
     reap_driver_detached(removed_driver);
     Ok(next_active)
+}
+
+/// Kills every live session and leaves the bridge with no tabs.
+///
+/// Used by the "reset Linux environment" flow: all guests must be gone before the
+/// sysroot directory is renamed, and a fresh bash session is requested afterwards.
+#[napi]
+pub fn close_all_sessions() -> u32 {
+    let mut removed = Vec::new();
+    {
+        let Ok(mut guard) = STATE.lock() else {
+            return 0;
+        };
+        let Some(state) = guard.as_mut() else {
+            return 0;
+        };
+        for tab in state.tabs.drain(..) {
+            if let Some(driver) = tab.driver {
+                removed.push(driver);
+            }
+        }
+        state.active_tab = 0;
+        state.known_kitty_images.clear();
+        state.force_render = true;
+        let _ = finish_mutation(state, true);
+    }
+    wake_render_thread();
+    let count = removed.len() as u32;
+    shell_log!(LOG_INFO, "closed all sessions count={count}");
+    // Killing and reaping the guests can block: do it off the state lock.
+    reap_drivers_detached(removed);
+    count
 }
 
 /// Updates font scale from pinch-to-zoom and reflows the terminal grid.

@@ -12,7 +12,7 @@ use term_vt::{VtTerminal, cell_flags};
 use crate::render_engine::{BuildOutcome, FramePlan, RenderEngine, cursor_key, layout_key};
 
 use crate::{
-    BASE_FONT_PX, EVENT_RENDER_ERROR, EVENT_SESSION_CHANGED, LOG_ERROR, LOG_WARN,
+    BASE_FONT_PX, EVENT_RENDER_ERROR, EVENT_SESSION_CHANGED, LOG_ERROR, LOG_INFO, LOG_WARN,
     SIDE_PAD_PX, STATE, TOP_PAD_PX, log_message, notify_event, shell_log,
 };
 
@@ -20,6 +20,7 @@ static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 static RENDER_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
 static RENDER_THREAD_SPAWN: Mutex<()> = Mutex::new(());
 static RENDER_FLIGHT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static NO_SESSIONS_LOGGED: AtomicBool = AtomicBool::new(false);
 
 const MAX_PUMP_BYTES_PER_TAB: usize = 256 * 1024;
 
@@ -220,7 +221,11 @@ impl AppState {
         let cols = (usable_w / self.cell_w_px).floor().clamp(20.0, 240.0) as u16;
         let rows = (usable_h / self.cell_h_px).floor().clamp(8.0, 120.0) as u16;
         let defer_pty = self.pty_resize_dirty;
-        let tab = &mut self.tabs[self.active_tab];
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            // Reset flow: no session to reflow, keep the frame loop alive.
+            self.force_render = true;
+            return;
+        };
         if cols != tab.vt.cols() || rows != tab.vt.rows() {
             if let Err(err) = tab.vt.resize(cols, rows, self.cell_w_px as u32, self.cell_h_px as u32) {
                 shell_log!(LOG_ERROR, "vt resize failed: {err}");
@@ -244,7 +249,9 @@ impl AppState {
             return;
         }
         self.pty_resize_dirty = false;
-        let tab = &mut self.tabs[self.active_tab];
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
         let (cols, rows) = (tab.vt.cols(), tab.vt.rows());
         if let Some(driver) = tab.driver.as_mut()
             && let Err(err) = driver.resize(cols, rows)
@@ -334,7 +341,10 @@ fn capture_frame_plan(
     force: bool,
 ) -> FramePlan {
     if state.tabs.is_empty() {
-        shell_log!(LOG_WARN, "capture_frame_plan: no sessions yet");
+        // The reset flow intentionally runs with zero sessions for a while.
+        if !NO_SESSIONS_LOGGED.swap(true, Ordering::Relaxed) {
+            shell_log!(LOG_INFO, "capture_frame_plan: no sessions yet");
+        }
         return FramePlan {
             tab_id: 0,
             extent: (state.width.max(1), state.height.max(1)),
@@ -357,6 +367,7 @@ fn capture_frame_plan(
             want_frame: false,
         };
     }
+    NO_SESSIONS_LOGGED.store(false, Ordering::Relaxed);
     let idx = state.active_tab.min(state.tabs.len().saturating_sub(1));
     let width = state.width;
     let height = state.height;

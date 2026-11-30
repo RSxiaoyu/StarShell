@@ -1,0 +1,366 @@
+/*
+ * Linux runtime rootfs management: initial staging plus the "reset Linux
+ * environment" flow used by the settings sheet.
+ *
+ * The reset reuses the same safe upgrade path as a bundled rootfs version
+ * bump: kill guests, protect /root, atomically rename the old sysroot aside,
+ * re-extract the bundled Ubuntu archive, then restore /root and spawn a fresh
+ * bash session. Nothing is downloaded and no user data outside /root is kept.
+ */
+
+import { common } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { fileIo } from '@kit.CoreFileKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { AppStorageV2 } from '@kit.ArkUI';
+import { util } from '@kit.ArkTS';
+import termBridge from 'libterm_bridge.so';
+import { RuntimeShellState } from '../state/AppShellState';
+
+const DOMAIN = 0x0000;
+const TAG = 'testTag';
+
+export const GLIBC_BUILD_TAG: string = 'ohos-2.43-r7';
+export const ROOTFS_VERSION: string = 'ubuntu-26.04-r3';
+const ABI_ARM64: string = 'arm64-v8a';
+const ABI_X86_64: string = 'x86_64';
+const ROOTFS_MIN_BYTES: number = 28000000;
+const STAGE_TIMEOUT_MS: number = 180000;
+const STAGE_POLL_MS: number = 400;
+
+export type ResetStatusSink = (status: string) => void;
+
+function runtimeState(): RuntimeShellState {
+  return AppStorageV2.connect(RuntimeShellState, 'starshell_runtime', () => new RuntimeShellState())!;
+}
+
+export function runtimeAbi(): string {
+  try {
+    if (deviceInfo.abiList.includes('x86_64')) {
+      return ABI_X86_64;
+    }
+  } catch (err) {
+    hilog.warn(DOMAIN, TAG, 'deviceInfo unavailable: %{public}s', JSON.stringify(err));
+  }
+  return ABI_ARM64;
+}
+
+function isX86(abi: string): boolean {
+  return abi === ABI_X86_64;
+}
+
+function rootfsRawPath(abi: string): string {
+  return isX86(abi) ? 'rootfs-x86_64/ubuntu-base.tar.gz' : 'rootfs/ubuntu-base.tar.gz';
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve: () => void) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    return await fileIo.access(path);
+  } catch (_err) {
+    return false;
+  }
+}
+
+async function writeText(path: string, text: string): Promise<void> {
+  const fd = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+  try {
+    await fileIo.write(fd.fd, new util.TextEncoder().encodeInto(text).buffer);
+  } finally {
+    await fileIo.close(fd);
+  }
+}
+
+async function copyRawAsset(ctx: common.UIAbilityContext, rawPath: string, dest: string): Promise<void> {
+  const bytes = await ctx.resourceManager.getRawFileContent(rawPath);
+  const fd = await fileIo.open(dest, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+  try {
+    await fileIo.write(fd.fd, bytes.buffer);
+  } finally {
+    await fileIo.close(fd);
+  }
+}
+
+async function removePath(path: string): Promise<void> {
+  if (!(await exists(path))) {
+    return;
+  }
+  try {
+    await fileIo.rmdir(path);
+  } catch (err) {
+    hilog.warn(DOMAIN, TAG, 'remove %{public}s failed: %{public}s', path, JSON.stringify(err));
+  }
+}
+
+/** Installs the runtime files that live inside the sysroot (certs, scripts, locale). */
+export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: string): Promise<void> {
+  try {
+    const filesDir = ctx.filesDir;
+    const sysroot = `${filesDir}/sysroot`;
+    const glibcDir = `${filesDir}/glibc-ohos`;
+    const localeDir = `${sysroot}/usr/lib/locale/C.utf8`;
+    for (const dir of [`${filesDir}/tmp`, glibcDir, sysroot, `${sysroot}/root`, `${sysroot}/usr`,
+      `${sysroot}/usr/local`, `${sysroot}/usr/local/bin`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`,
+      localeDir, `${sysroot}/tmp`, `${sysroot}/var/tmp`, `${sysroot}/usr/sbin`, `${sysroot}/etc`,
+      `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
+      if (!(await fileIo.access(dir))) {
+        await fileIo.mkdir(dir, true);
+      }
+    }
+    const rm = ctx.resourceManager;
+    const expectedTag = `${GLIBC_BUILD_TAG}:${abi}`;
+    const buildTagPath = `${glibcDir}/.glibc-build`;
+    let refreshGlibc = true;
+    try {
+      if (await fileIo.access(buildTagPath)) {
+        const currentTag = (await fileIo.readText(buildTagPath)).trim();
+        refreshGlibc = currentTag !== expectedTag;
+      }
+    } catch (err) {
+      refreshGlibc = true;
+    }
+    const installRaw = async (rawPath: string, dest: string, force: boolean = false): Promise<void> => {
+      if (!force && (await fileIo.access(dest))) {
+        return;
+      }
+      const data = await rm.getRawFileContent(rawPath);
+      const tmpDest = `${dest}.tmp`;
+      const fd = await fileIo.open(tmpDest, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      try {
+        await fileIo.write(fd.fd, data.buffer);
+      } finally {
+        await fileIo.close(fd);
+      }
+      await fileIo.rename(tmpDest, dest);
+    };
+    await installRaw('ssl/cacert.pem', `${sysroot}/etc/ssl/certs/ca-certificates.crt`, true);
+    await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);
+    await installRaw('scripts/e2e_journey.sh', `${sysroot}/usr/local/bin/e2e_journey.sh`, true);
+    await installRaw('scripts/vt_visual_check.sh', `${sysroot}/usr/local/bin/vt_visual_check.sh`, true);
+    if (!isX86(abi)) {
+      await installRaw('glibc/ld-linux-aarch64.so.1', `${glibcDir}/ld-linux-aarch64.so.1`, true);
+      await installRaw('glibc/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, true);
+      for (const lib of ['libc.so.6', 'libm.so.6', 'libresolv.so.2', 'libpthread.so.0', 'libdl.so.2',
+        'librt.so.1', 'libnss_dns.so.2', 'libnss_files.so.2']) {
+        await installRaw(`glibc/${lib}`, `${glibcDir}/${lib}`, refreshGlibc || lib === 'libc.so.6');
+      }
+    }
+    if (refreshGlibc) {
+      await writeText(buildTagPath, expectedTag);
+      hilog.info(DOMAIN, TAG, 'runtime build refreshed: %{public}s', expectedTag);
+    }
+    for (const lc of ['LC_ADDRESS', 'LC_COLLATE', 'LC_CTYPE', 'LC_IDENTIFICATION', 'LC_MEASUREMENT',
+      'LC_MONETARY', 'LC_NAME', 'LC_NUMERIC', 'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME']) {
+      await installRaw(`locale/C.utf8/${lc}`, `${localeDir}/${lc}`);
+    }
+  } catch (err) {
+    hilog.error(DOMAIN, TAG, 'Failed to stage runtime: %{public}s', JSON.stringify(err));
+  }
+}
+
+async function ensureRootfsArchiveAsync(ctx: common.UIAbilityContext, abi: string): Promise<string> {
+  const archive = `${ctx.filesDir}/rootfs-${abi}.tar.gz`;
+  let ready = false;
+  try {
+    ready = (await fileIo.stat(archive)).size >= ROOTFS_MIN_BYTES;
+  } catch (_err) {
+    ready = false;
+  }
+  if (!ready) {
+    const rawPath = rootfsRawPath(abi);
+    await copyRawAsset(ctx, rawPath, archive);
+    hilog.info(DOMAIN, TAG, 'rootfs archive copied from rawfile/%{public}s', rawPath);
+  }
+  return archive;
+}
+
+async function waitForRootfsStage(): Promise<void> {
+  const deadline = Date.now() + STAGE_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const stage = termBridge.rootfsStageStatus();
+    if (stage.state === 2) {
+      return;
+    }
+    if (stage.state === 3) {
+      throw new Error(stage.detail.length > 0 ? stage.detail : 'rootfs 解包失败');
+    }
+    await sleep(STAGE_POLL_MS);
+  }
+  throw new Error('rootfs 解包超时');
+}
+
+/** Initial startup path: version bump handling + async staging. */
+export async function initRuntimeAsync(ctx: common.UIAbilityContext, abi: string): Promise<void> {
+  const filesDir = ctx.filesDir;
+  const sysroot = `${filesDir}/sysroot`;
+  try {
+    if (!termBridge.prepareRuntimeAbi(sysroot, abi)) {
+      hilog.error(DOMAIN, TAG, 'prepareRuntimeAbi failed for %{public}s', abi);
+    }
+  } catch (err) {
+    hilog.error(DOMAIN, TAG, 'prepareRuntimeAbi threw: %{public}s', JSON.stringify(err));
+  }
+  const versionPath = `${sysroot}/.starshell-rootfs-version`;
+  let versionMatch = false;
+  try {
+    if (await fileIo.access(versionPath)) {
+      versionMatch = (await fileIo.readText(versionPath)).trim() === ROOTFS_VERSION;
+    }
+  } catch (_err) {
+    versionMatch = false;
+  }
+  if (!versionMatch) {
+    const oldSysroot = `${filesDir}/sysroot.old-${Date.now()}`;
+    try {
+      if (await fileIo.access(sysroot)) {
+        await fileIo.rename(sysroot, oldSysroot);
+        hilog.info(DOMAIN, TAG, 'moved old sysroot for rootfs upgrade -> %{public}s', ROOTFS_VERSION);
+        fileIo.rmdir(oldSysroot).catch((err: Error) => {
+          hilog.warn(DOMAIN, TAG, 'async rmdir old sysroot failed: %{public}s', JSON.stringify(err));
+        });
+      }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'move old sysroot failed: %{public}s', JSON.stringify(err));
+    }
+    const archive = `${filesDir}/rootfs-${abi}.tar.gz`;
+    try {
+      if (await fileIo.access(archive)) {
+        await fileIo.unlink(archive);
+      }
+    } catch (_err) {
+      // Ignore if archive does not exist.
+    }
+    termBridge.prepareRuntimeAbi(sysroot, abi);
+  }
+  await stageRuntimeAsync(ctx, abi);
+  await ensureRootfsAsync(ctx, abi);
+}
+
+/** Copies/extracts the bundled Ubuntu base when it is not staged yet. */
+export async function ensureRootfsAsync(ctx: common.UIAbilityContext, abi: string): Promise<void> {
+  try {
+    const filesDir = ctx.filesDir;
+    const sysroot = `${filesDir}/sysroot`;
+    const marker = `${sysroot}/.starshell-rootfs`;
+    const versionPath = `${sysroot}/.starshell-rootfs-version`;
+    let versionMatch = false;
+    try {
+      if (await fileIo.access(versionPath)) {
+        versionMatch = (await fileIo.readText(versionPath)).trim() === ROOTFS_VERSION;
+      }
+    } catch (_err) {
+      versionMatch = false;
+    }
+    if ((await fileIo.access(marker)) && versionMatch) {
+      hilog.info(DOMAIN, TAG, 'rootfs already staged (%{public}s)', ROOTFS_VERSION);
+      runtimeState().rootfsStaged = true;
+      return;
+    }
+    const archive = await ensureRootfsArchiveAsync(ctx, abi);
+    await writeText(versionPath, `${ROOTFS_VERSION}\n`);
+    if (!termBridge.startRootfsStage(archive, sysroot)) {
+      hilog.warn(DOMAIN, TAG, 'rootfs staging already running');
+    }
+  } catch (err) {
+    hilog.error(DOMAIN, TAG, 'ensureRootfs failed: %{public}s', JSON.stringify(err));
+    runtimeState().rootfsError = 'rootfs 准备失败';
+  }
+}
+
+/**
+ * Rebuilds the Linux environment with the bundled rootfs.
+ *
+ * Sessions are killed first, /root is optionally parked outside the sysroot,
+ * the old sysroot is renamed away (atomic), the bundled archive is extracted
+ * again, and a fresh bash session is spawned. Any failure rolls the old sysroot
+ * back so the user never ends up without a working shell.
+ */
+export async function resetLinuxEnvironment(ctx: common.UIAbilityContext, abi: string,
+  preserveRoot: boolean, onStatus: ResetStatusSink): Promise<void> {
+  const filesDir = ctx.filesDir;
+  const sysroot = `${filesDir}/sysroot`;
+  const stamp = Date.now();
+  const oldSysroot = `${filesDir}/sysroot.old-${stamp}`;
+  const preservedRoot = `${filesDir}/root-preserved-${stamp}`;
+  let movedRoot = false;
+  let movedSysroot = false;
+
+  onStatus('正在关闭全部会话…');
+  termBridge.closeAllSessions();
+  for (let i = 0; i < 20; i++) {
+    await sleep(100);
+    try {
+      if (termBridge.listTabs().length === 0) {
+        break;
+      }
+    } catch (_err) {
+      break;
+    }
+  }
+
+  try {
+    if (preserveRoot && (await exists(`${sysroot}/root`))) {
+      onStatus('正在保护 /root 个人目录…');
+      await fileIo.rename(`${sysroot}/root`, preservedRoot);
+      movedRoot = true;
+    }
+    onStatus('正在备份旧环境…');
+    if (await exists(sysroot)) {
+      await fileIo.rename(sysroot, oldSysroot);
+      movedSysroot = true;
+    }
+    fileIo.rmdir(oldSysroot).catch((err: Error) => {
+      hilog.warn(DOMAIN, TAG, 'async rmdir old sysroot failed: %{public}s', JSON.stringify(err));
+    });
+
+    onStatus('正在解包内置 Ubuntu rootfs…');
+    termBridge.prepareRuntimeAbi(sysroot, abi);
+    const archive = await ensureRootfsArchiveAsync(ctx, abi);
+    await writeText(`${sysroot}/.starshell-rootfs-version`, `${ROOTFS_VERSION}\n`);
+    if (!termBridge.startRootfsStage(archive, sysroot)) {
+      throw new Error('rootfs 解包启动失败（可能已有解包任务在运行）');
+    }
+    await waitForRootfsStage();
+
+    if (movedRoot) {
+      onStatus('正在恢复 /root 个人目录…');
+      await removePath(`${sysroot}/root`);
+      await fileIo.rename(preservedRoot, `${sysroot}/root`);
+      movedRoot = false;
+    }
+    onStatus('正在恢复运行库与脚本…');
+    await stageRuntimeAsync(ctx, abi);
+    runtimeState().rootfsError = '';
+    runtimeState().rootfsStaged = true;
+
+    onStatus('正在启动新会话…');
+    termBridge.createTab();
+  } catch (err) {
+    hilog.error(DOMAIN, TAG, 'reset Linux environment failed: %{public}s', JSON.stringify(err));
+    onStatus('重置失败，正在回退旧环境…');
+    await removePath(sysroot);
+    if (movedSysroot && (await exists(oldSysroot))) {
+      try {
+        await fileIo.rename(oldSysroot, sysroot);
+      } catch (renameErr) {
+        hilog.error(DOMAIN, TAG, 'restore old sysroot failed: %{public}s', JSON.stringify(renameErr));
+      }
+    }
+    if (movedRoot && (await exists(preservedRoot)) && (await exists(`${sysroot}/root`))) {
+      await removePath(`${sysroot}/root`);
+    }
+    if (movedRoot && (await exists(preservedRoot)) && (await exists(sysroot))) {
+      try {
+        await fileIo.rename(preservedRoot, `${sysroot}/root`);
+      } catch (restoreErr) {
+        hilog.error(DOMAIN, TAG, 'restore /root failed: %{public}s', JSON.stringify(restoreErr));
+      }
+    }
+    throw err as Error;
+  }
+}

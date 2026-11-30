@@ -9,6 +9,7 @@ import { SettingsSheetContent } from '../components/SettingsSheet';
 import { ImeClient, PreviewGeometry } from '../ime/ImeClient';
 import { AppPreferences, RuntimeShellState, SessionListState, TabInfo } from '../state/AppShellState';
 import { BackgroundKeepAlive } from '../platform/BackgroundKeepAlive';
+import { resetLinuxEnvironment, runtimeAbi } from '../platform/RootfsManager';
 
 const IME_SENTINEL: string = ' ';
 
@@ -46,6 +47,10 @@ struct Index {
   private lastTabsSignature: string = '';
   private reportedRendererFailure: boolean = false;
   private notifiedRootfsError: string = '';
+  @Local showResetConfirm: boolean = false;
+  @Local resetPreserveRoot: boolean = true;
+  @Local resetBusy: boolean = false;
+  @Local resetStatus: string = '';
 
   private ensureImeClient(): ImeClient {
     if (this.imeClient === undefined) {
@@ -672,12 +677,141 @@ struct Index {
     SettingsSheetContent(this.prefs, {
       onFontScaleChange: (scale: number) => this.applyFontScale(scale),
       onCursorStyleChange: (style: number) => this.setCursorStyle(style),
-      onReset: () => this.resetTerminal()
+      onReset: () => this.resetTerminal(),
+      onResetLinux: () => this.openResetConfirm()
     })
   }
 
-  build() {
+
+  private openResetConfirm(): void {
+    this.showSettings = false;
+    this.imeClient?.hideKeyboard();
+    this.resetPreserveRoot = true;
+    this.showResetConfirm = true;
+  }
+
+  private async startLinuxReset(): Promise<void> {
+    if (this.resetBusy) {
+      return;
+    }
+    this.showResetConfirm = false;
+    this.resetBusy = true;
+    this.resetStatus = '正在准备…';
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    try {
+      await resetLinuxEnvironment(context, runtimeAbi(), this.resetPreserveRoot, (status: string) => {
+        this.resetStatus = status;
+      });
+      this.runtime.rootfsStaged = true;
+      this.runtime.rootfsError = '';
+      this.lastTabsSignature = '';
+      this.refreshTabs();
+      this.toast('Linux 环境已重置');
+    } catch (err) {
+      const error = err as Error;
+      const message = error.message !== undefined && error.message.length > 0 ? error.message : '未知错误';
+      this.toast('重置失败：' + message);
+    } finally {
+      this.resetBusy = false;
+      this.resetStatus = '';
+      this.refreshTabs();
+      this.syncPersistedSettings();
+      this.focusTerminalIme();
+    }
+  }
+
+  @Builder
+  private ResetConfirmOverlay() {
     Column() {
+      Column({ space: 14 }) {
+        Text('重置 Linux 环境？')
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#E5E9F0')
+          .width('100%')
+        Text('将删除整套 Ubuntu rootfs 并用内置镜像重新解包，所有终端会话会先被关闭，随后自动打开新的 bash。')
+          .fontSize(13)
+          .fontColor('#A8B2C4')
+          .width('100%')
+        Row({ space: 10 }) {
+          Checkbox({ name: 'preserve_root' })
+            .select(this.resetPreserveRoot)
+            .selectedColor('#7DCFFF')
+            .onChange((checked: boolean) => {
+              this.resetPreserveRoot = checked;
+            })
+          Column({ space: 2 }) {
+            Text('保留 /root 个人目录').fontSize(14).fontColor('#D8DEE9')
+            Text('.ssh / .pi / .dsh 与用户代码都会保留').fontSize(11).fontColor('#8A93A6')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        Row({ space: 12 }) {
+          Button('取消')
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(14)
+            .fontColor('#D8DEE9')
+            .backgroundColor('#1E2430')
+            .onClick(() => {
+              this.showResetConfirm = false;
+            })
+          Button('重置')
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(14)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#C42B3A')
+            .onClick(() => {
+              this.startLinuxReset();
+            })
+        }
+        .width('100%')
+      }
+      .width('86%')
+      .padding(20)
+      .borderRadius(16)
+      .backgroundColor('#10131A')
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor('#000000B8')
+  }
+
+  @Builder
+  private ResetProgressOverlay() {
+    Column({ space: 14 }) {
+      LoadingProgress()
+        .width(42)
+        .height(42)
+        .color('#7DCFFF')
+      Text('正在重置 Linux 环境')
+        .fontSize(16)
+        .fontColor('#E5E9F0')
+      Text(this.resetStatus)
+        .fontSize(13)
+        .fontColor('#A8B2C4')
+        .textAlign(TextAlign.Center)
+      Text('请保持应用在前台；完成后会自动打开新的 bash 会话')
+        .fontSize(11)
+        .fontColor('#8A93A6')
+        .textAlign(TextAlign.Center)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor('#000000D8')
+    .padding(32)
+  }
+
+  build() {
+    Stack() {
+      Column() {
       Stack({ alignContent: Alignment.TopStart }) {
         XComponent({
           id: 'starshell_surface',
@@ -903,10 +1037,20 @@ struct Index {
     .height('100%')
     .padding({ top: this.runtime.safeTop, left: this.runtime.safeLeft, right: this.runtime.safeRight })
     .backgroundColor('#000000')
-    .bindSheet(this.showSettings!!, this.SettingsSheetBuilder(), {
-      height: 360,
-      backgroundColor: '#10131A',
-      showClose: true
-    })
+      .bindSheet(this.showSettings!!, this.SettingsSheetBuilder(), {
+        height: 360,
+        backgroundColor: '#10131A',
+        showClose: true
+      })
+
+      if (this.showResetConfirm) {
+        this.ResetConfirmOverlay()
+      }
+      if (this.resetBusy) {
+        this.ResetProgressOverlay()
+      }
+    }
+    .width('100%')
+    .height('100%')
   }
 }

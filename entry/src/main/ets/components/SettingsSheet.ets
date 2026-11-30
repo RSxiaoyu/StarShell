@@ -4,6 +4,7 @@ export interface SettingsSheetCallbacks {
   onFontScaleChange: (scale: number) => void;
   onCursorStyleChange: (style: number) => void;
   onReset: () => void;
+  onResetLinux: () => void;
 }
 
 @Builder
@@ -63,6 +64,23 @@ export function SettingsSheetContent(
         .onClick(() => {
           cb.onReset();
         })
+
+      Column({ space: 8 }) {
+        Text('Linux 环境').fontSize(14).fontColor('#D8DEE9').width('100%')
+        Text('删除整套 Ubuntu rootfs 并用内置镜像重新解包；正在运行的会话会先关闭。')
+          .fontSize(12)
+          .fontColor('#8A93A6')
+          .width('100%')
+        Button('重置 Linux 环境')
+          .width('100%')
+          .height(40)
+          .fontSize(13)
+          .fontColor('#F7768E')
+          .backgroundColor('#2B1A22')
+          .onClick(() => {
+            cb.onResetLinux();
+          })
+      }
     }
     .padding(20)
     .width('100%')

@@ -39,6 +39,9 @@ export declare function closeTab(tabId: number): number
 /** Spawns a new session: real rootfs bash when the runtime is staged, otherwise the recovery mksh. */
 export declare function createTab(): number
 
+/** Kills every live session and leaves no tabs (Linux environment reset). */
+export declare function closeAllSessions(): number
+
 /** Tracks window focus (stops cursor blinking in the background). */
 export declare function setWindowActive(active: boolean): boolean
 
