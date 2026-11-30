@@ -44,29 +44,24 @@ impl Drop for RenderFlightGuard {
     }
 }
 
-/// Waits for the render thread to leave its in-flight section. Returns `false` on timeout
-/// so callers on the UI thread never block forever when the compositor is stuck.
-pub fn wait_render_flight_idle_timeout(timeout: Duration) -> bool {
+/// Blocks until the render thread leaves its in-flight section.
+///
+/// The in-flight section only contains bounded Vulkan calls (all device waits are
+/// bounded) and is abandoned through the flight guard even on panic, so waiting
+/// without a timeout is safe. It is also mandatory before destroying the surface:
+/// returning while a frame could still be in flight would leave the `VkSurfaceKHR`
+/// bound to a destroyed `OHNativeWindow` dangling.
+pub fn wait_render_flight_idle() {
     let mut in_flight = RENDER_FLIGHT
         .0
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let deadline = Instant::now() + timeout;
     while *in_flight {
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        let (guard, result) = RENDER_FLIGHT
+        in_flight = RENDER_FLIGHT
             .1
-            .wait_timeout(in_flight, deadline - now)
+            .wait(in_flight)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        in_flight = guard;
-        if result.timed_out() && *in_flight {
-            return false;
-        }
     }
-    true
 }
 
 pub fn wake_render_thread() {
@@ -162,6 +157,10 @@ pub struct TabSession {
 
 pub struct AppState {
     pub tabs: Vec<TabSession>,
+    /// Session drivers whose tab was closed by the UI thread. The render thread
+    /// may still be blocked in `poll()` on their fds, so only it may drop them,
+    /// and only after `poll()` returned.
+    pub retired_drivers: Vec<Box<dyn SessionDriver>>,
     pub active_tab: usize,
     pub next_tab_id: u32,
     pub renderer: Option<VkRenderer>,
@@ -181,7 +180,7 @@ pub struct AppState {
     pub window_active: bool,
     pub cursor_style: u8,
     pub last_blink: Instant,
-    /// Debounce for surface (keyboard/window) size changes: recompute metrics once
+    /// Debounce for window size changes: recompute metrics once
     /// the user stops dragging.  Font zoom does not use this gate: the grid must
     /// track the font immediately, only the PTY winsize notification is debounced.
     pub pending_resize_until: Option<Instant>,
@@ -190,12 +189,6 @@ pub struct AppState {
     /// PTY winsize update is waiting for `pty_resize_deadline`.
     pub pty_resize_dirty: bool,
     pub force_render: bool,
-    /// Soft keyboard height in surface px; the terminal grid never fills it.
-    pub keyboard_inset_px: u32,
-    /// Native ease-out animation towards a new keyboard height.
-    pub keyboard_anim_start: Option<Instant>,
-    pub keyboard_anim_from_px: f32,
-    pub keyboard_anim_target_px: f32,
     pub surface_gen: u64,
     /// False between XComponent surface destruction and the next creation; the render
     /// thread must not submit while the OHNativeWindow is gone.
@@ -214,88 +207,12 @@ impl AppState {
 
     /// Applies font metrics measured by the render-thread TextEngine and reflows the
     /// active VT/PTY. Called under `STATE` from the render thread only.
-    /// Starts the native keyboard animation. The platform only reports the
-    /// final height, so the render loop eases the grid from the current inset
-    /// to the target over 250 ms (fast-out/slow-in) without any JS sampling.
-    pub fn start_keyboard_animation(&mut self, target_px: u32) {
-        let target = target_px as f32;
-        if (self.keyboard_inset_px as f32 - target).abs() < 0.5
-            && self.keyboard_anim_start.is_none()
-        {
-            return;
-        }
-        self.keyboard_anim_from_px = self.keyboard_inset_px as f32;
-        self.keyboard_anim_target_px = target;
-        self.keyboard_anim_start = Some(Instant::now());
-        self.pty_resize_dirty = true;
-        self.pty_resize_deadline = Some(Instant::now() + Duration::from_millis(430));
-        self.force_render = true;
-    }
-
-    /// Advances the keyboard animation by one render iteration. Returns true
-    /// while the animation is still running.
-    pub fn advance_keyboard_animation(&mut self, now: Instant) -> bool {
-        let Some(start) = self.keyboard_anim_start else {
-            return false;
-        };
-        let t = ((now.saturating_duration_since(start).as_millis() as f32) / 250.0).clamp(0.0, 1.0);
-        // Match ArkUI Curve.FastOutSlowIn (cubic-bezier(0.4, 0, 0.2, 1)) so the
-        // terminal grid and the key bar move as one piece.
-        let eased = cubic_bezier(0.4, 0.0, 0.2, 1.0, t);
-        let value =
-            self.keyboard_anim_from_px + (self.keyboard_anim_target_px - self.keyboard_anim_from_px) * eased;
-        self.apply_keyboard_inset(value.max(0.0).round() as u32);
-        if t >= 1.0 {
-            let target = self.keyboard_anim_target_px.max(0.0).round() as u32;
-            self.apply_keyboard_inset(target);
-            self.keyboard_anim_start = None;
-            shell_log!(
-                LOG_INFO,
-                "keyboard animation done from={} to={} in {} ms",
-                self.keyboard_anim_from_px.round() as u32,
-                target,
-                now.saturating_duration_since(start).as_millis()
-            );
-        }
-        true
-    }
-
-    pub fn keyboard_animating(&self) -> bool {
-        self.keyboard_anim_start.is_some()
-    }
-
-    /// Applies a soft-keyboard height change to the local grid only. The view
-    /// follows the keyboard animation, while the PTY winsize notification is
-    /// deferred to one SIGWINCH after the animation settles.
-    fn apply_keyboard_inset(&mut self, inset_px: u32) {
-        if self.keyboard_inset_px == inset_px {
-            return;
-        }
-        self.keyboard_inset_px = inset_px;
-        let usable_w = (self.width as f32 - SIDE_PAD_PX * 2.0).max(self.cell_w_px);
-        let usable_h = (self.height as f32 - TOP_PAD_PX - 16.0 - inset_px as f32).max(self.cell_h_px);
-        let cols = (usable_w / self.cell_w_px).floor().clamp(20.0, 240.0) as u16;
-        let rows = (usable_h / self.cell_h_px).floor().clamp(8.0, 120.0) as u16;
-        let cell_w = self.cell_w_px as u32;
-        let cell_h = self.cell_h_px as u32;
-        if let Some(tab) = self.tabs.get_mut(self.active_tab)
-            && (cols != tab.vt.cols() || rows != tab.vt.rows())
-            && let Err(err) = tab.vt.resize(cols, rows, cell_w, cell_h)
-        {
-            shell_log!(LOG_ERROR, "vt resize failed: {err}");
-        }
-        self.pty_resize_dirty = true;
-        self.pty_resize_deadline = Some(Instant::now() + Duration::from_millis(180));
-        self.force_render = true;
-    }
-
     pub fn apply_grid_metrics(&mut self, cell_w_px: f32, cell_h_px: f32, baseline_y_px: f32) {
         self.cell_w_px = cell_w_px;
         self.cell_h_px = cell_h_px;
         self.baseline_y_px = baseline_y_px;
         let usable_w = (self.width as f32 - SIDE_PAD_PX * 2.0).max(self.cell_w_px);
-        let usable_h = (self.height as f32 - TOP_PAD_PX - 16.0 - self.keyboard_inset_px as f32)
-            .max(self.cell_h_px);
+        let usable_h = (self.height as f32 - TOP_PAD_PX - 16.0).max(self.cell_h_px);
         let cols = (usable_w / self.cell_w_px).floor().clamp(20.0, 240.0) as u16;
         let rows = (usable_h / self.cell_h_px).floor().clamp(8.0, 120.0) as u16;
         let defer_pty = self.pty_resize_dirty;
@@ -305,7 +222,10 @@ impl AppState {
             return;
         };
         if cols != tab.vt.cols() || rows != tab.vt.rows() {
-            if let Err(err) = tab.vt.resize(cols, rows, self.cell_w_px as u32, self.cell_h_px as u32) {
+            if let Err(err) =
+                tab.vt
+                    .resize(cols, rows, self.cell_w_px as u32, self.cell_h_px as u32)
+            {
                 shell_log!(LOG_ERROR, "vt resize failed: {err}");
             }
             if let Some(driver) = tab.driver.as_mut() {
@@ -411,13 +331,8 @@ impl AppState {
     }
 }
 
-
 /// Snapshots the active terminal under STATE without touching TextEngine.
-fn capture_frame_plan(
-    state: &mut AppState,
-    engine: &mut RenderEngine,
-    force: bool,
-) -> FramePlan {
+fn capture_frame_plan(state: &mut AppState, engine: &mut RenderEngine, force: bool) -> FramePlan {
     if state.tabs.is_empty() {
         // The reset flow intentionally runs with zero sessions for a while.
         if !NO_SESSIONS_LOGGED.swap(true, Ordering::Relaxed) {
@@ -513,7 +428,12 @@ fn capture_frame_plan(
     let images_present = !placements.is_empty();
     let images_changed = images_present != engine.images_present();
     engine.set_images_present(images_present);
-    let want_frame = force || full || !dirty_rows.is_empty() || cursor_changed || images_changed || images_present;
+    let want_frame = force
+        || full
+        || !dirty_rows.is_empty()
+        || cursor_changed
+        || images_changed
+        || images_present;
     if !want_frame {
         return FramePlan {
             tab_id,
@@ -660,8 +580,16 @@ fn submit_frame(
             continue;
         }
         let (sx, sy, sw, sh) = owned.source;
-        let sw = if sw == 0 { tex_w.saturating_sub(sx) } else { sw };
-        let sh = if sh == 0 { tex_h.saturating_sub(sy) } else { sh };
+        let sw = if sw == 0 {
+            tex_w.saturating_sub(sx)
+        } else {
+            sw
+        };
+        let sh = if sh == 0 {
+            tex_h.saturating_sub(sy)
+        } else {
+            sh
+        };
         quads.push(KittyDrawQuad {
             image_id: owned.image_id,
             generation: owned.generation,
@@ -683,6 +611,111 @@ fn submit_frame(
         rgba8_atlas,
         &quads,
     )
+}
+
+/// Keeps a `VkRenderer` that was temporarily taken out of `AppState` owned by the
+/// render thread while a frame is built and submitted.
+///
+/// Iteration panics are caught and the loop retries, so the renderer must survive
+/// unwinding: dropping it would destroy every Vulkan object and leave the bridge
+/// permanently without a renderer. The guard returns it to `AppState` instead (or
+/// destroys it when the surface generation moved on).
+struct RendererGuard {
+    renderer: Option<VkRenderer>,
+    captured_gen: u64,
+}
+
+impl RendererGuard {
+    fn new(renderer: Option<VkRenderer>, captured_gen: u64) -> Self {
+        Self {
+            renderer,
+            captured_gen,
+        }
+    }
+
+    fn get_mut(&mut self) -> Option<&mut VkRenderer> {
+        self.renderer.as_mut()
+    }
+
+    /// Returns the renderer after a successful iteration. `None` means it was
+    /// moved back into `AppState`; `Some` means the surface changed and the caller
+    /// must drop it outside the state lock (its destructor waits for the device).
+    fn restore_into(&mut self, state: &mut AppState, same_surface: bool) -> Option<VkRenderer> {
+        let renderer = self.renderer.take()?;
+        if same_surface {
+            state.renderer = Some(renderer);
+            None
+        } else {
+            Some(renderer)
+        }
+    }
+}
+
+impl Drop for RendererGuard {
+    fn drop(&mut self) {
+        let Some(renderer) = self.renderer.take() else {
+            return;
+        };
+        let mut renderer = Some(renderer);
+        if let Ok(mut guard) = STATE.lock()
+            && let Some(state) = guard.as_mut()
+            && state.surface_gen == self.captured_gen
+            && state.renderer.is_none()
+        {
+            state.renderer = renderer.take();
+            state.force_render = true;
+        }
+        // The surface was destroyed or replaced while the frame was in flight:
+        // drop the renderer here so its VkSurfaceKHR cannot outlive the window.
+        drop(renderer);
+    }
+}
+
+/// Hands drivers of closed sessions to the render thread, which only drops them
+/// after leaving `poll()`. Closing an fd on another thread while the kernel still
+/// watches it in `poll()` is a data race on the fd table.
+///
+/// When the render thread is not running nobody polls those fds, so they are
+/// reaped immediately.
+pub fn retire_sessions(drivers: Vec<Box<dyn SessionDriver>>) {
+    if drivers.is_empty() {
+        return;
+    }
+    let mut to_reap = drivers;
+    let mut queued = false;
+    if let Ok(mut guard) = STATE.lock()
+        && let Some(state) = guard.as_mut()
+    {
+        state.retired_drivers.append(&mut to_reap);
+        queued = true;
+    }
+    if !queued {
+        crate::reap_drivers_detached(to_reap);
+        return;
+    }
+    wake_render_thread();
+    if RENDER_THREAD_RUNNING.load(Ordering::Acquire) {
+        return;
+    }
+    // A retirement racing with render-thread shutdown queues before the final
+    // drain, or observes `false` here and reaps itself.
+    if let Ok(mut guard) = STATE.lock()
+        && let Some(state) = guard.as_mut()
+    {
+        to_reap = std::mem::take(&mut state.retired_drivers);
+    }
+    crate::reap_drivers_detached(to_reap);
+}
+
+/// Takes the drivers retired by the UI thread; the render thread calls this only
+/// after `poll()` returned, when the kernel no longer holds their fds.
+fn drain_retired_drivers() -> Vec<Box<dyn SessionDriver>> {
+    if let Ok(mut guard) = STATE.lock()
+        && let Some(state) = guard.as_mut()
+    {
+        return std::mem::take(&mut state.retired_drivers);
+    }
+    Vec::new()
 }
 
 /// Sole owner of Vulkan submission/presentation: UI threads only mutate state and wake this loop.
@@ -718,6 +751,9 @@ fn render_thread_main() {
         }
     }
     RENDER_THREAD_RUNNING.store(false, Ordering::Release);
+    // Close sessions retired while the thread was shutting down: with the flag
+    // cleared, a later retirement reaps itself in `retire_sessions`.
+    crate::reap_drivers_detached(drain_retired_drivers());
 }
 
 fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
@@ -739,30 +775,6 @@ fn recover_after_panic() {
         state.force_render = true;
         state.last_error = Some("render thread recovered from a panic".to_string());
     }
-}
-
-/// Evaluates a cubic-bezier timing function (CSS/ArkUI convention).
-fn cubic_bezier(p1x: f32, p1y: f32, p2x: f32, p2y: f32, x: f32) -> f32 {
-    fn axis(u: f32, p1: f32, p2: f32) -> f32 {
-        let v = 1.0 - u;
-        3.0 * v * v * u * p1 + 3.0 * v * u * u * p2 + u * u * u
-    }
-    let mut low = 0.0_f32;
-    let mut high = 1.0_f32;
-    let mut u = x;
-    for _ in 0..8 {
-        let current = axis(u, p1x, p2x);
-        if (current - x).abs() < 1e-4 {
-            break;
-        }
-        if current < x {
-            low = u;
-        } else {
-            high = u;
-        }
-        u = (low + high) * 0.5;
-    }
-    axis(u, p1y, p2y)
 }
 
 /// One poll + frame iteration. Returns false when the render thread must stop.
@@ -794,7 +806,11 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
                 if driver.has_pending_input() {
                     events |= libc::POLLOUT;
                 }
-                fds.push(libc::pollfd { fd, events, revents: 0 });
+                fds.push(libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                });
             }
         }
         let mut timeout = if state.cursor_blink && state.window_active {
@@ -803,14 +819,14 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
         } else {
             -1
         };
-        if state.keyboard_animating() {
-            timeout = if timeout < 0 { 16 } else { timeout.min(16) };
-        }
         for deadline in [state.pending_resize_until, state.pty_resize_deadline]
             .into_iter()
             .flatten()
         {
-            let rem = deadline.saturating_duration_since(Instant::now()).as_millis().max(1) as i32;
+            let rem = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .max(1) as i32;
             timeout = if timeout < 0 { rem } else { timeout.min(rem) };
         }
         (fds, timeout)
@@ -831,10 +847,15 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
         unsafe { libc::read(fds[0].fd, (&mut buf as *mut u64).cast(), 8) };
     }
 
+    // Sessions retired by the UI thread are closed here, after this iteration left
+    // `poll()`: the kernel can no longer be waiting on their fds. Reaping happens
+    // on a detached thread because shutting a guest down may block in waitpid.
+    crate::reap_drivers_detached(drain_retired_drivers());
+
     let _flight_guard = RenderFlightGuard::enter();
     // Phase 1 (short STATE lock): pump I/O, timers, metrics request, renderer.
     let allow_resize;
-    let (mut renderer, captured_gen, more_pty, force, need_metrics, reset_atlas, grid, resize_pending) = {
+    let (renderer, captured_gen, more_pty, force, need_metrics, reset_atlas, grid, resize_pending) = {
         let Ok(mut guard) = STATE.lock() else {
             log_message(LOG_ERROR, "terminal state lock is unavailable");
             return false;
@@ -853,7 +874,6 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
             }
         }
         let now = Instant::now();
-        state.advance_keyboard_animation(now);
         let mut force = std::mem::take(&mut state.force_render);
         if let Some(deadline) = state.pty_resize_deadline
             && now >= deadline
@@ -887,17 +907,29 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
         let resize_pending = state.pending_resize_until.is_some();
         let captured_gen = state.surface_gen;
         let grid = (state.width, state.height, state.font_scale);
-        // While the window (keyboard) resize is still animating, keep the last
-        // presented frame on screen instead of submitting frames for in-between
-        // surface sizes.  The settle iteration below resizes the swapchain once
-        // and draws the final frame.
+        // While a window resize is still settling, keep the last presented frame
+        // on screen instead of resizing the swapchain for in-between surface sizes.
+        // The settle iteration below resizes it once and draws the final frame.
         let renderer = if state.surface_valid && !resize_pending {
             state.renderer.take()
         } else {
             None
         };
-        (renderer, captured_gen, more_pty, force, need_metrics, reset_atlas, grid, resize_pending)
+        (
+            renderer,
+            captured_gen,
+            more_pty,
+            force,
+            need_metrics,
+            reset_atlas,
+            grid,
+            resize_pending,
+        )
     };
+
+    // Owns the temporarily extracted renderer: on a caught panic it goes back to
+    // `AppState` instead of being destroyed with the unwinding frame.
+    let mut renderer_guard = RendererGuard::new(renderer, captured_gen);
 
     if resize_pending {
         if let Ok(mut guard) = STATE.lock()
@@ -925,7 +957,7 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
     }
 
     let mut frame: Option<FrameBuild> = None;
-    if renderer.is_some() {
+    if renderer_guard.get_mut().is_some() {
         for attempt in 0..3 {
             let plan = {
                 let Ok(mut guard) = STATE.lock() else {
@@ -954,25 +986,32 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
     }
 
     let mut result: Option<std::result::Result<bool, VkError>> = None;
-    if let (Some(renderer), Some(frame)) = (renderer.as_mut(), frame.as_ref()) {
-        result = Some(submit_frame(renderer, frame, allow_resize));
+    if let Some(frame) = frame.as_ref() {
+        // Re-check the surface immediately before submitting: it may have been
+        // destroyed while the frame was built, and presenting to a destroyed
+        // OHNativeWindow must be avoided. `on_surface_destroyed` flips the flag
+        // before waiting for this flight to end, so this closes the race.
+        let surface_current = STATE.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|state| state.surface_valid && state.surface_gen == captured_gen)
+        });
+        if surface_current == Some(true)
+            && let Some(renderer) = renderer_guard.get_mut()
+        {
+            result = Some(submit_frame(renderer, frame, allow_resize));
+        }
     }
 
-    let mut renderer = renderer;
     let mut retry = false;
     let mut invalidate_engine = false;
+    let mut discarded_renderer = None;
     if let Ok(mut guard) = STATE.lock()
         && let Some(state) = guard.as_mut()
     {
         let same_surface = state.surface_gen == captured_gen;
-        if let Some(renderer) = renderer.take()
-            && same_surface
-        {
-            state.renderer = Some(renderer);
-        }
-        if same_surface
-            && let (Some(frame), Some(result)) = (frame.as_ref(), result)
-        {
+        discarded_renderer = renderer_guard.restore_into(state, same_surface);
+        if same_surface && let (Some(frame), Some(result)) = (frame.as_ref(), result) {
             match result {
                 Ok(rendered) => {
                     state.apply_frame_result(rendered, frame.tab_id);
@@ -997,6 +1036,9 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
         }
         state.reap_dead_tabs();
     }
+    // A renderer bound to a destroyed surface is destroyed outside the state lock:
+    // its destructor waits for the device and must not block the UI thread.
+    drop(discarded_renderer);
     drop(_flight_guard);
     if invalidate_engine {
         engine.invalidate_all();

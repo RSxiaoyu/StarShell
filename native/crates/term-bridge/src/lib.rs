@@ -1,29 +1,29 @@
 //! `ohos-rs` N-API bridge & XComponent surface lifecycle host for StarShell.
 
-mod render_loop;
 mod render_engine;
+mod render_loop;
 mod rootfs;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use core::ffi::{c_char, c_int};
-use std::ffi::CString;
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::{FnArgs, Function, Object};
 use napi_ohos::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_ohos::{Env, Result};
 use ohos_xcomponent_binding::{NativeXComponent, WindowRaw, XComponent, XComponentRaw};
+use std::ffi::CString;
 use term_render_vk::VkRenderer;
 use term_text::TextEngine;
 use term_transport::{SessionDriver, SoftPtyDriver};
 use term_vt::{VtTerminal, cell_flags};
 
 use render_loop::{
-    AppState, TabSession, ensure_render_thread, finish_mutation, wait_render_flight_idle_timeout,
-    wake_render_thread,
+    AppState, TabSession, ensure_render_thread, finish_mutation, retire_sessions,
+    wait_render_flight_idle, wake_render_thread,
 };
 
 pub(crate) const ATLAS_SIZE: u32 = 2048;
@@ -44,7 +44,7 @@ unsafe extern "C" {
         domain: u32,
         tag: *const c_char,
         fmt: *const c_char,
-        ...,
+        ...
     ) -> c_int;
 }
 
@@ -119,16 +119,25 @@ impl StateCell {
 
 pub(crate) static STATE: StateCell = StateCell::new();
 
-type SessionEventSink =
-    ThreadsafeFunction<(u32, String), (), FnArgs<(u32, String)>, napi_ohos::Status, false, false, 0>;
+type SessionEventSink = ThreadsafeFunction<
+    (u32, String),
+    (),
+    FnArgs<(u32, String)>,
+    napi_ohos::Status,
+    false,
+    false,
+    0,
+>;
 static EVENT_SINK: Mutex<Option<SessionEventSink>> = Mutex::new(None);
 
 pub(crate) fn notify_event(kind: u32, detail: &str) {
     match EVENT_SINK.lock() {
         Ok(sink) => match sink.as_ref() {
             Some(tsfn) => {
-                let status =
-                    tsfn.call((kind, detail.to_string()), ThreadsafeFunctionCallMode::NonBlocking);
+                let status = tsfn.call(
+                    (kind, detail.to_string()),
+                    ThreadsafeFunctionCallMode::NonBlocking,
+                );
                 if !matches!(status, napi_ohos::Status::Ok) {
                     shell_log!(LOG_WARN, "event sink call failed (kind={kind}): {status:?}");
                 }
@@ -183,7 +192,10 @@ fn spawn_shell(cols: u16, rows: u16) -> (Option<Box<dyn SessionDriver>>, Option<
         return (None, None);
     };
     let Some(path) = bash.to_str() else {
-        return (None, Some("rootfs bash path is not valid UTF-8".to_string()));
+        return (
+            None,
+            Some("rootfs bash path is not valid UTF-8".to_string()),
+        );
     };
     match SoftPtyDriver::spawn_elf(path, &["bash", "-i"], cols, rows) {
         Ok(driver) => {
@@ -197,17 +209,8 @@ fn spawn_shell(cols: u16, rows: u16) -> (Option<Box<dyn SessionDriver>>, Option<
         }
     }
 }
-/// Drops a session driver off the UI thread: closing a session may waitpid for the child.
-pub(crate) fn reap_driver_detached(driver: Option<Box<dyn SessionDriver>>) {
-    let Some(driver) = driver else {
-        return;
-    };
-    let _ = std::thread::Builder::new()
-        .name("starshell-reap".to_string())
-        .spawn(move || drop(driver));
-}
-
-/// Reaps several former session drivers on a detached thread (reset flow).
+/// Reaps former session drivers on a detached thread: closing a session may
+/// waitpid for the child, so it must never block the UI or render thread.
 pub(crate) fn reap_drivers_detached(mut drivers: Vec<Box<dyn SessionDriver>>) {
     if drivers.is_empty() {
         return;
@@ -342,10 +345,12 @@ pub fn scroll_viewport(delta_rows: i32, cell_x: i32, cell_y: i32) -> Result<bool
         return Ok(false);
     }
     let idx = state.active_tab;
-    let mouse_report = {
-        let vt = &state.tabs[idx].vt;
-        vt.is_alternate_screen() && vt.is_mouse_tracking()
+    // A reset can leave the bridge with zero sessions: treat it as a no-op instead
+    // of indexing the empty tab list.
+    let Some(tab) = state.tabs.get(idx) else {
+        return Ok(false);
     };
+    let mouse_report = tab.vt.is_alternate_screen() && tab.vt.is_mouse_tracking();
     if mouse_report {
         let btn = if delta_rows < 0 { 64 } else { 65 };
         let cx = cell_x.max(1);
@@ -369,7 +374,9 @@ pub fn scroll_viewport(delta_rows: i32, cell_x: i32, cell_y: i32) -> Result<bool
         wake_render_thread();
         return Ok(rendered);
     }
-    state.tabs[idx].vt.scroll_viewport(delta_rows as isize);
+    if let Some(tab) = state.tabs.get_mut(idx) {
+        tab.vt.scroll_viewport(delta_rows as isize);
+    }
     let rendered = finish_mutation(state, true);
     drop(guard);
     wake_render_thread();
@@ -401,7 +408,6 @@ pub fn set_cursor_style(style: i32) -> Result<bool> {
     wake_render_thread();
     Ok(rendered)
 }
-
 
 /// Resets terminal screen and sends a fresh prompt newline.
 #[napi]
@@ -461,9 +467,7 @@ pub fn create_tab() -> Result<u32> {
     vt.write_bytes(format!("\x1b[38;2;125;207;255mStarShell Tab #{id}\x1b[0m\r\n").as_bytes());
     let (driver, spawn_error) = spawn_shell(cols, rows);
     let driver = driver.ok_or_else(|| {
-        bridge_error(spawn_error.unwrap_or_else(|| {
-            "Linux runtime is not ready yet".to_string()
-        }))
+        bridge_error(spawn_error.unwrap_or_else(|| "Linux runtime is not ready yet".to_string()))
     })?;
     shell_log!(LOG_INFO, "session spawned id={id} cols={cols} rows={rows}");
     state.next_tab_id += 1;
@@ -515,7 +519,11 @@ pub fn close_tab(tab_id: u32) -> Result<u32> {
     let Some(idx) = state.tabs.iter().position(|tab| tab.id == tab_id) else {
         return Err(bridge_error(format!("session {tab_id} not found")));
     };
-    let active_id = state.tabs[state.active_tab].id;
+    let active_id = state
+        .tabs
+        .get(state.active_tab)
+        .map(|tab| tab.id)
+        .unwrap_or(0);
     let mut removed = state.tabs.remove(idx);
     shell_log!(
         LOG_INFO,
@@ -533,10 +541,16 @@ pub fn close_tab(tab_id: u32) -> Result<u32> {
         .unwrap_or(0);
     state.recompute_grid();
     let _ = finish_mutation(state, true);
-    let next_active = state.tabs[state.active_tab].id;
+    let next_active = state
+        .tabs
+        .get(state.active_tab)
+        .map(|tab| tab.id)
+        .unwrap_or(0);
     drop(guard);
     wake_render_thread();
-    reap_driver_detached(removed_driver);
+    // The render thread may still be polling the closed session's fd: hand the
+    // driver over instead of closing it on this thread.
+    retire_sessions(removed_driver.into_iter().collect());
     Ok(next_active)
 }
 
@@ -567,8 +581,9 @@ pub fn close_all_sessions() -> u32 {
     wake_render_thread();
     let count = removed.len() as u32;
     shell_log!(LOG_INFO, "closed all sessions count={count}");
-    // Killing and reaping the guests can block: do it off the state lock.
-    reap_drivers_detached(removed);
+    // The render thread may still be polling the closed sessions' fds: hand the
+    // drivers over instead of closing them on this thread.
+    retire_sessions(removed);
     count
 }
 
@@ -658,24 +673,6 @@ pub fn set_window_active(active: bool) -> bool {
     true
 }
 
-/// Sets the soft keyboard height (surface px) that the terminal grid must keep
-/// clear. The key bar and keyboard overlay that area, so the grid rows shrink
-/// without resizing the XComponent surface.
-#[napi]
-pub fn set_keyboard_inset(inset_px: u32) -> bool {
-    let Ok(mut guard) = STATE.lock() else {
-        return false;
-    };
-    let Some(state) = guard.as_mut() else {
-        return false;
-    };
-    state.start_keyboard_animation(inset_px);
-    shell_log!(LOG_INFO, "keyboard target={inset_px}px");
-    drop(guard);
-    wake_render_thread();
-    true
-}
-
 /// Whether the active terminal enabled DECCKM (application cursor keys).
 #[napi]
 pub fn get_cursor_keys_mode() -> bool {
@@ -685,19 +682,39 @@ pub fn get_cursor_keys_mode() -> bool {
     let Some(state) = guard.as_ref() else {
         return false;
     };
-    state.tabs[state.active_tab].vt.cursor_keys_application()
+    state
+        .tabs
+        .get(state.active_tab)
+        .is_some_and(|tab| tab.vt.cursor_keys_application())
 }
 
 /// Returns the active terminal cursor rectangle (surface px) for IME cursor anchoring.
 #[napi]
 pub fn get_cursor_rect() -> CursorRect {
     let Ok(guard) = STATE.lock() else {
-        return CursorRect { left: 0.0, top: 0.0, width: 0.0, height: 0.0 };
+        return CursorRect {
+            left: 0.0,
+            top: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
     };
     let Some(state) = guard.as_ref() else {
-        return CursorRect { left: 0.0, top: 0.0, width: 0.0, height: 0.0 };
+        return CursorRect {
+            left: 0.0,
+            top: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
     };
-    let tab = &state.tabs[state.active_tab];
+    let Some(tab) = state.tabs.get(state.active_tab) else {
+        return CursorRect {
+            left: 0.0,
+            top: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+    };
     let cols = tab.vt.cols() as usize;
     // Cached from the last render-state sync: avoids a full-grid scan per keystroke.
     let cursor = tab
@@ -747,7 +764,10 @@ pub fn selection_begin(px: f64, py: f64, kind: u8) -> bool {
     let Some((col, row)) = viewport_cell_at(state, px, py) else {
         return false;
     };
-    let ok = state.tabs[state.active_tab].vt.select_at(col, row, kind);
+    let Some(tab) = state.tabs.get_mut(state.active_tab) else {
+        return false;
+    };
+    let ok = tab.vt.select_at(col, row, kind);
     finish_mutation(state, true);
     drop(guard);
     wake_render_thread();
@@ -765,7 +785,10 @@ pub fn selection_extend(px: f64, py: f64) -> bool {
     let Some((col, row)) = viewport_cell_at(state, px, py) else {
         return false;
     };
-    let ok = state.tabs[state.active_tab].vt.extend_selection_to(col, row);
+    let Some(tab) = state.tabs.get_mut(state.active_tab) else {
+        return false;
+    };
+    let ok = tab.vt.extend_selection_to(col, row);
     finish_mutation(state, true);
     drop(guard);
     wake_render_thread();
@@ -780,7 +803,10 @@ pub fn selection_all() -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    let ok = state.tabs[state.active_tab].vt.select_all();
+    let Some(tab) = state.tabs.get_mut(state.active_tab) else {
+        return false;
+    };
+    let ok = tab.vt.select_all();
     finish_mutation(state, true);
     drop(guard);
     wake_render_thread();
@@ -795,13 +821,15 @@ pub fn selection_clear() -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    let ok = state.tabs[state.active_tab].vt.clear_selection();
+    let Some(tab) = state.tabs.get_mut(state.active_tab) else {
+        return false;
+    };
+    let ok = tab.vt.clear_selection();
     finish_mutation(state, true);
     drop(guard);
     wake_render_thread();
     ok
 }
-
 
 #[napi]
 pub fn selection_text() -> String {
@@ -811,7 +839,11 @@ pub fn selection_text() -> String {
     let Some(state) = guard.as_ref() else {
         return String::new();
     };
-    state.tabs[state.active_tab].vt.selection_text()
+    state
+        .tabs
+        .get(state.active_tab)
+        .map(|tab| tab.vt.selection_text())
+        .unwrap_or_default()
 }
 
 /// Snapshot of one terminal session for the ArkTS session strip.
@@ -892,7 +924,11 @@ pub fn bridge_status() -> BridgeStatus {
     BridgeStatus {
         renderer_ready: state.renderer.is_some(),
         tab_count: state.tabs.len() as u32,
-        active_tab: state.tabs.get(state.active_tab).map(|tab| tab.id).unwrap_or(0),
+        active_tab: state
+            .tabs
+            .get(state.active_tab)
+            .map(|tab| tab.id)
+            .unwrap_or(0),
         last_error: state.last_error.clone().unwrap_or_default(),
     }
 }
@@ -904,10 +940,12 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         let mut text = TextEngine::new(None, ATLAS_SIZE);
         text.measure_cell_metrics(BASE_FONT_PX)
     };
-    let cols =
-        (((width as f32 - SIDE_PAD_PX * 2.0) / metrics.cell_w).floor().clamp(20.0, 240.0)) as u16;
-    let rows =
-        (((height as f32 - TOP_PAD_PX - 16.0) / metrics.cell_h).floor().clamp(8.0, 120.0)) as u16;
+    let cols = (((width as f32 - SIDE_PAD_PX * 2.0) / metrics.cell_w)
+        .floor()
+        .clamp(20.0, 240.0)) as u16;
+    let rows = (((height as f32 - TOP_PAD_PX - 16.0) / metrics.cell_h)
+        .floor()
+        .clamp(8.0, 120.0)) as u16;
 
     let caps = unsafe { starshell_probe_caps() };
     let route = runtime_route_label(&caps);
@@ -980,6 +1018,7 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
 
     Ok(AppState {
         tabs,
+        retired_drivers: Vec::new(),
         active_tab: 0,
         next_tab_id: if has_rootfs { 2 } else { 1 },
         renderer,
@@ -994,10 +1033,6 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         cursor_visible: true,
         cursor_blink: true,
         window_active: true,
-        keyboard_inset_px: 0,
-        keyboard_anim_start: None,
-        keyboard_anim_from_px: 0.0,
-        keyboard_anim_target_px: 0.0,
         cursor_style: 0,
         last_blink: Instant::now(),
         pending_resize_until: None,
@@ -1008,7 +1043,8 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         surface_valid: true,
         known_kitty_images: HashMap::new(),
         last_error,
-    })}
+    })
+}
 
 fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
     let xc = NativeXComponent::new(xcomponent);
@@ -1056,7 +1092,11 @@ fn on_surface_created(xcomponent: XComponentRaw, win: WindowRaw) -> Result<()> {
                 state.last_error = Some(message);
             }
             let _ = finish_mutation(state, true);
-            let active_id = state.tabs.get(state.active_tab).map(|tab| tab.id).unwrap_or(0);
+            let active_id = state
+                .tabs
+                .get(state.active_tab)
+                .map(|tab| tab.id)
+                .unwrap_or(0);
             shell_log!(
                 LOG_INFO,
                 "surface rebound: sessions={} active_id={active_id}",
@@ -1114,16 +1154,13 @@ fn on_surface_destroyed(_xcomponent: XComponentRaw, _win: WindowRaw) -> Result<(
             state.tabs.len()
         );
     }
-    // Never destroy a renderer while a submitted frame may still reference it: wait for
-    // the render thread to leave its in-flight section, then take the renderer out.
-    if !wait_render_flight_idle_timeout(Duration::from_secs(2)) {
-        shell_log!(
-            LOG_ERROR,
-            "render flight did not settle before surface destroy; keeping the renderer alive"
-        );
-        wake_render_thread();
-        return Ok(());
-    }
+    // Never destroy a renderer while a submitted frame may still reference it:
+    // wait for the render thread to leave its in-flight section (it observes
+    // `surface_valid == false` and skips the submit/present), then take the
+    // renderer out. Waiting is mandatory: returning early would leave the
+    // VkSurfaceKHR bound to the destroyed OHNativeWindow dangling.
+    wake_render_thread();
+    wait_render_flight_idle();
     let mut destroyed = None;
     if let Ok(mut guard) = STATE.lock()
         && let Some(state) = guard.as_mut()
@@ -1134,8 +1171,6 @@ fn on_surface_destroyed(_xcomponent: XComponentRaw, _win: WindowRaw) -> Result<(
     wake_render_thread();
     Ok(())
 }
-
-
 
 static XCOMPONENT_READY: AtomicBool = AtomicBool::new(false);
 

@@ -656,7 +656,7 @@ mod tests {
 
         let summary = extract_rootfs(&archive, &dest).expect("extract rootfs");
         assert_eq!(
-            summary, "files=1 dirs=3 symlinks=5 sidecars=5 hardlinks=1",
+            summary, "files=1 dirs=3 symlinks=5 sidecars=5 materialized=0 hardlinks=1",
             "summary"
         );
 
@@ -702,7 +702,10 @@ mod tests {
 
         // Re-staging over a staged sysroot stays idempotent.
         let summary = extract_rootfs(&archive, &dest).expect("re-extract rootfs");
-        assert_eq!(summary, "files=1 dirs=3 symlinks=5 sidecars=5 hardlinks=1");
+        assert_eq!(
+            summary,
+            "files=1 dirs=3 symlinks=5 sidecars=5 materialized=0 hardlinks=1"
+        );
         assert_eq!(read_sidecar(&dest, "bin"), "STARSHELL_SYM:usr/bin");
 
         std::fs::remove_dir_all(&scratch).ok();
