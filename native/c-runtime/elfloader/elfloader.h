@@ -29,6 +29,16 @@ int starshell_elf_load_and_exec(const char *elf_path,
                                 char *const argv[],
                                 char *const envp[]);
 
+/**
+ * Emulates the kernel's execve() signal reset (handlers -> default except
+ * SIG_IGN, mask cleared, alternate stack disabled).  Uses the raw
+ * rt_sigaction syscall with the kernel struct layout: libc's sigaction()/
+ * signal() wrappers take glibc's abort rwlock for SIGABRT, which a
+ * posix_spawn child inherits read-locked from its suspended parent, so the
+ * public wrapper would deadlock the child before it can run the guest.
+ */
+void starshell_reset_signal_state_for_exec(void);
+
 /** Assembly trampoline in guest_switch.S: sets sp = stack_top and branches to entry. */
 _Noreturn void starshell_guest_switch(uintptr_t entry, uintptr_t stack_top);
 

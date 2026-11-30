@@ -10,6 +10,7 @@
  */
 #define _GNU_SOURCE
 #include "qemu_host.h"
+#include "elfloader.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
@@ -20,8 +21,21 @@
 #include <string.h>
 #include <unistd.h>
 
+/* Runs inside a posix_spawn/vfork child, so it must stay lock-free: plain
+   write(2) instead of stdio (a parent thread may hold the stdio lock). */
+static void starshell_diag_write(const char *msg)
+{
+    size_t len;
+
+    if (!msg) return;
+    len = strlen(msg);
+    if (len != 0) {
+        ssize_t ignored = write(STDERR_FILENO, msg, len);
+        (void)ignored;
+    }
+}
+
 #ifndef STARSHELL_GLIBC_EXEC
-#include "elfloader.h"
 
 /* ---------------- musl side: own the emulator library ---------------- */
 
@@ -29,10 +43,21 @@ static void *g_qemu_handle;
 static starshell_qemu_main_fn g_qemu_entry;
 static starshell_host_ops g_host_ops;
 
-static void starshell_diag(const char *msg)
+/* Several consecutive writes instead of printf() keeps the vfork child free of
+   stdio/locale locks.  NULL parts terminate the list. */
+static void starshell_diag_parts(const char *a, const char *b,
+                                 const char *c, const char *d)
 {
-    if (!msg) return;
-    dprintf(STDERR_FILENO, "[starshell] %s\n", msg);
+    const char *parts[4] = { a, b, c, d };
+
+    for (int i = 0; i < 4; i++) {
+        starshell_diag_write(parts[i]);
+    }
+}
+
+static void starshell_log_cb(const char *msg)
+{
+    starshell_diag_parts("[starshell] ", msg, "\n", NULL);
 }
 
 static int starshell_host_exec_native(const char *guest_path,
@@ -58,27 +83,27 @@ static int starshell_host_run_static(const starshell_host_ops *self,
     static int already_invoked;
 
     if (already_invoked) {
-        dprintf(STDERR_FILENO,
-                "[starshell] static ELF %s: emulator re-entry after a native "
-                "exec handoff is not supported\n", guest_path);
+        starshell_diag_parts("[starshell] static ELF ", guest_path,
+                             ": emulator re-entry after a native exec handoff "
+                             "is not supported\n", NULL);
         return -ENOSYS;
     }
     already_invoked = 1;
     if (!g_qemu_handle) {
         g_qemu_handle = dlopen(STARSHELL_QEMU_LIB, RTLD_NOW | RTLD_LOCAL);
         if (!g_qemu_handle) {
-            dprintf(STDERR_FILENO,
-                    "[starshell] %s unavailable: %s\n",
-                    STARSHELL_QEMU_LIB, dlerror());
+            starshell_diag_parts("[starshell] ", STARSHELL_QEMU_LIB,
+                                 " unavailable: ", dlerror());
+            starshell_diag_write("\n");
             return -ENOENT;
         }
         dlerror();
         g_qemu_entry = (starshell_qemu_main_fn)dlsym(g_qemu_handle,
                                                      STARSHELL_QEMU_ENTRY);
         if (!g_qemu_entry) {
-            dprintf(STDERR_FILENO,
-                    "[starshell] %s lacks %s: %s\n",
-                    STARSHELL_QEMU_LIB, STARSHELL_QEMU_ENTRY, dlerror());
+            starshell_diag_parts("[starshell] ", STARSHELL_QEMU_LIB,
+                                 " lacks ", STARSHELL_QEMU_ENTRY);
+            starshell_diag_parts(": ", dlerror(), "\n", NULL);
             dlclose(g_qemu_handle);
             g_qemu_handle = NULL;
             return -ENOENT;
@@ -110,7 +135,7 @@ void starshell_host_ops_publish(void)
     g_host_ops.musl_tp = starshell_read_tp();
     g_host_ops.run_static = starshell_host_run_static;
     g_host_ops.qemu_ops.exec_native = starshell_host_exec_native;
-    g_host_ops.qemu_ops.log = starshell_diag;
+    g_host_ops.qemu_ops.log = starshell_log_cb;
     snprintf(value, sizeof(value), "%p", (void *)&g_host_ops);
     setenv(STARSHELL_HOST_OPS_ENV, value, 1);
 }
@@ -127,55 +152,12 @@ int starshell_qemu_host_dispatch(const char *guest_path, int argc,
 
 /* ---------------- guest glibc side: cross-namespace bridge ---------------- */
 
-static void starshell_guest_diag(const char *msg)
-{
-    if (!msg) return;
-    dprintf(STDERR_FILENO, "[starshell] %s\n", msg);
-}
-
-/* Reset host-visible signal state like exec(2) does: handlers to default,
-   mask cleared, alternate stack dropped. */
-static void starshell_exec_signal_reset(void)
-{
-    int i;
-    sigset_t none;
-    stack_t ss;
-
-    for (i = 1; i < NSIG; i++) {
-        if (i != SIGKILL && i != SIGSTOP) signal(i, SIG_DFL);
-    }
-    memset(&ss, 0, sizeof(ss));
-    ss.ss_flags = SS_DISABLE;
-    sigaltstack(&ss, NULL);
-    sigemptyset(&none);
-    sigprocmask(SIG_SETMASK, &none, NULL);
-}
-
 #if defined(__aarch64__)
-/* Call fn(a0, a1, a2, a3) with the musl thread pointer installed, then
-   restore the guest glibc thread pointer before returning. */
-static long starshell_call_musl(void *fn, long a0, long a1, long a2, long a3,
-                                unsigned long musl_tp)
-{
-    unsigned long guest_tp;
-    register long x0 __asm__("x0") = a0;
-    register long x1 __asm__("x1") = a1;
-    register long x2 __asm__("x2") = a2;
-    register long x3 __asm__("x3") = a3;
-    register long x4 __asm__("x4") = (long)fn;
-    register long x5 __asm__("x5") = (long)musl_tp;
-
-    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(guest_tp));
-    __asm__ volatile("msr tpidr_el0, x5\n\t"
-                     "blr x4\n\t"
-                     "msr tpidr_el0, %0"
-                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
-                     : "r"(x4), "r"(x5), "r"(guest_tp)
-                     : "x6", "x7", "x8", "x9", "x10", "x11", "x12",
-                       "x13", "x14", "x15", "x16", "x17", "x18",
-                       "x30", "cc", "memory");
-    return x0;
-}
+/* guest_switch.S: calls fn(a0..a3) with TPIDR_EL0 switched to @musl_tp (and
+   restored afterwards).  Implemented in assembly so the compiler's register
+   model never has to reason about a manual blr inside inline asm. */
+long starshell_call_musl(void *fn, long a0, long a1, long a2, long a3,
+                         unsigned long musl_tp);
 #endif
 
 /* Strip the sysroot prefix to obtain the guest-visible program path. */
@@ -202,21 +184,23 @@ int starshell_qemu_guest_dispatch(const char *host_elf_path, int argc,
 
     (void)argc;
     if (!published || !*published) {
-        starshell_guest_diag("pure static ELF: host bridge unavailable "
-                             "(STARSHELL_HOST_OPS not set)");
+        starshell_diag_write("[starshell] pure static ELF: host bridge "
+                             "unavailable (STARSHELL_HOST_OPS not set)");
         return -ENOENT;
     }
     ops = (const starshell_host_ops *)(uintptr_t)strtoull(published, NULL, 0);
     if (!ops || ops->magic != STARSHELL_HOST_OPS_MAGIC || !ops->run_static) {
-        starshell_guest_diag("pure static ELF: host bridge descriptor invalid");
+        starshell_diag_write("[starshell] pure static ELF: host bridge "
+                             "descriptor invalid");
         return -ENOENT;
     }
 #if !defined(__aarch64__)
-    starshell_guest_diag("pure static ELF: emulator bridge is arm64-only");
+    starshell_diag_write("[starshell] pure static ELF: emulator bridge is "
+                         "arm64-only");
     return -ENOSYS;
 #else
     starshell_guest_program_path(host_elf_path, guest_path, sizeof(guest_path));
-    starshell_exec_signal_reset();
+    starshell_reset_signal_state_for_exec();
     return (int)starshell_call_musl((void *)ops->run_static,
                                     (long)ops, (long)guest_path,
                                     (long)argv, (long)envp, ops->musl_tp);

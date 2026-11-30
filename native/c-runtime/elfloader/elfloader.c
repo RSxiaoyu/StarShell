@@ -354,6 +354,48 @@ static int load_elf_image(const char *path,
     return 0;
 }
 
+/* Kernel-side sigaction layout (asm-generic): handler, flags, restorer, mask. */
+struct starshell_kernel_sigaction {
+    void (*handler)(int);
+    unsigned long flags;
+    void (*restorer)(void);
+    unsigned long mask;
+};
+
+static int starshell_raw_rt_sigaction(int sig,
+                                      const struct starshell_kernel_sigaction *act,
+                                      struct starshell_kernel_sigaction *oact) {
+    return (int)syscall(SYS_rt_sigaction, sig, act, oact, sizeof(unsigned long));
+}
+
+/* Emulate the kernel's execve() signal reset: handlers other than SIG_IGN go
+   back to SIG_DFL, the mask is cleared and the alternate stack is dropped.
+   The kernel layout is used on purpose: libc's sigaction()/signal() wrappers
+   take glibc's abort rwlock for SIGABRT, and a posix_spawn child inherits that
+   lock read-locked from the suspended parent (__spawni holds it across clone),
+   so the public wrapper deadlocks the spawned child before it can run. */
+void starshell_reset_signal_state_for_exec(void) {
+    for (int sig = 1; sig <= 64; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP) continue;
+        struct starshell_kernel_sigaction cur;
+        memset(&cur, 0, sizeof(cur));
+        if (starshell_raw_rt_sigaction(sig, NULL, &cur) != 0) continue;
+        if (cur.handler != SIG_DFL && cur.handler != SIG_IGN) {
+            struct starshell_kernel_sigaction dfl;
+            memset(&dfl, 0, sizeof(dfl));
+            dfl.handler = SIG_DFL;
+            starshell_raw_rt_sigaction(sig, &dfl, NULL);
+        }
+    }
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+    stack_t dis_ss;
+    memset(&dis_ss, 0, sizeof(dis_ss));
+    dis_ss.ss_flags = SS_DISABLE;
+    sigaltstack(&dis_ss, NULL);
+}
+
 static void crash_dbg_handler(int sig, siginfo_t *info, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
     uintptr_t pc = 0;
@@ -385,21 +427,12 @@ static void crash_dbg_handler(int sig, siginfo_t *info, void *uctx) {
         }
         close(mfd);
     }
-    signal(sig, SIG_DFL);
-}
-
-/* Kernel-side sigaction layout (asm-generic): handler, flags, restorer, mask. */
-struct starshell_kernel_sigaction {
-    void (*handler)(int);
-    unsigned long flags;
-    void (*restorer)(void);
-    unsigned long mask;
-};
-
-static int starshell_raw_rt_sigaction(int sig,
-                                      const struct starshell_kernel_sigaction *act,
-                                      struct starshell_kernel_sigaction *oact) {
-    return (int)syscall(SYS_rt_sigaction, sig, act, oact, sizeof(unsigned long));
+    {
+        struct starshell_kernel_sigaction dfl;
+        memset(&dfl, 0, sizeof(dfl));
+        dfl.handler = SIG_DFL;
+        starshell_raw_rt_sigaction(sig, &dfl, NULL);
+    }
 }
 
 /* The ET_EXEC collision fallback below clears the inherited low image (e.g.
@@ -468,6 +501,108 @@ static char **dup_strv(char *const src[], int *count) {
  * optional user-mode emulator (libqemu_aarch64.so) and hands the guest image to
  * it.  The host parent process must never dlopen this library. */
 
+/* Classify an ELF from its header + program headers without mapping the image:
+   a pure static ELF (no PT_INTERP) is dispatched to the emulator, which maps and
+   reads the file itself.  Returns 1 static, 0 dynamic, or a negative errno. */
+static int elf_detect_static(const char *path) {
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        int err = errno;
+        dprintf(STDERR_FILENO, "[elfloader] open %s failed errno=%d\n", path, err);
+        return -err;
+    }
+
+    Elf64_Ehdr ehdr;
+    if (pread(fd, &ehdr, sizeof(ehdr), 0) != (ssize_t)sizeof(ehdr)) {
+        close(fd);
+        return -ENOEXEC;
+    }
+#if defined(__aarch64__)
+    const uint16_t expected_machine = EM_AARCH64;
+#elif defined(__x86_64__)
+    const uint16_t expected_machine = EM_X86_64;
+#else
+#error "elfloader: unsupported architecture"
+#endif
+    if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
+        ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
+        ehdr.e_version != EV_CURRENT ||
+        ehdr.e_machine != expected_machine) {
+        close(fd);
+        return -ENOEXEC;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return -ENOEXEC;
+    }
+    int rc = validate_elf_ehdr(&ehdr, (uint64_t)st.st_size);
+    if (rc != 0) {
+        close(fd);
+        return rc;
+    }
+
+    size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
+    Elf64_Phdr *phdrs = xmap(ph_bytes);
+    if (phdrs == MAP_FAILED) {
+        close(fd);
+        return -ENOMEM;
+    }
+    if (pread(fd, phdrs, ph_bytes, (off_t)ehdr.e_phoff) != (ssize_t)ph_bytes) {
+        munmap(phdrs, ph_bytes);
+        close(fd);
+        return -ENOEXEC;
+    }
+
+    int dynamic = 0;
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        if (phdrs[i].p_type == PT_INTERP) {
+            dynamic = 1;
+            break;
+        }
+    }
+    munmap(phdrs, ph_bytes);
+    close(fd);
+    return dynamic ? 0 : 1;
+}
+
+/* Hand a pure static image to the in-process user-mode emulator.  A clean
+   guest exit never returns (the emulator exits the process); a negative errno
+   means the emulator could not be started. */
+static int dispatch_static_emulator(const char *elf_path, int argc,
+                                    char *const argv[], char *const envp[]) {
+    const char *qemu_dbg = env_lookup(envp, "STARSHELL_QEMU_DBG=");
+    int qemu_rc;
+#ifdef STARSHELL_GLIBC_EXEC
+    /* Guest (glibc) process: the OHOS-built emulator library cannot be loaded
+     * by the guest loader, so hand off through the musl runtime published in
+     * STARSHELL_HOST_OPS. */
+    if (qemu_dbg && *qemu_dbg && qemu_dbg[0] != '0') {
+        dprintf(STDERR_FILENO,
+                "[elfloader] qemu static (guest bridge): %s (%u args)\n",
+                elf_path, (unsigned)argc);
+    }
+    qemu_rc = starshell_qemu_guest_dispatch(elf_path, argc, argv, envp);
+#else
+    if (qemu_dbg && *qemu_dbg && qemu_dbg[0] != '0') {
+        dprintf(STDERR_FILENO,
+                "[elfloader] qemu static: %s (%u args) via %s\n",
+                elf_path, (unsigned)argc, STARSHELL_QEMU_LIB);
+    }
+    qemu_rc = starshell_qemu_host_dispatch(elf_path, argc, argv, envp);
+#endif
+    /* The emulator normally hands the guest to exit_group() and never returns;
+     * a non-negative return is only a defensive fallback meaning the guest
+     * process is done. */
+    if (qemu_rc >= 0) _exit(qemu_rc);
+    dprintf(STDERR_FILENO, "[elfloader] static ELF %s: emulator failed rc=%d\n",
+            elf_path, qemu_rc);
+    return qemu_rc;
+}
+
 int starshell_elf_load_and_exec(const char *elf_path,
                                 int argc,
                                 char *const argv[],
@@ -496,6 +631,27 @@ int starshell_elf_load_and_exec(const char *elf_path,
     argv = (char *const *)argv_copy;
     argc = argc_copy;
     envp = (char *const *)envp_copy;
+
+    /* Classify before mapping anything: a pure static ELF is handed to the
+       emulator, which maps the image itself, so the loader must not map (and
+       then throw away) a full copy first.  Besides saving the image I/O this
+       keeps a static ET_EXEC from temporarily replacing the inherited low
+       address range before the emulator takes over. */
+    int static_only = elf_detect_static(elf_path);
+    if (static_only < 0) {
+        free_str_mmap(path_copy);
+        free_strv(argv_copy);
+        free_strv(envp_copy);
+        return static_only;
+    }
+    if (static_only > 0) {
+        int qemu_rc = dispatch_static_emulator(elf_path, argc, argv, envp);
+        free_str_mmap(path_copy);
+        free_strv(argv_copy);
+        free_strv(envp_copy);
+        return qemu_rc;
+    }
+
     starshell_elf_info_t main_info = {0};
     char interp[PATH_MAX] = {0};
     void *main_base = NULL;
@@ -513,42 +669,14 @@ int starshell_elf_load_and_exec(const char *elf_path,
     void *ld_base = NULL;
     size_t ld_span = 0;
     if (interp[0] == '\0') {
-        /* Pure static ELF (no PT_INTERP): static binaries bypass glibc's
-         * Single-Gate and issue raw svc #0, so they cannot run in-process on the
-         * sandbox. Dispatch to the optional user-mode emulator from this already
-         * forked guest child (never from the host parent). The emulator maps the
-         * guest image itself, so drop the validation mapping first: a stale
-         * ET_EXEC mapping at the guest link address would collide with its own
-         * loader. */
+        /* Defensive fallback: elf_detect_static() already routed pure static
+           images, but the file could have been replaced between the probe and
+           the full load.  Drop the validation mapping so the emulator can map
+           the image itself. */
         if (main_base && main_span) munmap(main_base, main_span);
         main_base = NULL;
         main_span = 0;
-        int qemu_rc;
-        const char *qemu_dbg = env_lookup(envp, "STARSHELL_QEMU_DBG=");
-#ifdef STARSHELL_GLIBC_EXEC
-        /* Guest (glibc) process: the OHOS-built emulator library cannot be
-         * loaded by the guest loader, so hand off through the musl runtime
-         * published in STARSHELL_HOST_OPS. */
-        if (qemu_dbg && *qemu_dbg && qemu_dbg[0] != '0') {
-            dprintf(STDERR_FILENO,
-                    "[elfloader] qemu static (guest bridge): %s (%u args)\n",
-                    elf_path, (unsigned)argc);
-        }
-        qemu_rc = starshell_qemu_guest_dispatch(elf_path, argc, argv, envp);
-#else
-        if (qemu_dbg && *qemu_dbg && qemu_dbg[0] != '0') {
-            dprintf(STDERR_FILENO,
-                    "[elfloader] qemu static: %s (%u args) via %s\n",
-                    elf_path, (unsigned)argc, STARSHELL_QEMU_LIB);
-        }
-        qemu_rc = starshell_qemu_host_dispatch(elf_path, argc, argv, envp);
-#endif
-        /* The emulator normally hands the guest to exit_group() and never
-         * returns; a non-negative return is only a defensive fallback meaning
-         * the guest process is done. */
-        if (qemu_rc >= 0) _exit(qemu_rc);
-        dprintf(STDERR_FILENO, "[elfloader] static ELF %s: emulator failed rc=%d\n",
-                elf_path, qemu_rc);
+        int qemu_rc = dispatch_static_emulator(elf_path, argc, argv, envp);
         free_str_mmap(path_copy);
         free_strv(argv_copy);
         free_strv(envp_copy);
@@ -809,30 +937,10 @@ int starshell_elf_load_and_exec(const char *elf_path,
         }
     }
 
-    /* Emulate kernel execve() signal reset so host/parent handlers don't run under guest TLS.
-       Use the raw rt_sigaction syscall with the kernel's struct layout: the libc
-       sigaction() wrapper takes glibc's abort rwlock for SIGABRT, and a posix_spawn
-       child inherits that lock read-locked from its parent (spawni holds it across
-       clone), so the public wrapper deadlocks the spawned child before it can exec. */
-    for (int sig = 1; sig <= 64; sig++) {
-        if (sig == SIGKILL || sig == SIGSTOP) continue;
-        struct starshell_kernel_sigaction cur;
-        memset(&cur, 0, sizeof(cur));
-        if (starshell_raw_rt_sigaction(sig, NULL, &cur) != 0) continue;
-        if (cur.handler != SIG_DFL && cur.handler != SIG_IGN) {
-            struct starshell_kernel_sigaction dfl;
-            memset(&dfl, 0, sizeof(dfl));
-            dfl.handler = SIG_DFL;
-            starshell_raw_rt_sigaction(sig, &dfl, NULL);
-        }
-    }
-    sigset_t empty_mask;
-    sigemptyset(&empty_mask);
-    sigprocmask(SIG_SETMASK, &empty_mask, NULL);
-    stack_t dis_ss;
-    memset(&dis_ss, 0, sizeof(dis_ss));
-    dis_ss.ss_flags = SS_DISABLE;
-    sigaltstack(&dis_ss, NULL);
+    /* Emulate the kernel execve() signal reset so host/parent handlers don't
+       run under guest TLS.  See starshell_reset_signal_state_for_exec(): the
+       raw rt_sigaction path is required inside a posix_spawn child. */
+    starshell_reset_signal_state_for_exec();
 
     /* Open the sandbox JIT toggle once before entering guest code and keep it on;
        toggling it off breaks concurrent JIT threads (e.g. V8 BaselineBatchCompiler). */
