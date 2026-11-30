@@ -25,7 +25,7 @@ HarmonyOS 上的原生 Vulkan 终端，内置真实 Ubuntu 26.04.1 LTS 用户态
 
 ## 性能实测
 
-HUAWEI Pura X（HarmonyOS 7.0，API 26），`sysbench 1.0.20`，二次热跑（括号内为相对 StarShell 的倍数）：
+HUAWEI Pura X（HarmonyOS 7.0，API 26），`sysbench 1.0.20`，二次热跑（括号内为 StarShell 相对竞品的倍数）：
 
 | 基准 | StarShell | HiSH 侧载 JIT | HiSH 应用市场 |
 | --- | --- | --- | --- |
@@ -73,3 +73,8 @@ pwsh -NoProfile -File scripts/build_hap_release.ps1
 本项目以 [MIT License](LICENSE) 发布；`native/vendor/ghostty` 为 MIT。`libqemu_aarch64.so` 为
 QEMU 10.1.0 linux-user 派生构建，以 **GPL-2.0** 分发，固定 tarball（SHA-256 校验）、完整补丁链
 与构建脚本见 [`scripts/qemu-ohos/README.md`](scripts/qemu-ohos/README.md)。
+
+第三方组件（ghostty MIT、QEMU GPL-2.0、预编译 GNU glibc LGPL-2.1+、JetBrains Mono OFL-1.1、
+Mozilla CA 证书包 MPL-2.0）的版权归属、完整许可文本与源码获取方式见
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)；GPL-2.0 与 LGPL-2.1 全文分别见
+[`COPYING`](COPYING) 与 [`COPYING.LIB`](COPYING.LIB)。
