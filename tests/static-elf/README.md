@@ -13,6 +13,7 @@ probes and the acceptance checklist used on real hardware.
 | Path | Purpose |
 | --- | --- |
 | `go/` | Pure-Go (`CGO_ENABLED=0`) static ARM64 probe: 16 goroutines x 50 iterations of `/etc/os-release` reads, `/tmp` file round-trips, procfs reads, then SIGTERM/SIGINT self-delivery, plus `exec` mode that execve()s the dynamic `/usr/bin/true` (native-loader handoff), `sig`, `repo` and `pidinfo` helpers. |
+| `dynamic/pstest.c` | Dynamically linked glibc probe for the `posix_spawn` path: spawns the static `/usr/sbin/ldconfig` (and `posix_spawnp`), plus a dynamic `/bin/echo` control, and checks `waitpid` status. Catches the SIGABRT-rwlock deadlock a `signal()`-based reset would cause inside a spawn child. |
 | `fs/fs-test.c` | Static ARM64 probe for the sysroot/sidecar filesystem semantics (67 assertions): lstat/stat/statx/readlink/getdents/symlink/unlink/rename/mkdir/faccessat/fchmodat2/utimensat, including dirfd-relative forms. |
 | `fs/stage-sysroot.sh` | Builds a minimal staged sysroot (top-level `.starshell_sym` links) for the fs probe. |
 | `fs/run-fs-test.sh` | Runs the fs probe against the staged sysroot with a host build of the patched QEMU. |
@@ -47,8 +48,11 @@ qemu-aarch64 -L <staged-ubuntu-arm64-rootfs> /usr/local/bin/staticgate-go
 3. `hdc uninstall com.starshell.app`, install the HAP, launch it and wait for
    `SELFTEST_END`; read the log with
    `hdc file recv .../files/static-selftest.log`.
-4. Expected (Pura X, 2026-11-30): static `ldconfig` rc=0 with a guest
+4. Also run the spawn regression inside the guest: `/tmp/pstest` (built from
+   `dynamic/pstest.c`, transferred via the device harness) must print
+   `PSTEST_OK`; a `signal()`-based reset deadlocks in the `posix_spawn` child.
+5. Expected (Pura X, 2026-11-30): static `ldconfig` rc=0 with a guest
    `/etc/ld.so.cache` and zero `ld-musl`/host-path leaks; `apt-get install -y
    vim` rc=0; three consecutive Go stress rounds rc=0; three `exec` handoffs
    rc=0; `e2e_journey.sh` 12/12.
-5. Remove the hook and rebuild the HAP for delivery.
+6. Remove the hook and rebuild the HAP for delivery.
