@@ -140,12 +140,25 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    // With the keyboard up, Back hides it instead of leaving the app.
-    if (this.runtime.keyboardVisible) {
-      this.imeClient?.hideKeyboard();
+    // During a reset Back must not leave the app: the environment is in a
+    // half-rebuilt state until the flow finishes.
+    if (this.resetBusy) {
       return true;
     }
-    return false;
+    if (this.showResetConfirm) {
+      this.showResetConfirm = false;
+      return true;
+    }
+    if (this.selecting) {
+      this.clearSelection();
+      return true;
+    }
+    // With the keyboard up, Back hides it instead of leaving the app.
+    const keyboardVisible = this.runtime.keyboardVisible;
+    if (keyboardVisible) {
+      this.imeClient?.hideKeyboard();
+    }
+    return keyboardVisible;
   }
 
   private registerEventSink(): void {
@@ -155,7 +168,9 @@ struct Index {
           if (detail === 'runtime ready') {
             this.runtime.rootfsStaged = true;
             this.initOverlay = false;
-            if (this.sessionState.tabs.length === 0) {
+            // A reset spawns its own bash session; never create a duplicate tab
+            // when the extraction event lands mid-reset.
+            if (!this.resetBusy && this.sessionState.tabs.length === 0) {
               this.createSession();
             }
           } else if (detail === 'runtime stage failed') {
@@ -401,7 +416,8 @@ struct Index {
   onRootfsStaged(): void {
     if (this.runtime.rootfsStaged) {
       this.initOverlay = false;
-      if (this.sessionState.tabs.length === 0) {
+      // Same guard as the runtime-ready event: reset owns its new session.
+      if (!this.resetBusy && this.sessionState.tabs.length === 0) {
         this.createSession();
       }
     }
@@ -417,6 +433,11 @@ struct Index {
   }
 
   private handleSessionEvent(): void {
+    // The reset flow deliberately kills every session; ignore the resulting
+    // tab events so the app does not auto-terminate halfway through it.
+    if (this.resetBusy) {
+      return;
+    }
     this.refreshTabs();
     const dead = this.sessionState.tabs.filter((tab: TabInfo) => !tab.alive);
     if (dead.length === 0 || !this.runtime.rootfsStaged) {
@@ -902,6 +923,26 @@ struct Index {
         }
         .layoutWeight(1)
 
+        // Reading the clipboard from a plain control needs
+        // ohos.permission.READ_PASTEBOARD; the system PasteButton grants that
+        // read for the current paste instead, so paste works without touching
+        // the manifest. Clicking it feeds the clipboard into the terminal.
+        PasteButton({ icon: PasteIconStyle.LINES, buttonType: ButtonType.Normal })
+          .width(34)
+          .height(28)
+          .iconSize(14)
+          .iconColor('#D8DEE9')
+          .backgroundColor('#0D1017')
+          .borderRadius(6)
+          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult, error?: BusinessError<void>) => {
+            if (result === PasteButtonOnClickResult.SUCCESS) {
+              this.pasteClipboard();
+            } else {
+              const code = error !== undefined ? String(error.code) : 'unknown';
+              this.toast('粘贴授权失败：' + code);
+            }
+          })
+
         SymbolGlyph($r('sys.symbol.gearshape'))
           .width(30)
           .height(30)
@@ -1080,6 +1121,21 @@ struct Index {
                 .backgroundColor('#7DCFFF')
                 .onClick(() => {
                   this.copySelection();
+                })
+              PasteButton({ icon: PasteIconStyle.LINES, buttonType: ButtonType.Normal })
+                .width(40)
+                .height(30)
+                .iconSize(15)
+                .iconColor('#D8DEE9')
+                .backgroundColor('#1E2430')
+                .borderRadius(6)
+                .onClick((_event: ClickEvent, result: PasteButtonOnClickResult, error?: BusinessError<void>) => {
+                  if (result === PasteButtonOnClickResult.SUCCESS) {
+                    this.clearSelection();
+                    this.pasteClipboard();
+                  } else {
+                    this.toast('粘贴授权失败，请重试');
+                  }
                 })
               Button('全选')
                 .height(30)

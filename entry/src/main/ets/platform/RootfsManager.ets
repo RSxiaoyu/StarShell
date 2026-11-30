@@ -267,10 +267,19 @@ export async function ensureRootfsAsync(ctx: common.UIAbilityContext, abi: strin
       return;
     }
     const archive = await ensureRootfsArchiveAsync(ctx, abi);
-    await writeText(versionPath, `${ROOTFS_VERSION}\n`);
     if (!termBridge.startRootfsStage(archive, sysroot)) {
       hilog.warn(DOMAIN, TAG, 'rootfs staging already running');
     }
+    // Record the bundled version only after extraction actually succeeded: a
+    // failed or killed first stage is retried on the next launch instead of
+    // being mistaken for a complete sysroot.
+    waitForRootfsStage().then(() => {
+      writeText(versionPath, `${ROOTFS_VERSION}\n`).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'write rootfs version failed: %{public}s', JSON.stringify(err));
+      });
+    }).catch((err: Error) => {
+      hilog.error(DOMAIN, TAG, 'rootfs staging failed: %{public}s', JSON.stringify(err));
+    });
   } catch (err) {
     hilog.error(DOMAIN, TAG, 'ensureRootfs failed: %{public}s', JSON.stringify(err));
     runtimeState().rootfsError = 'rootfs 准备失败';
@@ -319,18 +328,19 @@ export async function resetLinuxEnvironment(ctx: common.UIAbilityContext, abi: s
       await fileIo.rename(sysroot, oldSysroot);
       movedSysroot = true;
     }
-    fileIo.rmdir(oldSysroot).catch((err: Error) => {
-      hilog.warn(DOMAIN, TAG, 'async rmdir old sysroot failed: %{public}s', JSON.stringify(err));
-    });
+    // The renamed old sysroot is the rollback source; it must survive until the
+    // replacement is fully extracted, restored and staged.
 
     onStatus('正在解包内置 Ubuntu rootfs…');
     termBridge.prepareRuntimeAbi(sysroot, abi);
     const archive = await ensureRootfsArchiveAsync(ctx, abi);
-    await writeText(`${sysroot}/.starshell-rootfs-version`, `${ROOTFS_VERSION}\n`);
     if (!termBridge.startRootfsStage(archive, sysroot)) {
       throw new Error('rootfs 解包启动失败（可能已有解包任务在运行）');
     }
     await waitForRootfsStage();
+    // Only a verified extraction may claim the bundled version; writing it
+    // earlier would make the next launch treat a half-written sysroot as done.
+    await writeText(`${sysroot}/.starshell-rootfs-version`, `${ROOTFS_VERSION}\n`);
 
     if (movedRoot) {
       onStatus('正在恢复 /root 个人目录…');
@@ -342,6 +352,13 @@ export async function resetLinuxEnvironment(ctx: common.UIAbilityContext, abi: s
     await stageRuntimeAsync(ctx, abi);
     runtimeState().rootfsError = '';
     runtimeState().rootfsStaged = true;
+    // The replacement environment is complete, so the parked old sysroot can be
+    // collected now; until this point it was kept for rollback.
+    if (movedSysroot) {
+      fileIo.rmdir(oldSysroot).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'async rmdir old sysroot failed: %{public}s', JSON.stringify(err));
+      });
+    }
 
     onStatus('正在启动新会话…');
     termBridge.createTab();
