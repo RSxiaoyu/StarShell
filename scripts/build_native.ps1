@@ -1,8 +1,15 @@
 # StarShell native build driver (Windows / DevEco SDK + Zig + Rust).
 # Rebuilds: OHOS shim, procmgr/elfloader static lib, term-bridge cdylib.
-# On arm64-v8a it also rebuilds the glibc guest shim used by the staged rootfs.
+# On arm64-v8a it also rebuilds the glibc guest shim used by the staged rootfs,
+# and packs the pure-static-ELF fallback libqemu_aarch64.so into entry/libs.
 # Usage: pwsh -NoProfile -File scripts/build_native.ps1 [-Arch arm64-v8a|x86_64]
-param([ValidateSet('arm64-v8a', 'x86_64')][string]$Arch = 'arm64-v8a')
+#          [-QemuStaticLib <path>] [-SkipQemuStatic]
+param(
+    [ValidateSet('arm64-v8a', 'x86_64')][string]$Arch = 'arm64-v8a',
+    # QEMU linux-user fallback; defaults to the WSL build output location.
+    [string]$QemuStaticLib = '',
+    [switch]$SkipQemuStatic
+)
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path $PSScriptRoot -Parent
@@ -32,6 +39,28 @@ $shimDir = Join-Path $root 'native\c-runtime\shim'
 $libsDir = Join-Path $root "entry\libs\$Arch"
 New-Item -ItemType Directory -Force $libsDir | Out-Null
 
+Write-Step 'qemu static ELF fallback (libqemu_aarch64.so)'
+if ($SkipQemuStatic) {
+    Write-Host '    -SkipQemuStatic: pure static ELFs will fail with -ENOENT (no fallback packed)' -ForegroundColor Yellow
+} elseif ($Arch -ne 'arm64-v8a') {
+    Write-Host "    arm64-v8a only; nothing to pack for $Arch" -ForegroundColor Yellow
+} else {
+    $qemuSrc = if ($QemuStaticLib) {
+        if ([IO.Path]::IsPathRooted($QemuStaticLib)) { $QemuStaticLib } else { Join-Path $root $QemuStaticLib }
+    } else {
+        Join-Path $root 'scripts\qemu-ohos\build\libqemu_aarch64.so'
+    }
+    if (Test-Path -LiteralPath $qemuSrc -PathType Leaf) {
+        $qemuHapSo = Join-Path $libsDir 'libqemu_aarch64.so'
+        Copy-Item -LiteralPath $qemuSrc -Destination $qemuHapSo -Force
+        Show-Hash $qemuHapSo
+    } else {
+        throw ("libqemu_aarch64.so not found at `"$qemuSrc`". Build the OHOS qemu linux-user" +
+            " shared library into scripts/qemu-ohos/build/, pass -QemuStaticLib <path>, or" +
+            " build with -SkipQemuStatic to omit the pure-static-ELF fallback.")
+    }
+}
+
 Write-Step 'glibc guest shim (zig cc, glibc 2.39 target)'
 $glibcRawDir = if ($Arch -eq 'arm64-v8a') {
     Join-Path $root 'entry\src\main\resources\rawfile\glibc'
@@ -44,7 +73,8 @@ $zigArgs = @('cc', '-target', $cfg.ZigGlibc, '-shared', '-fPIC', '-O2', '-std=gn
     '-DSTARSHELL_GLIBC_EXEC', '-Wno-pointer-bool-conversion',
     '-I', '../elfloader', '-I', '../procmgr',
     'fs_shim.c', 'fs_shim_path.c', 'fs_shim_exec.c', 'fs_shim_tty.c',
-    '../elfloader/elfloader.c', '../elfloader/guest_switch.S',
+    '../elfloader/elfloader.c', '../elfloader/qemu_dispatch.c',
+    '../elfloader/guest_switch.S',
     '-o', $glibcShim)
 Push-Location $shimDir
 try {
@@ -76,12 +106,14 @@ try {
     }
     & $clang @clangBase ('-I', '.', '-c', '../elfloader/elfloader.c', '-o', (Join-Path $procBuild 'elfloader.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: elfloader.c' }
+    & $clang @clangBase ('-I', '.', '-c', '../elfloader/qemu_dispatch.c', '-o', (Join-Path $procBuild 'qemu_dispatch.o'))
+    if ($LASTEXITCODE -ne 0) { throw 'compile failed: qemu_dispatch.c' }
     & $clang @clangBase ('-c', '../elfloader/guest_switch.S', '-o', (Join-Path $procBuild 'guest_switch.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: guest_switch.S' }
 } finally { Pop-Location }
 $archive = Join-Path $procBuild 'libprocmgr.a'
 Remove-Item -Force $archive -ErrorAction SilentlyContinue
-& $llvmAr rcs $archive (Join-Path $procBuild 'procmgr.o') (Join-Path $procBuild 'caps.o') (Join-Path $procBuild 'elfloader.o') (Join-Path $procBuild 'guest_switch.o')
+& $llvmAr rcs $archive (Join-Path $procBuild 'procmgr.o') (Join-Path $procBuild 'caps.o') (Join-Path $procBuild 'elfloader.o') (Join-Path $procBuild 'qemu_dispatch.o') (Join-Path $procBuild 'guest_switch.o')
 if ($LASTEXITCODE -ne 0) { throw 'archive failed' }
 Show-Hash $archive
 

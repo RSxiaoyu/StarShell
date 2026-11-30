@@ -14,9 +14,10 @@ static int env_has(char *const envp[], const char *key) {
     return 0;
 }
 
-#define RT_ENV_COUNT 8
+#define RT_ENV_COUNT 9
 static const char *const RT_ENV_KEYS[RT_ENV_COUNT] = {
     "STARSHELL_SYSROOT=",
+    "STARSHELL_HOST_OPS=",
     "STARSHELL_GLIBC_DIR=",
     "LD_PRELOAD=",
     "LD_LIBRARY_PATH=",

@@ -23,6 +23,7 @@
 #include <sys/prctl.h>
 
 #include "../elfloader/elfloader.h"
+#include "../elfloader/qemu_host.h"
 #include "../tty_state.h"
 
 #include <limits.h>
@@ -178,6 +179,10 @@ static void session_child_setup(int master_fd, int event_fd, uint16_t cols, uint
     }
     setenv("STARSHELL_SYSROOT", sysroot_dir, 1);
     setenv("STARSHELL_FAKE_ROOT", "1", 1);
+    /* Publish the musl-side host bridge (qemu static-ELF fallback) for the
+       guest-side glibc shim: it cannot dlopen the OHOS-built emulator library
+       itself, so it switches to this thread pointer and calls run_static(). */
+    starshell_host_ops_publish();
     setenv("STARSHELL_WINSIZE_FILE", ws_file, 1);
     {
         char tty_file[PATH_MAX];

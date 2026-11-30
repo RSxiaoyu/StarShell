@@ -1,0 +1,81 @@
+#ifndef STARSHELL_QEMU_HOST_H
+#define STARSHELL_QEMU_HOST_H
+
+/*
+ * ABI between the in-process ELF loader (elfloader.c) and the optional
+ * AArch64 user-mode emulator.  A pure static ELF (no PT_INTERP) is dispatched
+ * to this library from inside the already-forked guest child; the host parent
+ * process never opens it.
+ *
+ * Contract:
+ *   - The library is loaded with dlopen(STARSHELL_QEMU_LIB, RTLD_NOW|RTLD_LOCAL).
+ *   - Its exported entry STARSHELL_QEMU_ENTRY runs the guest described by
+ *     guest_path/guest_argv/guest_envp against the supplied host ops.  Like
+ *     qemu linux-user, a successful run ends through exit_group() and does not
+ *     return; only an early initialization failure returns, as a negative errno.
+ *   - ops->exec_native lets the emulator hand an image back to the native
+ *     loader (successful exec does not return; negative errno on failure).
+ */
+
+#define STARSHELL_QEMU_LIB   "libqemu_aarch64.so"
+#define STARSHELL_QEMU_ENTRY "starshell_qemu_aarch64_main"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct starshell_qemu_host_ops {
+    /* Native exec of a guest ELF: returns negative errno on failure, and does
+       not return when the image was loaded and control transferred. */
+    int (*exec_native)(const char *guest_path, char *const argv[], char *const envp[]);
+    /* Diagnostic sink; the message is a NUL-terminated string. */
+    void (*log)(const char *msg);
+} starshell_qemu_host_ops;
+
+typedef int (*starshell_qemu_main_fn)(const char *guest_path,
+                                      char *const guest_argv[],
+                                      char *const guest_envp[],
+                                      const starshell_qemu_host_ops *ops);
+
+#ifdef __cplusplus
+}
+#endif
+
+
+/*
+ * Cross-namespace host bridge.
+ *
+ * The guest-side (glibc) shim runs in a guest process whose real host C
+ * library is the OHOS musl; libqemu_aarch64.so is built against that musl and
+ * cannot be loaded by the guest glibc loader.  The musl-side runtime therefore
+ * publishes a small descriptor through STARSHELL_HOST_OPS=<hex> while setting
+ * up the guest child.  The guest shim switches TPIDR_EL0 to the musl thread
+ * pointer and calls run_static() from there; the emulator then runs entirely
+ * on the OHOS side while the process keeps the exec() semantics (same pid).
+ */
+#define STARSHELL_HOST_OPS_ENV   "STARSHELL_HOST_OPS"
+#define STARSHELL_HOST_OPS_MAGIC 0x535453484f505331ULL
+
+typedef struct starshell_host_ops {
+    unsigned long long magic;
+    unsigned long musl_tp;
+    int (*run_static)(const struct starshell_host_ops *self,
+                      const char *guest_path,
+                      char *const argv[], char *const envp[]);
+    starshell_qemu_host_ops qemu_ops;
+} starshell_host_ops;
+
+/* musl side: publish the descriptor into the guest environment (called from
+   the guest child before the first guest image is loaded). */
+void starshell_host_ops_publish(void);
+
+/* musl side: run a pure static ELF directly (initial program from procmgr). */
+int starshell_qemu_host_dispatch(const char *guest_path, int argc,
+                                 char *const argv[], char *const envp[]);
+
+/* glibc side: dispatch a pure static ELF through the published musl runtime.
+   Returns a negative errno only when the bridge is unavailable. */
+int starshell_qemu_guest_dispatch(const char *host_elf_path, int argc,
+                                  char *const argv[], char *const envp[]);
+
+#endif /* STARSHELL_QEMU_HOST_H */

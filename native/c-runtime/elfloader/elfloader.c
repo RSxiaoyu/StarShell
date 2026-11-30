@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include "elfloader.h"
+#include "qemu_host.h"
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -458,6 +460,14 @@ static char **dup_strv(char *const src[], int *count) {
     *count = n;
     return copy;
 }
+
+/* ---- Pure static ELF dispatch (no PT_INTERP) ------------------------------
+ *
+ * Static binaries bypass glibc/ld.so and issue raw svc #0, so they cannot run
+ * in-process on the sandbox.  Instead the already-forked guest child loads the
+ * optional user-mode emulator (libqemu_aarch64.so) and hands the guest image to
+ * it.  The host parent process must never dlopen this library. */
+
 int starshell_elf_load_and_exec(const char *elf_path,
                                 int argc,
                                 char *const argv[],
@@ -503,16 +513,46 @@ int starshell_elf_load_and_exec(const char *elf_path,
     void *ld_base = NULL;
     size_t ld_span = 0;
     if (interp[0] == '\0') {
-        /* Extension point for static ELFs (no PT_INTERP): static binaries bypass
-         * glibc's Single-Gate and issue raw svc #0 instructions. Future builds can
-         * dispatch here to an external user-mode emulator (e.g. STARSHELL_QEMU_BIN)
-         * without changing the dynamic glibc ELF loader path below. */
-        const char *qemu_bin = env_lookup(envp, "STARSHELL_QEMU_BIN=");
-        if (qemu_bin && *qemu_bin) {
+        /* Pure static ELF (no PT_INTERP): static binaries bypass glibc's
+         * Single-Gate and issue raw svc #0, so they cannot run in-process on the
+         * sandbox. Dispatch to the optional user-mode emulator from this already
+         * forked guest child (never from the host parent). The emulator maps the
+         * guest image itself, so drop the validation mapping first: a stale
+         * ET_EXEC mapping at the guest link address would collide with its own
+         * loader. */
+        if (main_base && main_span) munmap(main_base, main_span);
+        main_base = NULL;
+        main_span = 0;
+        int qemu_rc;
+        const char *qemu_dbg = env_lookup(envp, "STARSHELL_QEMU_DBG=");
+#ifdef STARSHELL_GLIBC_EXEC
+        /* Guest (glibc) process: the OHOS-built emulator library cannot be
+         * loaded by the guest loader, so hand off through the musl runtime
+         * published in STARSHELL_HOST_OPS. */
+        if (qemu_dbg && *qemu_dbg && qemu_dbg[0] != '0') {
             dprintf(STDERR_FILENO,
-                    "[elfloader] static ELF %s: qemu fallback (%s) reserved for future integration\n",
-                    elf_path, qemu_bin);
+                    "[elfloader] qemu static (guest bridge): %s (%u args)\n",
+                    elf_path, (unsigned)argc);
         }
+        qemu_rc = starshell_qemu_guest_dispatch(elf_path, argc, argv, envp);
+#else
+        if (qemu_dbg && *qemu_dbg && qemu_dbg[0] != '0') {
+            dprintf(STDERR_FILENO,
+                    "[elfloader] qemu static: %s (%u args) via %s\n",
+                    elf_path, (unsigned)argc, STARSHELL_QEMU_LIB);
+        }
+        qemu_rc = starshell_qemu_host_dispatch(elf_path, argc, argv, envp);
+#endif
+        /* The emulator normally hands the guest to exit_group() and never
+         * returns; a non-negative return is only a defensive fallback meaning
+         * the guest process is done. */
+        if (qemu_rc >= 0) _exit(qemu_rc);
+        dprintf(STDERR_FILENO, "[elfloader] static ELF %s: emulator failed rc=%d\n",
+                elf_path, qemu_rc);
+        free_str_mmap(path_copy);
+        free_strv(argv_copy);
+        free_strv(envp_copy);
+        return qemu_rc;
     } else {
         char resolved_interp[PATH_MAX] = {0};
         const char *interp_to_load = interp;
