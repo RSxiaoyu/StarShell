@@ -13,6 +13,13 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
 
 - M1（渲染闭环）、M2（apt/dpkg 包管理）、M3（node/npm）均已真机验收；默认交互 shell 是 rootfs 中的
   真实 Ubuntu `bash -i`，`apt-get install` 直接可用。
+- 2026-11-30 **纯静态 ELF 兜底（路线 A）**：动态链接程序继续走 Single-Gate 1.0x 原生路径；无 `PT_INTERP`
+  的静态 ELF / static-PIE 在 fork 出的 guest 子进程内 `dlopen` `libqemu_aarch64.so`（QEMU 10.1.0
+  linux-user）执行。真机（Pura X）验收：静态 `/usr/sbin/ldconfig` rc=0 且生成 guest `/etc/ld.so.cache`
+  （`ldconfig -p` 列出 80 个 guest 库，零 `ld-musl`/宿主路径泄漏）；`apt-get install -y vim` rc=0（含
+  `libc-bin` trigger）、`vim --version` = VIM 9.1；纯静态 Go 探针（16 goroutine × 50 轮 + 信号 +
+  `exec /usr/bin/true`）连续 3 轮 rc=0（`GO_STRESS_DONE ok=800 errors=0`）；`e2e_journey.sh` 12/12
+  PASS、动态 20 次 exec 595ms，动态主路径无回退。
 - 2026-11-29 已修复（详见 `docs/reviews/architecture_review_2026-11-29.md` 第 8 节）：GPU 生命周期并发、
   UI 线程无界阻塞、渲染线程 panic 停摆、字形缓存回归、首启 recovery 会话不升级、rootfs 失败无提示。
 - 2026-11-29 真机最终验收（Pura X，clean build）：`Smoke: PASS`；`compat_audit.sh` **20/20
@@ -74,7 +81,8 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
   大段粘贴压测、旋转/分屏 resize、x86_64 模拟器整链路（物理键盘需真实蓝牙/USB 键盘验证）。
 - 本仓库不包含 release 签名材料（`.sign/` 已从 git 移出）；`devecocli build --build-mode release`
   可产出 `buildMode=release` 的 HAP（本地仍用调试证书签名）。`scripts/build_hap_release.ps1`
-  会把 x86_64 libs 临时移出后打包，得到 arm64-only 的 release HAP（约 43.6 MiB，debug 构建仍保留双 ABI）。
+  会把 x86_64 libs 临时移出后打包，得到 arm64-only 的 release HAP（含 `libqemu_aarch64.so` 约 **49.96 MiB**（52,389,706 B）；
+  接入静态 ELF 兜底前为 43.6 MiB，debug 双 ABI 包为 58,826,560 B）。
 - 字体：仅随包 JetBrains Mono Regular；bold/italic 统一映射到 Regular 面（请求 BOLD 会让
   cosmic-text 在带 `/system/fonts` 的设备上回退到比例字体，破坏等宽网格）。
 
@@ -86,6 +94,7 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
 | Rust 核心 | `native/crates/` | `term-bridge`（N-API/会话/渲染调度）、`term-vt`（libghostty-vt 绑定）、`term-render-vk`（Vulkan）、`term-text`（整形/图集）、`term-transport`（PTY 驱动） |
 | C11 运行时 | `native/c-runtime/` | `procmgr`/`elfloader`/`caps` + `shim`（路径、tty、exec、软链 sidecar） |
 | guest glibc | `scripts/glibc-ohos/` | 无文件映射补丁版 glibc + syscall gate（arm64 使用） |
+| 静态 ELF 兜底 | `scripts/qemu-ohos/` | QEMU 10.1.0 linux-user（arm64）构建为 `libqemu_aarch64.so`：可复现补丁链 + OHOS 静态依赖 |
 | 资源 | `entry/src/main/resources/rawfile/` | rootfs 归档、补丁版 glibc、字体、locale、SSL 证书 |
 
 ## 构建
@@ -100,8 +109,13 @@ git submodule update --init --recursive
 # 2. 取 rootfs 资产（上游 SHA-256 钉死；arm64 真机 / x86_64 模拟器）
 pwsh -NoProfile -File scripts/fetch_rootfs.ps1 -Arch arm64
 
-# 3. 编译原生库（OHOS shim + Rust cdylib + glibc guest shim）
+# 3. 构建纯静态 ELF 兜底库（Linux/WSL + OHOS Linux SDK NDK；首次会构建静态依赖）
+export OHOS_LINUX_NDK=/path/to/ohos-sdk/linux/native
+./scripts/qemu-ohos/build.sh        # -> scripts/qemu-ohos/build/libqemu_aarch64.so
+
+# 4. 编译原生库（OHOS shim + Rust cdylib + glibc guest shim；自动把上面的 .so 打进 entry/libs）
 pwsh -NoProfile -File scripts/build_native.ps1 -Arch arm64-v8a
+#    精简/调试构建没有 .so 时用 -SkipQemuStatic（纯静态 ELF 会以清晰错误降级）
 
 # 4a. 开发/调试（双 ABI，供模拟器）：devecocli build（debug）或 DevEco Studio Build Hap(s)
 # 4b. 发布包（arm64-only，自动 park x86_64 libs 后 clean build）：
@@ -118,7 +132,10 @@ vendor 本地改动以 `docs/vendor-patches/` 中的 patch 记录（当前只有
 - **无 QEMU / 无 JIT 兜底**：没有 `prctl-rwx` 的设备不能运行 guest Linux，只能回退 recovery shell。
 - **不是进程隔离**：guest 是 app 进程的 fork 副本，`exec` 由进程内 elfloader 换镜像实现；
   `/data /proc /sys /dev /storage` 等直通，seccomp 仅拦截 `statx`。
-- **只支持动态链接的 glibc 程序**：静态二进制、musl、Go 程序不保证可运行；raw syscall 可绕过路径 gate。
+- **动态 + 静态分层**：动态链接的 glibc 程序走 1.0x 原生 gate 路径；纯静态 ELF / static-PIE 走
+  `libqemu_aarch64.so`（QEMU user-mode）兜底，路径/软链/凭证语义与 gate 对齐，但速度显著慢于原生。
+  已知边界：静态程序 `execve` 动态程序时由 fork 子进程交回原生 loader（pid 会变化）；同一进程二次进入
+  模拟器会被明确拒绝（见 `docs/ADR-001-linux-runtime.md` 2026-11-30 更新）。
 - **伪 root**：uid/gid 伪装为 0，但与内核语义不一致；无前台进程组/多用户语义。
 - **网络**：仅声明 `ohos.permission.INTERNET`；apt 走 HTTPS，`kill(-1)`/网络权限收敛尚未做。
 - 应用市场合规材料（apt/网络/动态加载说明、隐私）尚未完成。
@@ -131,6 +148,7 @@ vendor 本地改动以 `docs/vendor-patches/` 中的 patch 记录（当前只有
 - [`docs/PERF-NOTES.md`](docs/PERF-NOTES.md)、[`docs/IME-ATTACH-NOTES.md`](docs/IME-ATTACH-NOTES.md)：性能与 IME 备注
 - [`docs/reviews/`](docs/reviews/README.md)：三轮架构审查索引（11-26 开放审查、11-27 五维审查、11-29 风险清单）
 - `docs/vendor-patches/`：vendor 本地改动的可还原 patch 与重出/校验方法
+- [`scripts/qemu-ohos/README.md`](scripts/qemu-ohos/README.md)：静态 ELF 兜底库的固定源、补丁链、构建与许可说明
 
 ## 许可
 

@@ -136,3 +136,68 @@ M1 验收按上述规格细化（不是"能跑 bash"就算过）：
 - 因此删除 qemu 分支与库：无 `prctl-rwx` 的设备直接回退 recovery shell 并在日志中明确提示；
 - 运行时边界收敛为唯一一条：**Ubuntu 26.04.1 LTS（resolute）/ glibc 2.43**：arm64 真机使用补丁版
   `ohos-2.43-r6`，x86_64 模拟器使用 rootfs 自带 glibc；启动时日志打印 guest runtime 与 rootfs 状态。
+---
+
+## 2026-11-30 更新：纯静态 ELF 兜底接入 `libqemu_aarch64.so`（路线 A）
+
+### 背景
+
+上一阶段的动态主路径由「进程内 `elfloader` + 补丁版 glibc 单 gate」承担，达到 1.0x 原生裸跑；但**纯静态 ELF（无 `PT_INTERP`）**的 `svc #0` 完全绕过 gate，直接命中宿主：
+
+- `/usr/sbin/ldconfig`（Ubuntu 静态 PIE）报 `Can't link /lib/libc.so to ld-musl-aarch64.so.1`、`Read-only file system`，无法生成 guest `/etc/ld.so.cache`；
+- `apt-get install vim` 在 `Processing triggers for libc-bin` 调用静态 ldconfig 时失败（rc=100）；
+- 纯静态 Go 程序看到的是宿主 `/etc`/`/lib`（`open /etc/os-release: no such file`、`GO_STRESS_DONE ok=0 errors=800`）。
+
+路线 B（把静态镜像里的 `svc` 站点重写到进程内 gate）的完整实验保留在 `exp/static-svc-rewrite` 分支作为存档，**不合并进 `main`**；本任务改为路线 A：只对静态 ELF 分流到用户态 QEMU，动态主路径零改动。
+
+### 决策
+
+**动态 ELF → Single-Gate 1.0x 原生路径；纯静态 ELF / static-PIE → `libqemu_aarch64.so`（QEMU 10.1.0 linux-user）兜底。**
+
+- 分流点只有一个：`elfloader.c` 里 `interp[0] == '\0'` 的静态分支。动态 ELF 的代码路径逐字节未改。
+- QEMU 以 **动态库** 形态构建（`--enable-starshell-libqemu`），只导出 `starshell_qemu_aarch64_main`，`NEEDED` 仅 OHOS 系统 `libc.so`。
+- **禁止在宿主父进程提前 `dlopen`**：库只在 procmgr fork 出的 guest 子进程内按需加载，避免破坏进程的 `prctl(0x6a6974)` 可执行映射权限。
+
+### 集成形态
+
+`prebuilt` 产物：`scripts/qemu-ohos/build/libqemu_aarch64.so`（≈6.5 MiB stripped）。构建可复现：
+
+- `scripts/qemu-ohos/build.sh`：固定上游 tarball（qemu 10.1.0 / glib 2.82.0 / pcre2 10.44 / zlib 1.3.1）并校验 SHA-256；
+- `scripts/qemu-ohos/patches/upstream/`：社区 OHOS user-mode 移植的 33 个补丁（vroot 路径重定位、OHOS JIT prctl、伪 root、OHOS 构建修复）；
+- `scripts/qemu-ohos/patches/0001-starshell-sysroot-emulator.patch`：StarShell 自己的增量（sysroot/sidecar/execve/伪凭证/umask/被封锁 syscall）。
+
+加载与调用：
+
+1. **OHOS（musl）侧**：procmgr 的初始进程直接 `dlopen()` 并调用入口。
+2. **Guest（glibc）侧**：宿主 glibc 加载器无法加载 OHOS musl 构建的 `.so`，因此 musl 运行时在 guest 子进程创建时通过 `STARSHELL_HOST_OPS=<hex>` 发布一个描述符（含 `run_static`、qemu host-ops、musl thread pointer）；guest shim 用一小段汇编把 `TPIDR_EL0` 切到 musl 线程指针后调用 `run_static`，随后 QEMU 完全运行在 OHOS 一侧，进程仍是同一个（保持 exec 语义）。
+
+### Guest 虚拟化语义（与 Single-Gate 对齐）
+
+`util/path.c` + `linux-user/syscall.c` 按 `starshell_gate.c` 的协议实现：
+
+- `STARSHELL_SYSROOT` 优先映射 + merged-`/usr` 折叠 + passthrough（`/data /proc /sys /dev /storage /mnt /system /vendor`）；
+- `.starshell_sym` sidecar 完整解析：`stat/lstat/statx/readlink/getdents64/symlink/unlink/rename/mkdir/faccessat/fchmodat/utimensat`，readdir 折叠隐藏 sidecar 并呈现 `DT_LNK`；
+- 伪 root（uid/gid=0、stat owner=0）与 guest `umask` 语义；
+- 宿主被封的 syscall 兜底：`openat2`→`openat`、`close_range` 轮询模拟、`clone3`/`rseq` 保持 `ENOSYS` 让 guest libc 走通用回退；
+- 桥接上下文里 musl TLS 缓存了父进程身份，`getpid/getppid/gettid` 改为直接内核 syscall，保证 guest 自我信号/线程语义正确。
+
+### `execve()` 双路处理
+
+- **静态 → 动态**：QEMU 内 fork 一个子进程，子进程把控制权交回 `ops->exec_native`（StarShell 原生 elfloader，1.0x 路径），父进程等待并按子进程退出码结束，宿主 `waitpid` 语义不变；
+- **静态 → 静态**：QEMU 进程内 `loader_exec()` 换镜像（同 pid），`cpu_loop` 重启；
+- **shebang**：模拟 Linux `binfmt_script`，解释器若是动态 ELF 则走原生交回，静态则进程内换镜像。
+
+### 优雅降级
+
+- 构建变体没有打包 `.so` 时：`scripts/build_native.ps1 -SkipQemuStatic`，`elfloader` 输出 `[elfloader] static ELF ... needs libqemu_aarch64.so: ...` 并返回 `-ENOENT`，不会静默崩溃；
+- 同一进程内“原生交接之后再 exec 静态程序”（QEMU 二次进入）明确拒绝并打印诊断，避免破坏模拟器全局状态。
+
+### 已知边界
+
+- 静态 → 动态交回使用 fork 子进程，pid 与 exec 前不同（真实 Linux exec 保持 pid）；对绝大多数 CLI 无影响。
+- QEMU 路径是 TCG 翻译执行，明显慢于原生；仅用于静态 ELF 兜底，不作通用运行时。
+- 许可：QEMU 及其补丁为 GPL-2.0，HAP 内分发的 `libqemu_aarch64.so` 亦是 GPL-2.0；本仓库提供固定的上游源、完整补丁链与构建脚本以满足对应源码提供义务。StarShell 自身代码仍为 MIT。
+
+### 真机验收（Pura X，2026-11-30）
+
+验收结果见 `README.md` 的「当前状态」与 `docs/evidence/2026-11-30-static-elf-fallback.md`。
