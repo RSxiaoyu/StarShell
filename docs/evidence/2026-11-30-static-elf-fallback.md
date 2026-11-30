@@ -10,8 +10,8 @@
 | 产物 | 大小 | SHA-256 |
 | --- | --- | --- |
 | `libqemu_aarch64.so`（stripped，NEEDED 仅 `libc.so`，SONAME 正确，无 TEXTREL） | 验收包 6,532,456 B；`scripts/qemu-ohos/build.sh` 从固定源重建得到 6,546,968 B | 验收包 `c0ba3c11…`；可复现重建 `3aae2208a75f353ac1c0fccc2f42f8334041e6f797e8f64a3ed71d0109d77995` |
-| 干净 HAP（debug，双 ABI，最终 .so） | 58,826,560 B | `7dc727d4bd1b5d06584840ecc759d1a13c1818de33f64999e26ba8cbde45f420` |
-| 干净 HAP（release，arm64-only，最终 .so） | 52,389,706 B（49.96 MiB） | `c1cdc28918691c7c7511284dbf7cdb053954e5f8844065aa69a92efbd15c857b` |
+| 干净 HAP（debug，双 ABI，最终 .so + posix_spawn 加固） | 58,834,251 B | `80a9bf0b3f49d9e54dda9e9daf2a2283ea5a5275c4f05ac3c066b05b8747b3bb` |
+| 干净 HAP（release，arm64-only，最终 .so + posix_spawn 加固） | 52,380,965 B（49.95 MiB） | `2db6fc2a3240b27efa6f6b24ebc517f10adc23015ee59fe6ac3eaf1086d5d515` |
 | 基线 HAP（无 qemu 兜底，HEAD ad24809） | 52,208,040 B | — |
 
 ## 验收日志（原始摘录）
@@ -94,3 +94,30 @@ E2E_JOURNEY_END pass=12 fail=0
 
 说明：`main` 分支代码里没有打印 `Smoke: PASS` 的钩子（那是上一会话手写冒烟命令的输出），本次为干净构建上手工执行的等价冒烟；同时静态 `ldconfig` 与 `e2e_journey.sh` 在该干净构建上复验通过。
 - 构建脚本可复现性：在干净 WSL 工作目录中从固定 tarball（SHA-256 校验）重新执行 `scripts/qemu-ohos/build.sh`，全部补丁应用成功、`--enable-starshell-libqemu` 生效、产出 `NEEDED=libc.so` 且仅导出 `starshell_qemu_aarch64_main` 的 `libqemu_aarch64.so`（6,546,968 B）；随后用它重建 debug/release HAP 并在真机完成 `Smoke: PASS` + 静态 ldconfig rc=0 复验。
+## 追加回归：`posix_spawn` 子进程与静态 ELF（2026-11-30 代码审查后）
+
+动态 glibc 父进程通过 `posix_spawn()` 拉起静态 ELF 时，`__spawni` 在 vfork/clone 期间持有
+SIGABRT rwlock 读锁；guest 桥若用 libc `signal()/sigaction()` 复位信号会取写锁死锁。加固后
+的复验（Pura X，干净 HAP 直接 `hdc install`，探针经设备 harness 传入 `/tmp`）：
+
+```
+# 动态 glibc 探针: tests/static-elf/dynamic/pstest.c
+SPAWN_STATIC rc=0 pid=58980
+SPAWN_STATIC wait=58980 exited=1 code=0 sig=0
+SPAWN_DYNAMIC rc=0 pid=58982
+SPAWN_DYNAMIC wait=58982 exited=1 code=0 sig=0
+SPAWN_STATIC_PATH rc=0 pid=58983
+SPAWN_STATIC_PATH wait=58983 exited=1 code=0 sig=0
+PSTEST_OK
+PSTEST_RC=0
+
+# 静态 Go 探针（早判分流 + 汇编 TP trampoline 后）
+SIMPLE_OK 200 reads / SIMPLE_RC=0
+SIG_PID=59738 PPID=59727 SIG_OK got=terminated / SIG_RC=0
+GO_STATIC_OK pid=59752 go=go1.27.4 / GO_STRESS_DONE ok=800 errors=0 / NOSIG_RC=0
+EXEC_RC=0（静态→动态交回原生 loader）
+LDCONFIG_RC=0
+E2E_RC=0 / E2E_JOURNEY_END pass=12 fail=0
+```
+
+结论：`posix_spawn` 拉起静态 ELF 不再触发 futex 死锁；静态主路径、exec handoff 与动态基线均无回退。

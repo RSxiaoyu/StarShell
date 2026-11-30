@@ -81,8 +81,8 @@ HarmonyOS 上的原生 Vulkan 终端 + 真实 Ubuntu 运行时。不是模拟器
   大段粘贴压测、旋转/分屏 resize、x86_64 模拟器整链路（物理键盘需真实蓝牙/USB 键盘验证）。
 - 本仓库不包含 release 签名材料（`.sign/` 已从 git 移出）；`devecocli build --build-mode release`
   可产出 `buildMode=release` 的 HAP（本地仍用调试证书签名）。`scripts/build_hap_release.ps1`
-  会把 x86_64 libs 临时移出后打包，得到 arm64-only 的 release HAP（含 `libqemu_aarch64.so` 约 **49.96 MiB**（52,389,706 B）；
-  接入静态 ELF 兜底前为 43.6 MiB，debug 双 ABI 包为 58,826,560 B）。
+  会把 x86_64 libs 临时移出后打包，得到 arm64-only 的 release HAP：含 `libqemu_aarch64.so` 约
+  **49.95 MiB**（52,380,965 B），接入静态 ELF 兜底前为 43.6 MiB；debug 双 ABI 包为 58,834,251 B。
 - 字体：仅随包 JetBrains Mono Regular；bold/italic 统一映射到 Regular 面（请求 BOLD 会让
   cosmic-text 在带 `/system/fonts` 的设备上回退到比例字体，破坏等宽网格）。
 

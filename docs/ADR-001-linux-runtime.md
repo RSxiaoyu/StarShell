@@ -201,3 +201,21 @@ M1 验收按上述规格细化（不是"能跑 bash"就算过）：
 ### 真机验收（Pura X，2026-11-30）
 
 验收结果见 `README.md` 的「当前状态」与 `docs/evidence/2026-11-30-static-elf-fallback.md`。
+### 追加加固（2026-11-30，代码审查后）
+
+- **`posix_spawn` 子进程里的信号重置**：动态 glibc 父进程用 `posix_spawn` 拉起静态 ELF 时，
+  glibc `__spawni` 在 clone 跨越期间持有 SIGABRT 读写锁（读锁），子进程若用 libc
+  `signal()/sigaction()` 会尝试取写锁而死锁。guest 桥的 exec 语义重置改为复用
+  `elfloader.c` 的原始 `SYS_rt_sigaction`（内核结构布局）实现
+  `starshell_reset_signal_state_for_exec()`；同时该路径上的诊断输出改为直接 `write(2)`，
+  避免 vfork 子进程触碰 stdio/locale 锁。
+- **TP 切换改为纯汇编 trampoline**：原先 `starshell_call_musl()` 用内联汇编执行 `blr`，
+  对 x0-x18/FP 调用者保存寄存器的 clobber 声明不完整（`x4/x5` 曾是只读输入）。现改为
+  `guest_switch.S` 中的 AAPCS 函数（保存 `TPIDR_EL0`、切 musl TP、`blr`、恢复），C 侧只做
+  普通函数调用，彻底移出编译器寄存器模型。
+- **静态 ELF 早判分流**：`elfloader` 先只读 ehdr/phdrs 判定 `PT_INTERP`，无解释器即直接交
+  QEMU（由它映射镜像），不再先完整 `load_elf_image()` 再 `munmap`：省掉一次整镜像 I/O，
+  也避免静态 ET_EXEC 在进入模拟器前临时覆盖继承的低地址区间（原路径仍保留为防御性兜底）。
+- 真机回归（Pura X）：新增 `posix_spawn` 探针（静态 ldconfig / 动态 echo / `posix_spawnp`）
+  输出 `PSTEST_OK` rc=0，无 futex 死锁；静态 Go `simple/sig/nosig/exec` 全 rc=0；静态
+  `ldconfig` rc=0；`e2e_journey.sh` 12/12。
