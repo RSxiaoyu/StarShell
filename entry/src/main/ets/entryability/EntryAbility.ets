@@ -112,11 +112,6 @@ export default class EntryAbility extends UIAbility {
             rt.keyboardVisible = visible;
           }
           rt.keyboardHeightPx = height;
-          try {
-            rt.keyboardHeightVp = Math.ceil(win.getUIContext().px2vp(height));
-          } catch (_err) {
-            rt.keyboardHeightVp = 0;
-          }
         };
         win.on('avoidAreaChange', this.avoidAreaCallback);
         win.on('keyboardHeightChange', this.keyboardHeightCallback);

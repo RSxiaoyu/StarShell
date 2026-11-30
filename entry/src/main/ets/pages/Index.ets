@@ -37,9 +37,13 @@ struct Index {
   private imeClient: ImeClient | undefined = undefined;
   private panAccumY: number = 0;
   private panFlingTimer: number = -1;
+  private keyboardAnimTimer: number = -1;
+  private keyboardAnimStartMs: number = 0;
+  private keyboardAnimFromPx: number = 0;
+  private keyboardAnimTargetPx: number = 0;
+  private keyboardDisplayPx: number = 0;
   private startupCheckTimer: number = -1;
   private initOverlayTimer: number = -1;
-  private keyboardInsetTimer: number = -1;
   private cachedCellHeight: number = 45;
   private cachedDensity: number = 2.5;
   private boundWindow: window.Window | undefined = undefined;
@@ -106,6 +110,10 @@ struct Index {
 
   aboutToDisappear(): void {
     this.stopPanFling();
+    if (this.keyboardAnimTimer !== -1) {
+      clearInterval(this.keyboardAnimTimer);
+      this.keyboardAnimTimer = -1;
+    }
     if (this.startupCheckTimer !== -1) {
       clearTimeout(this.startupCheckTimer);
       this.startupCheckTimer = -1;
@@ -113,10 +121,6 @@ struct Index {
     if (this.initOverlayTimer !== -1) {
       clearTimeout(this.initOverlayTimer);
       this.initOverlayTimer = -1;
-    }
-    if (this.keyboardInsetTimer !== -1) {
-      clearTimeout(this.keyboardInsetTimer);
-      this.keyboardInsetTimer = -1;
     }
     if (this.boundWindow !== undefined && this.windowEventCallback !== undefined) {
       try {
@@ -370,6 +374,15 @@ struct Index {
     }
   }
 
+  private toggleKeyboard(): void {
+    const ime = this.ensureImeClient();
+    if (this.runtime.keyboardVisible) {
+      ime.hideKeyboard();
+    } else {
+      ime.show(true);
+    }
+  }
+
   private focusTerminalIme(): void {
     const ime = this.ensureImeClient();
     if (ime.attachSupported && !this.useSentinel) {
@@ -395,20 +408,61 @@ struct Index {
 
   @Monitor('runtime.keyboardHeightPx')
   onKeyboardHeightChanged(): void {
-    // Reflow once the keyboard animation settles; during the animation the
-    // key bar follows the height, while the grid stays put to avoid a PTY
-    // resize per animation frame.
-    if (this.keyboardInsetTimer !== -1) {
-      clearTimeout(this.keyboardInsetTimer);
+    this.startKeyboardAnimation(this.runtime.keyboardHeightPx);
+  }
+
+  /** Drives the terminal grid and key bar with the platform keyboard height.
+   *  The window surface stays fixed; only the grid inset and the bar offset
+   *  animate, so the view rises and falls together with the input method. */
+  private startKeyboardAnimation(targetPx: number): void {
+    if (this.keyboardAnimTimer !== -1) {
+      clearInterval(this.keyboardAnimTimer);
+      this.keyboardAnimTimer = -1;
     }
-    this.keyboardInsetTimer = setTimeout(() => {
-      this.keyboardInsetTimer = -1;
-      try {
-        termBridge.setKeyboardInset(this.runtime.keyboardHeightPx);
-      } catch (err) {
-        // Inset updates are best effort.
+    const from = this.keyboardDisplayPx;
+    if (Math.abs(from - targetPx) < 1) {
+      this.keyboardDisplayPx = targetPx;
+      this.runtime.keyboardHeightVp = this.toVp(targetPx);
+      this.applyKeyboardInset(targetPx);
+      return;
+    }
+    this.keyboardAnimFromPx = from;
+    this.keyboardAnimTargetPx = targetPx;
+    this.keyboardAnimStartMs = Date.now();
+    this.keyboardAnimTimer = setInterval(() => {
+      const elapsed = Date.now() - this.keyboardAnimStartMs;
+      const t = Math.min(1, elapsed / 220);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const value = this.keyboardAnimFromPx + (this.keyboardAnimTargetPx - this.keyboardAnimFromPx) * eased;
+      this.keyboardDisplayPx = value;
+      this.runtime.keyboardHeightVp = this.toVp(value);
+      this.applyKeyboardInset(value);
+      if (t >= 1) {
+        if (this.keyboardAnimTimer !== -1) {
+          clearInterval(this.keyboardAnimTimer);
+          this.keyboardAnimTimer = -1;
+        }
+        this.keyboardDisplayPx = this.keyboardAnimTargetPx;
+        this.runtime.keyboardHeightVp = this.toVp(this.keyboardDisplayPx);
+        this.applyKeyboardInset(this.keyboardDisplayPx);
       }
-    }, 120);
+    }, 16);
+  }
+
+  private toVp(px: number): number {
+    try {
+      return this.getUIContext().px2vp(px);
+    } catch (err) {
+      return px / 3.5;
+    }
+  }
+
+  private applyKeyboardInset(px: number): void {
+    try {
+      termBridge.setKeyboardInset(Math.max(0, Math.round(px)));
+    } catch (err) {
+      // Inset updates are best effort.
+    }
   }
 
   @Monitor('runtime.rootfsStaged')
@@ -730,6 +784,15 @@ struct Index {
       case 'f6': dispatchKey(KeyCode.KEYCODE_F6); break;
       case 'f7': dispatchKey(KeyCode.KEYCODE_F7); break;
       case 'f8': dispatchKey(KeyCode.KEYCODE_F8); break;
+      case 'f9': dispatchKey(KeyCode.KEYCODE_F9); break;
+      case 'f10': dispatchKey(KeyCode.KEYCODE_F10); break;
+      case 'f11': dispatchKey(KeyCode.KEYCODE_F11); break;
+      case 'f12': dispatchKey(KeyCode.KEYCODE_F12); break;
+      case 'ins': dispatchKey(KeyCode.KEYCODE_INSERT); break;
+      case 'del': dispatchKey(KeyCode.KEYCODE_FORWARD_DEL); break;
+      case 'backspace': this.termWrite('\x7f'); break;
+      case 'backslash': this.sendKey('\\'); break;
+      case 'keyboard': this.toggleKeyboard(); break;
       case 'settings': this.showSettings = true; break;
       default: break;
     }

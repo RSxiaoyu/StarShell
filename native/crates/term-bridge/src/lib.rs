@@ -669,12 +669,10 @@ pub fn set_keyboard_inset(inset_px: u32) -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    if state.keyboard_inset_px == inset_px {
-        return true;
+    if state.keyboard_inset_px != inset_px {
+        state.apply_keyboard_inset(inset_px);
+        shell_log!(LOG_INFO, "keyboard inset={inset_px}px");
     }
-    state.keyboard_inset_px = inset_px;
-    state.recompute_grid();
-    shell_log!(LOG_INFO, "keyboard inset={inset_px}px");
     drop(guard);
     wake_render_thread();
     true

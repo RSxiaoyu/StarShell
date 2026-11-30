@@ -210,6 +210,31 @@ impl AppState {
 
     /// Applies font metrics measured by the render-thread TextEngine and reflows the
     /// active VT/PTY. Called under `STATE` from the render thread only.
+    /// Applies a soft-keyboard height change to the local grid only. The view
+    /// follows the keyboard animation, while the PTY winsize notification is
+    /// deferred to one SIGWINCH after the animation settles.
+    pub fn apply_keyboard_inset(&mut self, inset_px: u32) {
+        if self.keyboard_inset_px == inset_px {
+            return;
+        }
+        self.keyboard_inset_px = inset_px;
+        let usable_w = (self.width as f32 - SIDE_PAD_PX * 2.0).max(self.cell_w_px);
+        let usable_h = (self.height as f32 - TOP_PAD_PX - 16.0 - inset_px as f32).max(self.cell_h_px);
+        let cols = (usable_w / self.cell_w_px).floor().clamp(20.0, 240.0) as u16;
+        let rows = (usable_h / self.cell_h_px).floor().clamp(8.0, 120.0) as u16;
+        let cell_w = self.cell_w_px as u32;
+        let cell_h = self.cell_h_px as u32;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab)
+            && (cols != tab.vt.cols() || rows != tab.vt.rows())
+            && let Err(err) = tab.vt.resize(cols, rows, cell_w, cell_h)
+        {
+            shell_log!(LOG_ERROR, "vt resize failed: {err}");
+        }
+        self.pty_resize_dirty = true;
+        self.pty_resize_deadline = Some(Instant::now() + Duration::from_millis(180));
+        self.force_render = true;
+    }
+
     pub fn apply_grid_metrics(&mut self, cell_w_px: f32, cell_h_px: f32, baseline_y_px: f32) {
         self.cell_w_px = cell_w_px;
         self.cell_h_px = cell_h_px;

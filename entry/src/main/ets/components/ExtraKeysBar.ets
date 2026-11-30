@@ -9,24 +9,32 @@ const KEY_HEIGHT: number = 32;
 const KEY_GAP: number = 1;
 const KEY_BAR_COLUMNS: number = 12;
 
+// Primary row mirrors the Termux extra-keys vocabulary: modifiers, navigation,
+// arrows and the default "-" / "|" symbols, scrollable when the width is tight.
 const MAIN_KEYS: KeyDef[] = [
   { id: 'esc', label: 'ESC' }, { id: 'ctrl', label: 'CTRL' },
   { id: 'alt', label: 'ALT' }, { id: 'tab', label: 'TAB' },
+  { id: 'left', label: '←' }, { id: 'down', label: '↓' },
+  { id: 'up', label: '↑' }, { id: 'right', label: '→' },
+  { id: 'home', label: 'HOME' }, { id: 'end', label: 'END' },
+  { id: 'pgup', label: 'PGUP' }, { id: 'pgdn', label: 'PGDN' },
   { id: 'slash', label: '/' }, { id: 'dash', label: '-' },
-  { id: 'pipe', label: '|' }, { id: 'left', label: '←' },
-  { id: 'down', label: '↓' }, { id: 'up', label: '↑' },
-  { id: 'right', label: '→' }, { id: 'fn', label: '⋯' }
+  { id: 'pipe', label: '|' }
 ];
 
+// Second row carries the keys Termux exposes through Fn/popups: F1-F12,
+// INS/DEL, the remaining shell symbols, a Backspace key and the IME toggle.
 const FN_KEYS: KeyDef[] = [
   { id: 'f1', label: 'F1' }, { id: 'f2', label: 'F2' },
   { id: 'f3', label: 'F3' }, { id: 'f4', label: 'F4' },
   { id: 'f5', label: 'F5' }, { id: 'f6', label: 'F6' },
   { id: 'f7', label: 'F7' }, { id: 'f8', label: 'F8' },
-  { id: 'home', label: 'HOME' }, { id: 'end', label: 'END' },
-  { id: 'pgup', label: 'PGUP' }, { id: 'pgdn', label: 'PGDN' },
-  { id: 'tilde', label: '~' }, { id: 'paste', label: '' },
-  { id: 'settings', label: '⚙' }
+  { id: 'f9', label: 'F9' }, { id: 'f10', label: 'F10' },
+  { id: 'f11', label: 'F11' }, { id: 'f12', label: 'F12' },
+  { id: 'ins', label: 'INS' }, { id: 'del', label: 'DEL' },
+  { id: 'backspace', label: '⌫' }, { id: 'tilde', label: '~' },
+  { id: 'backslash', label: '\\' }, { id: 'keyboard', label: '⌨' },
+  { id: 'paste', label: '' }, { id: 'settings', label: '⚙' }
 ];
 
 @ComponentV2
@@ -86,26 +94,49 @@ export struct ExtraKeysBar {
 
   build() {
     Column({ space: 2 }) {
-      Row() {
-        Repeat<KeyDef>(MAIN_KEYS)
-          .each((obj: RepeatItem<KeyDef>) => {
-            Text(obj.item.label)
-              .width(this.cellWidth())
-              .height(KEY_HEIGHT)
-              .margin({ left: KEY_GAP, right: KEY_GAP })
-              .fontSize(12)
-              .fontWeight(this.isKeyActive(obj.item.id) ? FontWeight.Bold : FontWeight.Medium)
-              .fontColor(this.isKeyActive(obj.item.id) ? '#7DCFFF' : '#D8DEE9')
-              .textAlign(TextAlign.Center)
-              .backgroundColor(this.isKeyActive(obj.item.id) ? '#16202C' : '#000000')
-              .borderRadius(4)
-              .focusable(false)
-              .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
-              .onClick(() => {
-                this.onKeyTap(obj.item.id);
+      Row({ space: 2 }) {
+        Scroll() {
+          Row({ space: 2 }) {
+            Repeat<KeyDef>(MAIN_KEYS)
+              .each((obj: RepeatItem<KeyDef>) => {
+                Text(obj.item.label)
+                  .width(this.cellWidth())
+                  .height(KEY_HEIGHT)
+                  .fontSize(12)
+                  .fontWeight(this.isKeyActive(obj.item.id) ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.isKeyActive(obj.item.id) ? '#7DCFFF' : '#D8DEE9')
+                  .textAlign(TextAlign.Center)
+                  .backgroundColor(this.isKeyActive(obj.item.id) ? '#16202C' : '#000000')
+                  .borderRadius(4)
+                  .focusable(false)
+                  .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
+                  .onClick(() => {
+                    this.onKeyTap(obj.item.id);
+                  })
               })
+              .key((key: KeyDef) => key.id)
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .layoutWeight(1)
+
+        // Pinned Fn toggle: the main row scrolls, this button never leaves the
+        // right edge, so the second row stays one tap away.
+        Text('⋯')
+          .width(44)
+          .height(KEY_HEIGHT)
+          .fontSize(12)
+          .fontWeight(this.fnActive ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.fnActive ? '#7DCFFF' : '#D8DEE9')
+          .textAlign(TextAlign.Center)
+          .backgroundColor(this.fnActive ? '#16202C' : '#000000')
+          .borderRadius(4)
+          .focusable(false)
+          .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
+          .onClick(() => {
+            this.onKeyTap('fn');
           })
-          .key((key: KeyDef) => key.id)
       }
       .width('100%')
 
