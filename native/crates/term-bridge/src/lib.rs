@@ -612,6 +612,36 @@ pub fn prepare_runtime_abi(dest: String, abi: String) -> bool {
     rootfs::prepare_runtime_abi(&dest, &abi)
 }
 
+unsafe extern "C" {
+    /// procmgr: experiment-only static svc-gate self-check launcher (blocking).
+    fn starshell_selftest_run(files_dir: *const c_char, sysroot: *const c_char) -> c_int;
+}
+
+/// Experiment exp/static-svc-rewrite scaffolding: run the staged guest
+/// self-check script (`/usr/local/bin/starcheck.sh`) in a detached child and
+/// stream its output into hilog.  Returns false when a run already started.
+#[napi]
+pub fn run_static_selftest(files_dir: String, sysroot: String) -> bool {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    std::thread::spawn(move || {
+        let Ok(c_files) = CString::new(files_dir) else {
+            return;
+        };
+        let Ok(c_sysroot) = CString::new(sysroot) else {
+            return;
+        };
+        shell_log!(LOG_INFO, "static selftest starting");
+        let rc = unsafe {
+            starshell_selftest_run(c_files.as_ptr(), c_sysroot.as_ptr())
+        };
+        shell_log!(LOG_INFO, "static selftest finished rc={rc}");
+    });
+    true
+}
+
 /// Result of the background rootfs extraction.
 #[napi(object)]
 pub struct RootfsStage {

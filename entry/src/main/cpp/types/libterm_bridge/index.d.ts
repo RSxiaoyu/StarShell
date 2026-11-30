@@ -75,6 +75,9 @@ export declare function resetTerminal(): boolean
 /** Stages the runtime directory for a specific ABI and returns whether it is ready. */
 export declare function prepareRuntimeAbi(dest: string, abi: string): boolean
 
+/** Experiment scaffolding: runs the staged guest self-check script, streaming its output to hilog. */
+export declare function runStaticSelftest(filesDir: string, sysroot: string): boolean
+
 /** Returns the current background rootfs staging state. */
 export declare function rootfsStageStatus(): RootfsStage
 

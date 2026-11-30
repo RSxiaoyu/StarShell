@@ -36,6 +36,13 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
                                                  uint16_t cols,
                                                  uint16_t rows);
 
+/**
+ * Experiment scaffolding: runs the staged guest bash on
+ * `<sysroot>/usr/local/bin/starcheck.sh` in a forked child, streams its output to
+ * hilog, and returns the guest exit code.  Blocking; call off the UI thread.
+ */
+int starshell_selftest_run(const char *files_dir, const char *sysroot);
+
 /** Non-blocking read from SoftPTY master fd. Returns >0 bytes, 0 on EAGAIN, -1 on EOF/error. */
 ssize_t starshell_session_read(starshell_session_t *sess, uint8_t *buf, size_t cap);
 

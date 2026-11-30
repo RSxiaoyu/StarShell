@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "elfloader.h"
+#include "static_gate.h"
+#include "static_rewrite.h"
 
 #include <dirent.h>
 #include <elf.h>
@@ -47,7 +49,7 @@
 #define ELF_MAX_LOAD_SEGS  64u
 #define ELF_MAX_LOAD_SPAN  (1024UL * 1024UL * 1024UL) /* 1 GiB of virtual span */
 
-static void flush_icache_range(uintptr_t start, size_t len) {
+void starshell_flush_icache(uintptr_t start, size_t len) {
 #if defined(__aarch64__)
     uintptr_t end = start + len;
     uintptr_t p;
@@ -229,6 +231,7 @@ static int load_elf_image(const char *path,
     size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
     Elf64_Phdr *phdrs = xmap(ph_bytes);
     if (phdrs == MAP_FAILED) {
+        dprintf(STDERR_FILENO, "[elfloader] phdr alloc failed\n");
         close(fd);
         return -ENOMEM;
     }
@@ -260,6 +263,10 @@ static int load_elf_image(const char *path,
         map_flags |= MAP_FIXED_NOREPLACE;
     }
     void *base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+    if (base == MAP_FAILED) {
+        dprintf(STDERR_FILENO, "[elfloader] image mmap hint=%p span=%zu flags=0x%x errno=%d\n",
+                hint, total_span, map_flags, errno);
+    }
     if (base == MAP_FAILED && ehdr.e_type == ET_EXEC && errno == EINVAL) {
         map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
         base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
@@ -297,11 +304,36 @@ static int load_elf_image(const char *path,
                 return -EIO;
             }
         }
+    }
+
+    /* Route B (experiment): a pure static ELF never loads the patched glibc,
+       so its raw `svc #0` instructions must be redirected to the in-process
+       gate while the image is still writable.  All stubs are planned before
+       the first patch, so a failure here aborts the exec cleanly. */
+    unsigned gated_sites = 0;
+    if (interp_path && interp_cap > 0 && interp_path[0] == '\0' &&
+        starshell_static_gate_init() == 0) {
+        int gsites = starshell_static_rewrite(fd, &ehdr, phdrs, load_bias,
+                                              min_vaddr, max_vaddr, base,
+                                              total_span);
+        if (gsites < 0) {
+            dprintf(STDERR_FILENO, "[elfloader] static gate rewrite failed rc=%d\n", gsites);
+            munmap(base, total_span);
+            munmap(phdrs, ph_bytes);
+            close(fd);
+            return gsites;
+        }
+        gated_sites = (unsigned)gsites;
+    }
+
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+        uintptr_t seg_start = load_bias + phdrs[i].p_vaddr;
         int prot = elf_prot_to_mmap(phdrs[i].p_flags);
         uintptr_t page_start = PAGE_DOWN(seg_start);
         uintptr_t page_end = PAGE_UP(seg_start + phdrs[i].p_memsz);
         if (prot & PROT_EXEC) {
-            flush_icache_range(page_start, page_end - page_start);
+            starshell_flush_icache(page_start, page_end - page_start);
             prctl(PR_SET_JIT, 0, 0, 0, 0);
             int mrc = mprotect((void *)page_start, page_end - page_start, prot);
             int merr = errno;
@@ -310,6 +342,8 @@ static int load_elf_image(const char *path,
                 merr = errno;
             }
             if (mrc != 0) {
+                dprintf(STDERR_FILENO, "[elfloader] exec mprotect %p+%zu prot=0x%x errno=%d\n",
+                        (void *)page_start, page_end - page_start, prot, merr);
                 munmap(base, total_span);
                 munmap(phdrs, ph_bytes);
                 close(fd);
@@ -317,6 +351,8 @@ static int load_elf_image(const char *path,
             }
         } else if (mprotect((void *)page_start, page_end - page_start, prot) != 0) {
             int err = errno;
+            dprintf(STDERR_FILENO, "[elfloader] data mprotect %p+%zu prot=0x%x errno=%d\n",
+                    (void *)page_start, page_end - page_start, prot, err);
             munmap(base, total_span);
             munmap(phdrs, ph_bytes);
             close(fd);
@@ -344,6 +380,7 @@ static int load_elf_image(const char *path,
     out->phent = ehdr.e_phentsize;
     out->phnum = ehdr.e_phnum;
     out->load_bias = load_bias;
+    out->svc_sites = gated_sites;
     if (mapped_base) *mapped_base = base;
     if (mapped_span) *mapped_span = total_span;
 
@@ -477,6 +514,7 @@ int starshell_elf_load_and_exec(const char *elf_path,
     char **argv_copy = dup_strv(argv, &argc_copy);
     char **envp_copy = dup_strv(envp, &envc_copy);
     if (path_copy == MAP_FAILED || argc_copy < 0 || envc_copy < 0) {
+        dprintf(STDERR_FILENO, "[elfloader] snapshot alloc failed\n");
         free_str_mmap(path_copy);
         free_strv(argv_copy);
         free_strv(envp_copy);
@@ -502,16 +540,16 @@ int starshell_elf_load_and_exec(const char *elf_path,
     uintptr_t interp_base = 0;
     void *ld_base = NULL;
     size_t ld_span = 0;
-    if (interp[0] == '\0') {
-        /* Extension point for static ELFs (no PT_INTERP): static binaries bypass
-         * glibc's Single-Gate and issue raw svc #0 instructions. Future builds can
-         * dispatch here to an external user-mode emulator (e.g. STARSHELL_QEMU_BIN)
-         * without changing the dynamic glibc ELF loader path below. */
-        const char *qemu_bin = env_lookup(envp, "STARSHELL_QEMU_BIN=");
-        if (qemu_bin && *qemu_bin) {
+    const int is_static_elf = (interp[0] == '\0');
+    if (is_static_elf) {
+        /* Route B (experiment exp/static-svc-rewrite): pure static ELF /
+         * static-PIE images bypass glibc's Single-Gate, so load_elf_image()
+         * already redirected every executable svc #0 site to the in-process
+         * gate.  Nothing else to load: enter the image directly. */
+        if (main_info.svc_sites && env_lookup(envp, "STARSHELL_STATIC_GATE_DBG=")) {
             dprintf(STDERR_FILENO,
-                    "[elfloader] static ELF %s: qemu fallback (%s) reserved for future integration\n",
-                    elf_path, qemu_bin);
+                    "[elfloader] static gate: rewrote %u svc #0 sites in %s\n",
+                    main_info.svc_sites, elf_path);
         }
     } else {
         char resolved_interp[PATH_MAX] = {0};
@@ -701,6 +739,26 @@ int starshell_elf_load_and_exec(const char *elf_path,
     }
     *slot++ = 0;
     memcpy((void *)slot, auxv, sizeof(auxv));
+
+    /* The static gate reads STARSHELL_* from the guest environment.  Point it at
+       the envp vector that now lives on the guest stack (the temporary snapshot
+       below is freed, and the guest stack region is stable for the process). */
+    if (is_static_elf) {
+        uintptr_t *env_on_stack =
+            (uintptr_t *)(sp + (1 + (size_t)argc + 1) * sizeof(uintptr_t));
+        if (env_lookup(envp, "STARSHELL_STATIC_GATE_DBG=")) {
+            dprintf(STDERR_FILENO,
+                    "[elfloader] gate env=%p first=%s entry=%p setenv=%p gatec=%p\n",
+                    (void *)env_on_stack,
+                    env_on_stack && *(char *const *)env_on_stack
+                        ? *(const char *const *)env_on_stack : "(null)",
+                    (void *)starshell_static_gate_entry,
+                    (void *)starshell_static_gate_set_env,
+                    (void *)starshell_static_gate_c);
+        }
+        starshell_static_gate_set_env((char *const *)env_on_stack);
+    }
+
     /* The guest stack now owns every pointer; drop the temporary vector.
        Without this each successful exec leaked one anonymous page. */
     xunmap(guest_argv, sizeof(uintptr_t) * (size_t)(argc + out_envc + 2));

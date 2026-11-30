@@ -15,7 +15,13 @@ typedef struct {
     uint16_t phnum;
     uintptr_t interp_base;
     uintptr_t load_bias;
+    unsigned svc_sites; /* static-ELF svc #0 sites rewritten through the gate */
 } starshell_elf_info_t;
+
+/** Cleans D-cache and invalidates I-cache for [start, start+len). */
+void starshell_flush_icache(uintptr_t start, size_t len);
+
+/** Assembly trampoline in guest_switch.S: sets sp = stack_top and branches to entry. */
 
 /**
  * Loads an AArch64 ELF64 binary (and optional PT_INTERP dynamic linker)

@@ -91,6 +91,21 @@ export default class EntryAbility extends UIAbility {
     }
     await this.stageRuntimeAsync(abi);
     await this.ensureRootfsAsync(abi);
+    this.maybeRunStaticSelftest();
+  }
+
+  /** Experiment exp/static-svc-rewrite: kick the staged guest self-check once. */
+  private async maybeRunStaticSelftest(): Promise<void> {
+    try {
+      await this.context.resourceManager.getRawFileContent('tests/static-gate/starcheck.sh');
+    } catch (_e) {
+      return;
+    }
+    try {
+      termBridge.runStaticSelftest(this.context.filesDir, `${this.context.filesDir}/sysroot`);
+    } catch (err) {
+      hilog.warn(DOMAIN, 'testTag', 'runStaticSelftest threw: %{public}s', JSON.stringify(err));
+    }
   }
 
   private runtimeState(): RuntimeShellState {
@@ -159,6 +174,14 @@ export default class EntryAbility extends UIAbility {
       await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);
       await installRaw('scripts/e2e_journey.sh', `${sysroot}/usr/local/bin/e2e_journey.sh`, true);
       await installRaw('scripts/vt_visual_check.sh', `${sysroot}/usr/local/bin/vt_visual_check.sh`, true);
+      // Experiment exp/static-svc-rewrite: static svc-gate self-check assets.
+      try {
+        await installRaw('tests/static-gate/starcheck.sh', `${sysroot}/usr/local/bin/starcheck.sh`, true);
+        await installRaw('tests/static-gate/staticgate-go', `${sysroot}/usr/local/bin/staticgate-go`, true);
+        await installRaw('tests/static-gate/staticgate-asm', `${sysroot}/usr/local/bin/staticgate-asm`, true);
+      } catch (_e) {
+        // Experiment assets are absent in normal builds.
+      }
       if (!this.isX86(abi)) {
         await installRaw('glibc/ld-linux-aarch64.so.1', `${glibcDir}/ld-linux-aarch64.so.1`, true);
         await installRaw('glibc/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, true);

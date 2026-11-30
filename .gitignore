@@ -48,3 +48,6 @@
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Route B static-svc experiment scratch (archive only)
+/.exp-tmp/
