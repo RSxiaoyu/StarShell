@@ -1,12 +1,18 @@
 # QEMU user-mode static-ELF fallback (`libqemu_aarch64.so`)
 
-StarShell only runs *dynamically linked* guest ELFs through its in-process
-loader + patched glibc gate (the 1.0x native path).  A guest program that is
-statically linked (no `PT_INTERP`) cannot use that gate, so it is dispatched to
-an in-process copy of **QEMU 10.1.0 linux-user** built as a dlopen()-able
-OHOS arm64 shared library.  This directory contains everything needed to
-rebuild that library reproducibly; the resulting `.so` is a build artifact and
-is not committed.
+StarShell runs *dynamically linked* guest ELFs through its in-process loader +
+patched glibc gate (the 1.0x native path).  A single dlopen()-able copy of
+**QEMU 10.1.0 linux-user**, built here with the **TCI interpreter**
+(`--enable-tcg-interpreter`, no JIT/exec-memory requirement), covers both
+remaining cases:
+
+* guest programs that are statically linked (no `PT_INTERP`) and cannot use
+the gate, dispatched from the already-forked guest child;
+* devices without `prctl-rwx`, where the whole guest (starting with
+`/usr/bin/bash`) runs under the same library in global mode.
+
+This directory contains everything needed to rebuild that library
+reproducibly; the resulting `.so` is a build artifact and is not committed.
 
 ## Quick start
 
@@ -17,7 +23,7 @@ export OHOS_LINUX_NDK=/path/to/ohos-sdk/linux/native   # has llvm/ + sysroot/
 ./scripts/qemu-ohos/build.sh --clean    # wipe cache and rebuild
 ```
 
-Output: `scripts/qemu-ohos/build/libqemu_aarch64.so` (~6.5 MiB stripped).
+Output: `scripts/qemu-ohos/build/libqemu_aarch64.so` (~6.6 MiB stripped; TCI).
 `scripts/build_native.ps1 -Arch arm64-v8a` copies it into
 `entry/libs/arm64-v8a/` for HAP packaging; pass `-QemuStaticLib <path>` for a
 prebuilt library or `-SkipQemuStatic` to build a HAP without the fallback.
@@ -52,9 +58,14 @@ linked into a shared library.
      unlink/rename/mkdir/faccessat/chmod/utimes, virtual credentials and
      umask, openat2/close_range fallbacks for the blocked host syscalls;
    * `linux-user/main.c`, `linux-user/syscall.c`: `-L` activation and
-     `execve()` virtualization: a pure-static image is replaced in-process
-     through `loader_exec()`, while a dynamically linked target is forked and
-     handed back to the native StarShell loader (1.0x fast path);
+     `execve()` virtualization.  With `ops->exec_native` present a dynamic
+     target is handed back to the native StarShell loader; with it NULL (global
+     no-JIT mode) every image is replaced in-process through `loader_exec()`;
+     `starshell_signal_reset_after_exec()` resets guest signal state without
+     re-running the host rt-signal table init;
+   * `linux-user/syscall.c`: `tty_ioctl` host-op emulation for the socketpair
+     SoftPTY (TCGETS/TCSETS*/TIOCGWINSZ/TCFLSH), so readline stays interactive
+     in global mode; termios structs are converted with qemu's own thunks;
    * `meson.build`, `meson_options.txt`, `linux-user/starshell_entry.c`,
      `linux-user/starshell.map`: build the linux-user emulator as
      `libqemu_aarch64.so` (`--enable-starshell-libqemu`), export only
@@ -70,6 +81,9 @@ linked into a shared library.
   `linux/sysinfo.h`.
 * `--disable-vhost-user` is required because the libvhost-user subproject
   conflicts with the OHOS `linux/virtio_ring.h` headers.
+* `--enable-tcg-interpreter` is required: `procmgr` falls back to global QEMU
+  mode when `caps.can_jit_rwx` is false and `STARSHELL_FORCE_QEMU=1` forces
+  the same path on JIT-capable devices.
 * Only `ninja libqemu_aarch64.so` is built (not the unrelated tests).
 
 ## Runtime integration
@@ -87,7 +101,11 @@ linked into a shared library.
   emulator then runs entirely on the OHOS side of the process;
 * when a static guest calls `execve()` on a dynamically linked binary the
   emulator hands control back through `ops->exec_native` to the native
-  StarShell loader.
+  StarShell loader; in global no-JIT mode `exec_native` is NULL and qemu's own
+  `loader_exec()` replaces every image in-process;
+* `procmgr` (`native/c-runtime/procmgr/procmgr.c`) decides between the native
+  path and global QEMU mode from `caps.can_jit_rwx` / `STARSHELL_FORCE_QEMU`,
+  and skips the `glibc-ohos`/`LD_PRELOAD` injection in global mode.
 
 ## Licensing
 

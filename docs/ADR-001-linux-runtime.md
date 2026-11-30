@@ -65,7 +65,7 @@ term-bridge（会话、渲染调度、状态）     ← 保留，present 模型�
 │   /var/lib/dpkg、/etc/alternatives 真实存在                 │
 └────────────────────────────────────────────────────────────┘
         │
-recovery shell（无 prctl-rwx 时的回退；qemu-user 已删除）
+无 prctl-rwx 设备：全局 QEMU TCI（同一份 libqemu_aarch64.so，不注入 glibc-ohos）
 ```
 
 ### 破坏性清单（确认后执行）
@@ -74,7 +74,7 @@ recovery shell（无 prctl-rwx 时的回退；qemu-user 已删除）
 - `native/crates/term-apt` 的手写安装器（最多保留为"rootfs 下载器"）；
 - procmgr 的 49 个零字节 applet stub 与 basename 优先派发；
 - fs_shim 的"软链复制/\*.starshell_sym sidecar"补偿；
-- toybox/mksh 的主 PATH 地位（降级为 recovery shell）。
+- 随包 mksh/toybox/dropbear 内置命令（已随 recovery 路径整体移除）。
 
 保留并加固：
 - Vulkan + libghostty-vt 渲染与 VT 语义（资产）；
@@ -93,7 +93,7 @@ recovery shell（无 prctl-rwx 时的回退；qemu-user 已删除）
 
 ## 6. 风险与边界
 
-- prctl JIT 未公开：能力探测 + 系统版本门控 + 无法启用时回退 recovery shell（qemu 兜底已删除）；设置项可关闭。
+- prctl JIT 未公开：能力探测 + 系统版本门控；无法启用时自动切到全局 QEMU TCI 模式（单份 `libqemu_aarch64.so`，不注入 `glibc-ohos`，导出 `NODE_OPTIONS=--jitless`）；调试可用 `STARSHELL_FORCE_QEMU=1` 在有 JIT 设备上强行走回落链路。
 - glibc 补丁维护：补丁面最小化、锁定版本、构建脚本入库（当前 scripts/ 只有半成品）。
 - 应用市场合规：apt/网络/JIT 需准备说明与"无 JIT 模式"。
 - 性能预期：原生路径接近真机；qemu 兜底路径 npm 类负载会明显变慢，需在 UI 提示当前运行模式。
@@ -133,9 +133,9 @@ M1 验收按上述规格细化（不是"能跑 bash"就算过）：
   guest ELF 由进程内 `elfloader` + 补丁/rootfs glibc 直接运行；
 - QEMU TCG 同样需要可执行内存（无 prctl-rwx 时也无法运行），保留 7.6MB 的
   `libqemu_aarch64.so` 只增加包体、不提供真实兜底；
-- 因此删除 qemu 分支与库：无 `prctl-rwx` 的设备直接回退 recovery shell 并在日志中明确提示；
+- 当时因此删除 qemu 分支与库，无 `prctl-rwx` 的设备一度只能回退 recovery shell（该决定已被 2026-11-30 的单份 TCI 双模取代）；
 - 运行时边界收敛为唯一一条：**Ubuntu 26.04.1 LTS（resolute）/ glibc 2.43**：arm64 真机使用补丁版
-  `ohos-2.43-r6`，x86_64 模拟器使用 rootfs 自带 glibc；启动时日志打印 guest runtime 与 rootfs 状态。
+  `ohos-2.43-r7`，x86_64 模拟器使用 rootfs 自带 glibc；启动时日志打印 guest runtime 与 rootfs 状态。
 ---
 
 ## 2026-11-30 更新：纯静态 ELF 兜底接入 `libqemu_aarch64.so`（路线 A）
@@ -219,3 +219,60 @@ M1 验收按上述规格细化（不是"能跑 bash"就算过）：
 - 真机回归（Pura X）：新增 `posix_spawn` 探针（静态 ldconfig / 动态 echo / `posix_spawnp`）
   输出 `PSTEST_OK` rc=0，无 futex 死锁；静态 Go `simple/sig/nosig/exec` 全 rc=0；静态
   `ldconfig` rc=0；`e2e_journey.sh` 12/12。
+
+---
+
+## 2026-11-30 更新：单份 TCI 双模自适配 + recovery 路径移除
+
+### 决策
+
+- 只维护、只打包**一份** `scripts/qemu-ohos/build/libqemu_aarch64.so`，构建时开启
+  `--enable-tcg-interpreter`：该库不依赖 JIT/可执行匿名内存，可作为无 `prctl-rwx` 设备的
+  完整运行底座，也可继续作为有 JIT 设备上纯静态 ELF 的兜底。
+- `procmgr` 按 `caps.can_jit_rwx` 统一分流（`STARSHELL_FORCE_QEMU=1` 强制模拟无 JIT）：
+  - 有 JIT：动态 ELF → 进程内 `elfloader` + 补丁 glibc Single-Gate（1.0x 原生）；纯静态
+    ELF / static-PIE → `libqemu_aarch64.so`（TCI）。
+  - 无 JIT：整机全局 QEMU TCI——直接由 `libqemu_aarch64.so` 启动 `/usr/bin/bash`，
+    `ops->exec_native = NULL`（execve 全部在 QEMU 内 `loader_exec` 换镜像），不注入
+    `glibc-ohos` / `LD_PRELOAD`（跑 Ubuntu 自带 `ld.so`/`libc.so.6`），并导出
+    `NODE_OPTIONS=--jitless`。
+- QEMU 侧为 socketpair SoftPTY 增加 termios/TIOCGWINSZ ioctl 仿真（`tty_ioctl` host ops），
+  行规程仍由 `procmgr` 的 n_tty 状态机承担；进程内 execve 新增
+  `starshell_signal_reset_after_exec()`（只清 guest 信号状态，不重复初始化宿主 rt 信号表）。
+
+### recovery 路径移除
+
+- 删除 `native/vendor/{mksh,toybox,dropbear}` 三个子模块与 `.gitmodules` 对应项、
+  `docs/vendor-patches/dropbear.patch`、`procmgr` 的 recovery `dlopen` 启动路径、
+  `term-bridge` 的 `is_recovery`/`user_input_seen`/`respawn_after_stage()` 升级状态机
+  与 `STARSHELL_RECOVERY`。仓库只剩 `native/vendor/ghostty`（MIT）。
+- 首启解包空窗期改为全屏「正在初始化 Linux 环境...」遮罩；解包完成后自动 `createTab()`
+  拉起真 Ubuntu `bash`，不再先闪出占位 shell。
+
+### x86_64 模拟器（同一份源码，不同 ABI）
+
+- 模拟器没有 `prctl-rwx` 需求：动态 ELF 仍由进程内 elfloader 加载 amd64 rootfs 的 bash，
+  但使用 rootfs 自带 glibc（没有补丁 gate）。为补齐路径/sidecar 语义，新增 x86_64 版
+  `libfs_shim_glibc.so` 安装到 `glibc-ohos` 并作为 `LD_PRELOAD`。
+- stock ld.so 不经过 shim 的 libc 拦截，因此解包 x86_64 rootfs 时把**文件级**软链物化为
+  hardlink/copy，**目录级**软链（merged-/usr 的 `/bin`、`/lib`）仍是 `.starshell_sym`
+  sidecar 由 shim 解析。
+- 本轮验证：模拟器首启遮罩 → 自动拉起 `bash-5.3$`（无 recovery 闪屏、无 IME attach 崩溃）、
+  多 Tab 新建/切换正常。模拟器本体在持续交互负载下多次非应用栈崩溃，基础命令输入与设置页
+  重置的模拟器复验未完成；arm64 真机无 JIT 链路同样待 Pura X 重连后补验。
+
+### 验证（本轮可复现部分）
+
+- WSL 宿主侧用 TCI 版 `libqemu_aarch64.so` 直接驱动：
+  `bash -c 'echo TCI_GLOBAL_OK; exec /usr/bin/true'` → 输出 `TCI_GLOBAL_OK`、退出码 0；
+  `exec /usr/bin/false` → 退出码 1；`exec /bin/echo EXEC_DYNAMIC_OK` → 输出且退出码 0，
+  覆盖 TCI 解释器、`ops->exec_native == NULL` 的进程内 `loader_exec` 与 exec 状态传播。
+- OHOS arm64 的 `libqemu_aarch64.so` 用 `--enable-tcg-interpreter` 构建，`NEEDED` 仅
+  `libc.so`，只导出 `starshell_qemu_aarch64_main`（约 6.6 MB）。
+
+### 许可
+
+- 主项目 MIT；`native/vendor/ghostty` MIT。
+- `libqemu_aarch64.so` 为 QEMU 10.1.0 linux-user 派生物，**GPL-2.0**：固定 tarball
+  SHA-256 + 完整补丁链 + 构建脚本都在 `scripts/qemu-ohos/`，HAP 内以独立 `.so` 动态加载，
+  与 MIT 主项目保持边界；分发含该库的 HAP 时需履行 GPL-2.0 源码提供义务。
