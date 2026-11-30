@@ -239,7 +239,9 @@ impl AppState {
             return false;
         };
         let t = ((now.saturating_duration_since(start).as_millis() as f32) / 250.0).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - t).powi(3);
+        // Match ArkUI Curve.FastOutSlowIn (cubic-bezier(0.4, 0, 0.2, 1)) so the
+        // terminal grid and the key bar move as one piece.
+        let eased = cubic_bezier(0.4, 0.0, 0.2, 1.0, t);
         let value =
             self.keyboard_anim_from_px + (self.keyboard_anim_target_px - self.keyboard_anim_from_px) * eased;
         self.apply_keyboard_inset(value.max(0.0).round() as u32);
@@ -737,6 +739,30 @@ fn recover_after_panic() {
         state.force_render = true;
         state.last_error = Some("render thread recovered from a panic".to_string());
     }
+}
+
+/// Evaluates a cubic-bezier timing function (CSS/ArkUI convention).
+fn cubic_bezier(p1x: f32, p1y: f32, p2x: f32, p2y: f32, x: f32) -> f32 {
+    fn axis(u: f32, p1: f32, p2: f32) -> f32 {
+        let v = 1.0 - u;
+        3.0 * v * v * u * p1 + 3.0 * v * u * u * p2 + u * u * u
+    }
+    let mut low = 0.0_f32;
+    let mut high = 1.0_f32;
+    let mut u = x;
+    for _ in 0..8 {
+        let current = axis(u, p1x, p2x);
+        if (current - x).abs() < 1e-4 {
+            break;
+        }
+        if current < x {
+            low = u;
+        } else {
+            high = u;
+        }
+        u = (low + high) * 0.5;
+    }
+    axis(u, p1y, p2y)
 }
 
 /// One poll + frame iteration. Returns false when the render thread must stop.
