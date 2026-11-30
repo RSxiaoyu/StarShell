@@ -597,9 +597,12 @@ pub fn set_font_scale(scale: f64) -> Result<bool> {
     if next_px != previous_px {
         state.reset_atlas_requested = true;
     }
+    // The grid follows the font immediately: the render thread measures and
+    // reflows the VT on its next frame.  Only the guest PTY winsize notification
+    // is debounced, so a pinch does not flood the shell with SIGWINCH.
     state.metrics_dirty = true;
-    // Debounce the VT/PTY reflow instead of sending TIOCSWINSZ on every pinch event.
-    state.pending_resize_until = Some(Instant::now() + Duration::from_millis(60));
+    state.pty_resize_dirty = true;
+    state.pty_resize_deadline = Some(Instant::now() + Duration::from_millis(60));
     let rendered = finish_mutation(state, true);
     drop(guard);
     wake_render_thread();
@@ -981,6 +984,8 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         cursor_style: 0,
         last_blink: Instant::now(),
         pending_resize_until: None,
+        pty_resize_deadline: None,
+        pty_resize_dirty: false,
         force_render: true,
         surface_gen: 0,
         surface_valid: true,

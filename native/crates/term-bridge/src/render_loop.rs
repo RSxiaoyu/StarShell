@@ -184,7 +184,14 @@ pub struct AppState {
     pub window_active: bool,
     pub cursor_style: u8,
     pub last_blink: Instant,
+    /// Debounce for surface (keyboard/window) size changes: recompute metrics once
+    /// the user stops dragging.  Font zoom does not use this gate: the grid must
+    /// track the font immediately, only the PTY winsize notification is debounced.
     pub pending_resize_until: Option<Instant>,
+    /// Deadline for the debounced PTY winsize update after a font-zoom burst.
+    pub pty_resize_deadline: Option<Instant>,
+    /// PTY winsize update is waiting for `pty_resize_deadline`.
+    pub pty_resize_dirty: bool,
     pub force_render: bool,
     pub surface_gen: u64,
     /// False between XComponent surface destruction and the next creation; the render
@@ -212,18 +219,38 @@ impl AppState {
         let usable_h = (self.height as f32 - TOP_PAD_PX - 16.0).max(self.cell_h_px);
         let cols = (usable_w / self.cell_w_px).floor().clamp(20.0, 240.0) as u16;
         let rows = (usable_h / self.cell_h_px).floor().clamp(8.0, 120.0) as u16;
+        let defer_pty = self.pty_resize_dirty;
         let tab = &mut self.tabs[self.active_tab];
         if cols != tab.vt.cols() || rows != tab.vt.rows() {
             if let Err(err) = tab.vt.resize(cols, rows, self.cell_w_px as u32, self.cell_h_px as u32) {
                 shell_log!(LOG_ERROR, "vt resize failed: {err}");
             }
-            if let Some(driver) = tab.driver.as_mut()
-                && let Err(err) = driver.resize(cols, rows)
-            {
-                shell_log!(LOG_ERROR, "pty resize failed: {err}");
+            if let Some(driver) = tab.driver.as_mut() {
+                if defer_pty {
+                    // Keep the guest SIGWINCH to one notification after the zoom
+                    // burst; the local VT already reflowed above.
+                    self.pty_resize_dirty = true;
+                } else if let Err(err) = driver.resize(cols, rows) {
+                    shell_log!(LOG_ERROR, "pty resize failed: {err}");
+                }
             }
         }
         self.force_render = true;
+    }
+
+    /// Sends the debounced PTY winsize notification after a font-zoom burst.
+    pub fn flush_pending_pty_resize(&mut self) {
+        if !self.pty_resize_dirty {
+            return;
+        }
+        self.pty_resize_dirty = false;
+        let tab = &mut self.tabs[self.active_tab];
+        let (cols, rows) = (tab.vt.cols(), tab.vt.rows());
+        if let Some(driver) = tab.driver.as_mut()
+            && let Err(err) = driver.resize(cols, rows)
+        {
+            shell_log!(LOG_ERROR, "pty resize failed: {err}");
+        }
     }
 
     pub fn pump_all_tabs(&mut self) -> bool {
@@ -652,7 +679,10 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
         } else {
             -1
         };
-        if let Some(deadline) = state.pending_resize_until {
+        for deadline in [state.pending_resize_until, state.pty_resize_deadline]
+            .into_iter()
+            .flatten()
+        {
             let rem = deadline.saturating_duration_since(Instant::now()).as_millis().max(1) as i32;
             timeout = if timeout < 0 { rem } else { timeout.min(rem) };
         }
@@ -697,6 +727,13 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
         }
         let mut force = std::mem::take(&mut state.force_render);
         let now = Instant::now();
+        if let Some(deadline) = state.pty_resize_deadline
+            && now >= deadline
+        {
+            state.pty_resize_deadline = None;
+            state.flush_pending_pty_resize();
+            force = true;
+        }
         if let Some(deadline) = state.pending_resize_until
             && now >= deadline
         {
@@ -704,7 +741,7 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
             state.metrics_dirty = true;
             force = true;
         }
-        let need_metrics = state.metrics_dirty && state.pending_resize_until.is_none();
+        let need_metrics = state.metrics_dirty;
         if need_metrics {
             state.metrics_dirty = false;
             force = true;
