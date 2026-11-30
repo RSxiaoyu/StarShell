@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "module description"
+      "value": "StarShell terminal entry module"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "description"
+      "value": "StarShell terminal ability"
     },
     {
       "name": "EntryAbility_label",
-      "value": "label"
+      "value": "StarShell"
     }
   ]
 }

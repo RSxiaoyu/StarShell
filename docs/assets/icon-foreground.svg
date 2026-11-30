@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="smokeGlass" gradientUnits="userSpaceOnUse" x1="220" y1="240" x2="495" y2="774">
+      <stop offset="0%" stop-color="#334155" stop-opacity="0.90"/>
+      <stop offset="45%" stop-color="#0F172A" stop-opacity="0.94"/>
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="sapphireGlass" gradientUnits="userSpaceOnUse" x1="529" y1="240" x2="802" y2="774">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.90"/>
+      <stop offset="48%" stop-color="#0EA5E9" stop-opacity="0.86"/>
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0.94"/>
+    </linearGradient>
+    <linearGradient id="glassRim" gradientUnits="userSpaceOnUse" x1="220" y1="240" x2="802" y2="780">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#E0F2FE" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.75"/>
+    </linearGradient>
+    <linearGradient id="topGloss" gradientUnits="userSpaceOnUse" x1="512" y1="240" x2="512" y2="490">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="softDrop" filterUnits="userSpaceOnUse" x="100" y="140" width="824" height="780">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="18" result="b"/>
+      <feOffset in="b" dx="0" dy="18" result="o"/>
+      <feComponentTransfer in="o" result="s">
+        <feFuncA type="linear" slope="0.18"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode in="s"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <g filter="url(#softDrop)">
+    <path d="M 222 503 L 351 268 Q 361 250 382 250 L 495 250 C 464 388 380 468 222 503 Z"
+          fill="url(#smokeGlass)" stroke="url(#glassRim)" stroke-width="5"/>
+    <path d="M 222 521 L 351 756 Q 361 774 382 774 L 495 774 C 464 636 380 556 222 521 Z"
+          fill="url(#smokeGlass)" stroke="url(#glassRim)" stroke-width="5"/>
+    <path d="M 802 503 L 673 268 Q 663 250 642 250 L 529 250 C 560 388 644 468 802 503 Z"
+          fill="url(#sapphireGlass)" stroke="url(#glassRim)" stroke-width="5"/>
+    <path d="M 802 521 L 673 756 Q 663 774 642 774 L 529 774 C 560 636 644 556 802 521 Z"
+          fill="url(#sapphireGlass)" stroke="url(#glassRim)" stroke-width="5"/>
+    <path d="M 222 503 L 351 268 Q 361 250 382 250 L 495 250 C 464 388 380 468 222 503 Z"
+          fill="url(#topGloss)"/>
+    <path d="M 802 503 L 673 268 Q 663 250 642 250 L 529 250 C 560 388 644 468 802 503 Z"
+          fill="url(#topGloss)"/>
+  </g>
+</svg>
