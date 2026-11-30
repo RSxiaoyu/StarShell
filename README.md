@@ -11,8 +11,9 @@ HarmonyOS 上的原生 Vulkan 终端，内置真实 Ubuntu 26.04.1 LTS 用户态
 
 ## 特性
 
-- **终端渲染与交互**：`XComponent` + Vulkan 原生渲染，`libghostty-vt` 终端状态机；原生 IME、
-  多标签、捏合字体缩放实时重排、OSC 52 剪贴板，以及后台 `dataTransfer` 长时任务保活。
+- **终端渲染与交互**：`XComponent` + Vulkan 原生渲染，`libghostty-vt` 终端状态机；原生 IME，终端
+  视图与功能键栏随输入法动画同步上移；多标签、Termux 风格功能键栏（修饰键/导航/方向键/F1–F12/
+  INS/DEL/IME 开关）、捏合字体缩放实时重排、OSC 52 剪贴板，以及后台 `dataTransfer` 长时任务保活。
 - **Linux 用户态**：Ubuntu 26.04.1 LTS rootfs 中的真实 `bash`，`apt`/`dpkg`/`update-alternatives`
   与 `node`/`npm`/`gcc`/`python3` 可用；进程内 loader + patched glibc Single-Gate 负责路径、
   软链 sidecar 与伪 root 语义。
