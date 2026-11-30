@@ -38,6 +38,7 @@ struct Index {
   private panAccumY: number = 0;
   private panFlingTimer: number = -1;
   private startupCheckTimer: number = -1;
+  private initOverlayTimer: number = -1;
   private cachedCellHeight: number = 45;
   private cachedDensity: number = 2.5;
   private boundWindow: window.Window | undefined = undefined;
@@ -51,6 +52,7 @@ struct Index {
   @Local resetPreserveRoot: boolean = true;
   @Local resetBusy: boolean = false;
   @Local resetStatus: string = '';
+  @Local initOverlay: boolean = false;
 
   private ensureImeClient(): ImeClient {
     if (this.imeClient === undefined) {
@@ -88,6 +90,16 @@ struct Index {
       this.startupCheckTimer = -1;
       this.checkBridgeStatus();
     }, 1500);
+    // First launch: the rootfs is extracted asynchronously.  Show the
+    // initialization overlay instead of flashing a placeholder shell; the
+    // terminal page stays empty until the real bash exists.
+    this.initOverlayTimer = setTimeout(() => {
+      this.initOverlayTimer = -1;
+      if (!this.runtime.rootfsStaged && this.runtime.rootfsError.length === 0) {
+        this.initOverlay = true;
+        this.imeClient?.hideKeyboard();
+      }
+    }, 700);
   }
 
   aboutToDisappear(): void {
@@ -95,6 +107,10 @@ struct Index {
     if (this.startupCheckTimer !== -1) {
       clearTimeout(this.startupCheckTimer);
       this.startupCheckTimer = -1;
+    }
+    if (this.initOverlayTimer !== -1) {
+      clearTimeout(this.initOverlayTimer);
+      this.initOverlayTimer = -1;
     }
     if (this.boundWindow !== undefined && this.windowEventCallback !== undefined) {
       try {
@@ -128,7 +144,12 @@ struct Index {
         if (kind === 1) {
           if (detail === 'runtime ready') {
             this.runtime.rootfsStaged = true;
+            this.initOverlay = false;
+            if (this.sessionState.tabs.length === 0) {
+              this.createSession();
+            }
           } else if (detail === 'runtime stage failed') {
+            this.initOverlay = false;
             this.runtime.rootfsError = this.rootfsFailureDetail();
           } else if (detail === 'initial session ready') {
             this.syncPersistedSettings();
@@ -359,11 +380,20 @@ struct Index {
 
   @Monitor('runtime.rootfsStaged')
   onRootfsStaged(): void {
+    if (this.runtime.rootfsStaged) {
+      this.initOverlay = false;
+      if (this.sessionState.tabs.length === 0) {
+        this.createSession();
+      }
+    }
     this.handleSessionEvent();
   }
 
   @Monitor('runtime.rootfsError')
   onRootfsError(): void {
+    if (this.runtime.rootfsError.length > 0) {
+      this.initOverlay = false;
+    }
     this.notifyRootfsError();
   }
 
@@ -721,6 +751,28 @@ struct Index {
   }
 
   @Builder
+  private InitOverlay() {
+    Column({ space: 16 }) {
+      LoadingProgress()
+        .width(48)
+        .height(48)
+        .color('#7DCFFF')
+      Text('正在初始化 Linux 环境...')
+        .fontSize(17)
+        .fontColor('#E5E9F0')
+      Text('首次启动需要解包 Ubuntu rootfs，约需数秒')
+        .fontSize(12)
+        .fontColor('#8A93A6')
+        .textAlign(TextAlign.Center)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor('#000000E6')
+    .padding(32)
+  }
+
+  @Builder
   private ResetConfirmOverlay() {
     Column() {
       Column({ space: 14 }) {
@@ -1043,6 +1095,9 @@ struct Index {
         showClose: true
       })
 
+      if (this.initOverlay) {
+        this.InitOverlay()
+      }
       if (this.showResetConfirm) {
         this.ResetConfirmOverlay()
       }

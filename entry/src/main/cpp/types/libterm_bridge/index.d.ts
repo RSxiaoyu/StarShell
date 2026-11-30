@@ -36,7 +36,7 @@ export declare function bridgeStatus(): BridgeStatus
 /** Closes a terminal session by ID (keeps at least 1 alive). Returns the new active session ID, or `0`. */
 export declare function closeTab(tabId: number): number
 
-/** Spawns a new session: real rootfs bash when the runtime is staged, otherwise the recovery mksh. */
+/** Spawns a new session running the staged rootfs bash (native loader or TCI fallback). */
 export declare function createTab(): number
 
 /** Kills every live session and leaves no tabs (Linux environment reset). */
