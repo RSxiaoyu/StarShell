@@ -83,17 +83,6 @@ try {
 } finally { Pop-Location }
 Show-Hash $glibcShim
 
-Write-Step 'OHOS guest shim (NDK clang, symlink only)'
-$ohosShim = Join-Path $libsDir 'libfs_shim.so'
-$ohosArgs = $clangBase + @('-shared', '-I', '../elfloader', '-I', '../procmgr',
-    'fs_shim.c', 'fs_shim_path.c', 'fs_shim_exec.c', 'fs_shim_tty.c', '-o', $ohosShim)
-Push-Location $shimDir
-try {
-    & $clang @ohosArgs
-    if ($LASTEXITCODE -ne 0) { throw 'OHOS shim build failed' }
-} finally { Pop-Location }
-Show-Hash $ohosShim
-
 Write-Step "procmgr + elfloader static library (NDK clang, $Arch)"
 $procDir = Join-Path $root 'native\c-runtime\procmgr'
 $procBuild = Join-Path $procDir "build\$Arch"

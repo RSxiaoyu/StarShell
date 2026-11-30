@@ -18,8 +18,12 @@ $parked = Join-Path $root "entry\libs-x86_64-parked"
 $x86Rootfs = Join-Path $root "entry\src\main\resources\rawfile\rootfs-x86_64"
 # Park outside resources/: hvigor treats every subdirectory there as a qualifier.
 $parkedRootfs = Join-Path $root "entry\rawfile-x86_64-parked"
+# The x86_64 guest glibc shim (~160 KiB) is dead weight in an arm64-only HAP.
+$x86Glibc = Join-Path $root "entry\src\main\resources\rawfile\glibc-x86_64"
+$parkedGlibc = Join-Path $root "entry\rawfile-glibc-x86_64-parked"
 $restored = $false
 $restoredRootfs = $false
+$restoredGlibc = $false
 try {
     if (Test-Path $x86) {
         if (Test-Path $parked) { Remove-Item -Recurse -Force $parked }
@@ -30,6 +34,11 @@ try {
         if (Test-Path $parkedRootfs) { Remove-Item -Recurse -Force $parkedRootfs }
         Move-Item $x86Rootfs $parkedRootfs
         Write-Host "==> parked x86_64 rootfs for release packaging" -ForegroundColor Yellow
+    }
+    if (Test-Path $x86Glibc) {
+        if (Test-Path $parkedGlibc) { Remove-Item -Recurse -Force $parkedGlibc }
+        Move-Item $x86Glibc $parkedGlibc
+        Write-Host "==> parked x86_64 guest glibc shim for release packaging" -ForegroundColor Yellow
     }
     Write-Host "==> clean + assemble release HAP" -ForegroundColor Cyan
     & devecocli build clean
@@ -45,9 +54,13 @@ finally {
         Move-Item $parkedRootfs $x86Rootfs
         $restoredRootfs = $true
     }
+    if ((Test-Path $parkedGlibc) -and -not (Test-Path $x86Glibc)) {
+        Move-Item $parkedGlibc $x86Glibc
+        $restoredGlibc = $true
+    }
 }
 
 $hap = Join-Path $root "entry\build\default\outputs\default\entry-default-signed.hap"
 if (-not (Test-Path $hap)) { throw "signed HAP not found: $hap" }
 $size = [math]::Round((Get-Item $hap).Length / 1MB, 2)
-Write-Host ("==> release HAP: {0} ({1} MiB, x86_64 libs {2}, x86_64 rootfs {3})" -f $hap, $size, $(if ($restored) { "excluded" } else { "included" }), $(if ($restoredRootfs) { "excluded" } else { "included" })) -ForegroundColor Green
+Write-Host ("==> release HAP: {0} ({1} MiB, x86_64 libs {2}, x86_64 rootfs {3}, x86_64 guest glibc {4})" -f $hap, $size, $(if ($restored) { "excluded" } else { "included" }), $(if ($restoredRootfs) { "excluded" } else { "included" }), $(if ($restoredGlibc) { "excluded" } else { "included" })) -ForegroundColor Green

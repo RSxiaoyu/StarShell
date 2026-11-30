@@ -24,10 +24,6 @@ check merged-sbin test -L /sbin
 check bin-target [ "$(readlink /bin)" = "usr/bin" ]
 check lib-target [ "$(readlink /lib)" = "usr/lib" ]
 check no-visible-sidecars [ "$(ls -a / | grep -c starshell_sym)" = "0" ]
-export STARSHELL_TTY_DBG=1
-stty -a 2>&1 | head -20
-stty -g 2>&1; echo G_RC:$?
-unset STARSHELL_TTY_DBG
 check stty-erase stty -a
 check stty-erase-default [ "$(stty -a | grep -c 'erase = ^?')" = "1" ]
 erase=$(stty -a | tr ';' '\n' | grep -o 'erase = [^;]*' | head -n1)
