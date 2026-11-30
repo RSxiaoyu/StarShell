@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
@@ -112,10 +113,29 @@ static void starshell_tty_state_store(const struct starshell_tty_state *st)
 #define SS_VMIN 6
 #define SS_VSUSP 10
 
+/* The session's virtual TTY identity, published by procmgr as
+   `<st_dev>:<st_ino>` of the SoftPTY socket, mirrors the gate-side vpty check:
+   termios/winsize emulation applies only to that fd, everything else keeps the
+   normal qemu ioctl path (which answers ENOTTY on the socket). */
+static int starshell_tty_is_vpty(int fd)
+{
+    const char *identity = getenv("STARSHELL_TTY_INODE");
+    struct stat st;
+    unsigned long long dev;
+    unsigned long long ino;
+
+    if (!identity || !*identity) return 0;
+    if (sscanf(identity, "%llu:%llu", &dev, &ino) != 2) return 0;
+    if (fstat(fd, &st) != 0) return 0;
+    return (unsigned long long)st.st_dev == dev &&
+           (unsigned long long)st.st_ino == ino;
+}
+
 static int starshell_tty_ioctl(int fd, unsigned long request, void *arg)
 {
-    (void)fd;
-    if (!arg) return -1;
+    if (!arg || !starshell_tty_is_vpty(fd)) {
+        return -ENOTTY;
+    }
     switch (request) {
     case 0x5401: { /* TCGETS */
         struct starshell_tty_state st;
@@ -223,8 +243,6 @@ static int starshell_host_run_static(const starshell_host_ops *self,
 }
 
 /* ---- Global QEMU mode (no JIT / no native loader) ----------------------- */
-
-static int starshell_qemu_library_load(void);
 
 static starshell_qemu_host_ops g_global_ops;
 

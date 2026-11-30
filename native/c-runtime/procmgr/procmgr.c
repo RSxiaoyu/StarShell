@@ -190,9 +190,13 @@ static void session_child_setup(int master_fd, int event_fd, uint16_t cols, uint
         snprintf(tty_file, sizeof(tty_file), "%s.tty", ws_file);
         setenv("STARSHELL_TTY_FILE", tty_file, 1);
     }
-    /* Enable the sandbox JIT toggle once for the whole guest process tree so
-       V8 and other JIT runtimes never race on mprotect(PROT_EXEC). */
-    syscall(SYS_prctl, 0x6a6974L, 0, 0, 0, 0);
+    /* The native path requests the sandbox JIT toggle once for the whole guest
+       process tree so V8 and other JIT runtimes never race on mprotect(PROT_EXEC).
+       Global QEMU (TCI) mode runs guest code in the interpreter and needs no
+       executable mappings of its own. */
+    if (!starshell_qemu_global_mode()) {
+        syscall(SYS_prctl, 0x6a6974L, 0, 0, 0, 0);
+    }
     install_guest_seccomp();
 }
 
@@ -278,6 +282,10 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
     if (!elf_path || !*elf_path || !files_dir || !sysroot_dir) {
         return NULL;
     }
+
+    /* Resolve the mode in the parent before fork(): the cache must not stay
+       "unknown" in the parent, or every new tab repeats the capability probe. */
+    (void)starshell_qemu_global_mode();
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
