@@ -52,7 +52,6 @@ pub struct CellInstance {
     pub _pad: u32,
 }
 
-
 /// Per-row instance cache used by the renderer to avoid re-shaping clean rows.
 ///
 /// Geometry is already in NDC, so a cached row is valid as long as its source
@@ -157,7 +156,10 @@ impl RowInstanceCache {
     }
 
     pub fn cached_row_count(&self) -> usize {
-        self.row_epochs.iter().filter(|epoch| epoch.is_some()).count()
+        self.row_epochs
+            .iter()
+            .filter(|epoch| epoch.is_some())
+            .count()
     }
 }
 /// Dirty atlas region: full R8 buffer plus the (x, y, w, h) bounding box to upload.
@@ -297,6 +299,271 @@ pub struct VkRenderer {
 // SAFETY: `VkRenderer` owns all Vulkan handles exclusively and is synchronized by `Mutex` in `term-bridge`.
 unsafe impl Send for VkRenderer {}
 
+/// Partially constructed renderer resources.
+///
+/// `VkRenderer::new` creates a long chain of Vulkan objects. Every early return
+/// must release the objects created so far in reverse creation order instead of
+/// leaking the instance, surface, device, swapchain or atlases. This guard owns
+/// that partial state and is disarmed only once the finished renderer takes over.
+struct InitGuard {
+    instance: Option<ash::Instance>,
+    surface_loader: Option<khr::surface::Instance>,
+    surface: vk::SurfaceKHR,
+    device: Option<ash::Device>,
+    swapchain_loader: Option<khr::swapchain::Device>,
+    swapchain: vk::SwapchainKHR,
+    render_pass: vk::RenderPass,
+    image_views: Vec<vk::ImageView>,
+    framebuffers: Vec<vk::Framebuffer>,
+    command_pool: vk::CommandPool,
+    descriptor_set_layout: vk::DescriptorSetLayout,
+    descriptor_pool: vk::DescriptorPool,
+    pipeline_layout: vk::PipelineLayout,
+    pipelines: [vk::Pipeline; 3],
+    instance_buffer: Option<AllocatedBuffer>,
+    atlas: Option<AtlasTexture>,
+    rgba_atlas: Option<AtlasTexture>,
+    image_available: [vk::Semaphore; FRAMES_IN_FLIGHT],
+    render_finished: [vk::Semaphore; FRAMES_IN_FLIGHT],
+    in_flight: [vk::Fence; FRAMES_IN_FLIGHT],
+    armed: bool,
+}
+
+impl InitGuard {
+    fn new() -> Self {
+        Self {
+            instance: None,
+            surface_loader: None,
+            surface: vk::SurfaceKHR::null(),
+            device: None,
+            swapchain_loader: None,
+            swapchain: vk::SwapchainKHR::null(),
+            render_pass: vk::RenderPass::null(),
+            image_views: Vec::new(),
+            framebuffers: Vec::new(),
+            command_pool: vk::CommandPool::null(),
+            descriptor_set_layout: vk::DescriptorSetLayout::null(),
+            descriptor_pool: vk::DescriptorPool::null(),
+            pipeline_layout: vk::PipelineLayout::null(),
+            pipelines: [vk::Pipeline::null(); 3],
+            instance_buffer: None,
+            atlas: None,
+            rgba_atlas: None,
+            image_available: [vk::Semaphore::null(); FRAMES_IN_FLIGHT],
+            render_finished: [vk::Semaphore::null(); FRAMES_IN_FLIGHT],
+            in_flight: [vk::Fence::null(); FRAMES_IN_FLIGHT],
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    unsafe fn destroy_atlas(device: &ash::Device, atlas: AtlasTexture) {
+        unsafe {
+            for buffer in atlas.staging {
+                device.unmap_memory(buffer.memory);
+                device.destroy_buffer(buffer.buffer, None);
+                device.free_memory(buffer.memory, None);
+            }
+            device.destroy_sampler(atlas.sampler, None);
+            device.destroy_image_view(atlas.view, None);
+            device.destroy_image(atlas.image, None);
+            device.free_memory(atlas.memory, None);
+        }
+    }
+
+    unsafe fn destroy_buffer(device: &ash::Device, buffer: AllocatedBuffer) {
+        unsafe {
+            device.unmap_memory(buffer.memory);
+            device.destroy_buffer(buffer.buffer, None);
+            device.free_memory(buffer.memory, None);
+        }
+    }
+}
+
+impl Drop for InitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        unsafe {
+            if let Some(device) = self.device.take() {
+                let _ = device.device_wait_idle();
+                for i in 0..FRAMES_IN_FLIGHT {
+                    if self.in_flight[i] != vk::Fence::null() {
+                        device.destroy_fence(self.in_flight[i], None);
+                    }
+                    if self.render_finished[i] != vk::Semaphore::null() {
+                        device.destroy_semaphore(self.render_finished[i], None);
+                    }
+                    if self.image_available[i] != vk::Semaphore::null() {
+                        device.destroy_semaphore(self.image_available[i], None);
+                    }
+                }
+                for atlas in [self.rgba_atlas.take(), self.atlas.take()]
+                    .into_iter()
+                    .flatten()
+                {
+                    Self::destroy_atlas(&device, atlas);
+                }
+                if let Some(buffer) = self.instance_buffer.take() {
+                    Self::destroy_buffer(&device, buffer);
+                }
+                for pipeline in self.pipelines {
+                    if pipeline != vk::Pipeline::null() {
+                        device.destroy_pipeline(pipeline, None);
+                    }
+                }
+                if self.pipeline_layout != vk::PipelineLayout::null() {
+                    device.destroy_pipeline_layout(self.pipeline_layout, None);
+                }
+                if self.descriptor_pool != vk::DescriptorPool::null() {
+                    device.destroy_descriptor_pool(self.descriptor_pool, None);
+                }
+                if self.descriptor_set_layout != vk::DescriptorSetLayout::null() {
+                    device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+                }
+                if self.command_pool != vk::CommandPool::null() {
+                    device.destroy_command_pool(self.command_pool, None);
+                }
+                for framebuffer in self.framebuffers.drain(..) {
+                    device.destroy_framebuffer(framebuffer, None);
+                }
+                for view in self.image_views.drain(..) {
+                    device.destroy_image_view(view, None);
+                }
+                if self.render_pass != vk::RenderPass::null() {
+                    device.destroy_render_pass(self.render_pass, None);
+                }
+                if let Some(loader) = self.swapchain_loader.as_ref()
+                    && self.swapchain != vk::SwapchainKHR::null()
+                {
+                    loader.destroy_swapchain(self.swapchain, None);
+                }
+                device.destroy_device(None);
+            }
+            if let Some(loader) = self.surface_loader.as_ref()
+                && self.surface != vk::SurfaceKHR::null()
+            {
+                loader.destroy_surface(self.surface, None);
+            }
+            if let Some(instance) = self.instance.take() {
+                instance.destroy_instance(None);
+            }
+        }
+    }
+}
+
+/// Partially created Kitty GPU image.
+///
+/// Every early return from `create_kitty_gpu_image` must release the image,
+/// memory, view, sampler and staging buffer created so far; the guard does that
+/// in reverse order on drop and is disarmed once the image is registered.
+struct KittyInit<'a> {
+    device: &'a ash::Device,
+    image: Option<vk::Image>,
+    memory: Option<vk::DeviceMemory>,
+    view: Option<vk::ImageView>,
+    sampler: Option<vk::Sampler>,
+    staging: Option<AllocatedBuffer>,
+    armed: bool,
+}
+
+impl<'a> KittyInit<'a> {
+    fn new(device: &'a ash::Device) -> Self {
+        Self {
+            device,
+            image: None,
+            memory: None,
+            view: None,
+            sampler: None,
+            staging: None,
+            armed: true,
+        }
+    }
+}
+
+impl Drop for KittyInit<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        unsafe {
+            if let Some(staging) = self.staging.take() {
+                VkRenderer::destroy_buffer_with(self.device, staging);
+            }
+            if let Some(sampler) = self.sampler.take() {
+                self.device.destroy_sampler(sampler, None);
+            }
+            if let Some(view) = self.view.take() {
+                self.device.destroy_image_view(view, None);
+            }
+            if let Some(image) = self.image.take() {
+                self.device.destroy_image(image, None);
+            }
+            if let Some(memory) = self.memory.take() {
+                self.device.free_memory(memory, None);
+            }
+        }
+    }
+}
+
+/// Partially created atlas texture: image, memory, view, sampler and the staging
+/// buffer ring. Every early return from `create_atlas_texture` drops this guard,
+/// which releases what was already created in reverse order.
+struct AtlasInit<'a> {
+    device: &'a ash::Device,
+    image: Option<vk::Image>,
+    memory: Option<vk::DeviceMemory>,
+    view: Option<vk::ImageView>,
+    sampler: Option<vk::Sampler>,
+    staging: [Option<AllocatedBuffer>; FRAMES_IN_FLIGHT],
+    armed: bool,
+}
+
+impl<'a> AtlasInit<'a> {
+    fn new(device: &'a ash::Device) -> Self {
+        Self {
+            device,
+            image: None,
+            memory: None,
+            view: None,
+            sampler: None,
+            staging: [None, None, None],
+            armed: true,
+        }
+    }
+}
+
+impl Drop for AtlasInit<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        unsafe {
+            for slot in &mut self.staging {
+                if let Some(buffer) = slot.take() {
+                    VkRenderer::destroy_buffer_with(self.device, buffer);
+                }
+            }
+            if let Some(sampler) = self.sampler.take() {
+                self.device.destroy_sampler(sampler, None);
+            }
+            if let Some(view) = self.view.take() {
+                self.device.destroy_image_view(view, None);
+            }
+            if let Some(image) = self.image.take() {
+                self.device.destroy_image(image, None);
+            }
+            if let Some(memory) = self.memory.take() {
+                self.device.free_memory(memory, None);
+            }
+        }
+    }
+}
+
 impl VkRenderer {
     /// Creates a Vulkan 1.1 instance, `VK_OHOS_surface`, 2-Pass pipelines, and `R8` atlas.
     ///
@@ -321,6 +588,9 @@ impl VkRenderer {
             khr::surface::NAME.as_ptr(),
             VK_OHOS_SURFACE_EXTENSION_NAME.as_ptr(),
         ];
+        // Every early return below must release the Vulkan objects created so
+        // far; `init` owns the partial state and tears it down in reverse order.
+        let mut init = InitGuard::new();
         let instance = unsafe {
             entry.create_instance(
                 &vk::InstanceCreateInfo::default()
@@ -329,6 +599,7 @@ impl VkRenderer {
                 None,
             )?
         };
+        init.instance = Some(instance.clone());
 
         let create_surface_fn: PfnVkCreateSurfaceOhos = unsafe {
             let raw = entry
@@ -344,14 +615,21 @@ impl VkRenderer {
         };
         let mut surface = vk::SurfaceKHR::null();
         let res = unsafe {
-            create_surface_fn(instance.handle(), &surface_info, core::ptr::null(), &mut surface)
+            create_surface_fn(
+                instance.handle(),
+                &surface_info,
+                core::ptr::null(),
+                &mut surface,
+            )
         };
         if res != vk::Result::SUCCESS {
-            unsafe { instance.destroy_instance(None) };
+            // `init` releases the instance; the surface was never created.
             return Err(VkError::Vk(res));
         }
+        init.surface = surface;
 
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
+        init.surface_loader = Some(surface_loader.clone());
         let (physical_device, queue_family_index) =
             Self::pick_physical_device(&instance, &surface_loader, surface)?;
 
@@ -369,8 +647,10 @@ impl VkRenderer {
                 None,
             )?
         };
+        init.device = Some(device.clone());
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
         let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
+        init.swapchain_loader = Some(swapchain_loader.clone());
         let extent = vk::Extent2D {
             width: width.max(1),
             height: height.max(1),
@@ -385,9 +665,19 @@ impl VkRenderer {
             &swapchain_settings,
             vk::SwapchainKHR::null(),
         )?;
+        init.swapchain = swapchain;
         let render_pass = Self::create_render_pass(&device, format)?;
-        let (image_views, framebuffers) =
-            Self::create_framebuffers(&device, &swapchain_loader, swapchain, render_pass, swap_extent, format)?;
+        init.render_pass = render_pass;
+        let (image_views, framebuffers) = Self::create_framebuffers(
+            &device,
+            &swapchain_loader,
+            swapchain,
+            render_pass,
+            swap_extent,
+            format,
+        )?;
+        init.image_views = image_views;
+        init.framebuffers = framebuffers;
 
         let command_pool = unsafe {
             device.create_command_pool(
@@ -397,6 +687,7 @@ impl VkRenderer {
                 None,
             )?
         };
+        init.command_pool = command_pool;
         let cb_vec = unsafe {
             device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
@@ -409,11 +700,16 @@ impl VkRenderer {
 
         let (descriptor_set_layout, descriptor_pool, descriptor_set, rgba_descriptor_set) =
             Self::create_descriptors(&device)?;
+        init.descriptor_set_layout = descriptor_set_layout;
+        init.descriptor_pool = descriptor_pool;
         let (pipeline_layout, bg_pipeline, glyph_pipeline, image_pipeline) =
             Self::create_pipelines(&device, render_pass, descriptor_set_layout)?;
+        init.pipeline_layout = pipeline_layout;
+        init.pipelines = [bg_pipeline, glyph_pipeline, image_pipeline];
 
-        let instance_bytes =
-            (FRAMES_IN_FLIGHT * MAX_INSTANCES_PER_FRAME * core::mem::size_of::<CellInstance>()) as u64;
+        let instance_bytes = (FRAMES_IN_FLIGHT
+            * MAX_INSTANCES_PER_FRAME
+            * core::mem::size_of::<CellInstance>()) as u64;
         let instance_buffer = Self::create_buffer(
             &instance,
             &device,
@@ -422,6 +718,7 @@ impl VkRenderer {
             vk::BufferUsageFlags::VERTEX_BUFFER,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
+        init.instance_buffer = Some(instance_buffer);
 
         let atlas = Self::create_atlas_texture(
             &instance,
@@ -432,6 +729,7 @@ impl VkRenderer {
             1,
         )?;
         Self::update_atlas_descriptor(&device, descriptor_set, &atlas);
+        init.atlas = Some(atlas);
         let rgba_atlas = Self::create_atlas_texture(
             &instance,
             &device,
@@ -441,22 +739,36 @@ impl VkRenderer {
             4,
         )?;
         Self::update_atlas_descriptor(&device, rgba_descriptor_set, &rgba_atlas);
+        init.rgba_atlas = Some(rgba_atlas);
 
-        let mut image_available = [vk::Semaphore::null(); FRAMES_IN_FLIGHT];
-        let mut render_finished = [vk::Semaphore::null(); FRAMES_IN_FLIGHT];
-        let mut in_flight = [vk::Fence::null(); FRAMES_IN_FLIGHT];
         for i in 0..FRAMES_IN_FLIGHT {
-            image_available[i] =
+            init.image_available[i] =
                 unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? };
-            render_finished[i] =
+            init.render_finished[i] =
                 unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? };
-            in_flight[i] = unsafe {
+            init.in_flight[i] = unsafe {
                 device.create_fence(
                     &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
                     None,
                 )?
             };
         }
+
+        // Everything is created: hand ownership to the renderer so the guard does
+        // not tear it down again.
+        let image_views = std::mem::take(&mut init.image_views);
+        let framebuffers = std::mem::take(&mut init.framebuffers);
+        let instance_buffer = init
+            .instance_buffer
+            .take()
+            .expect("instance buffer created");
+        let atlas = init.atlas.take().expect("atlas created");
+        let rgba_atlas = init.rgba_atlas.take().expect("rgba atlas created");
+        let image_available = init.image_available;
+        let render_finished = init.render_finished;
+        let in_flight = init.in_flight;
+        let [bg_pipeline, glyph_pipeline, image_pipeline] = init.pipelines;
+        init.disarm();
 
         Ok(Self {
             _entry: entry,
@@ -510,7 +822,9 @@ impl VkRenderer {
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
         for i in 0..mem_props.memory_type_count {
             if (type_filter & (1 << i)) != 0
-                && mem_props.memory_types[i as usize].property_flags.contains(props)
+                && mem_props.memory_types[i as usize]
+                    .property_flags
+                    .contains(props)
             {
                 return Ok(i);
             }
@@ -536,17 +850,47 @@ impl VkRenderer {
             )?
         };
         let req = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let mem_idx = Self::find_memory_type(instance, physical_device, req.memory_type_bits, props)?;
-        let memory = unsafe {
+        let mem_idx =
+            match Self::find_memory_type(instance, physical_device, req.memory_type_bits, props) {
+                Ok(idx) => idx,
+                Err(err) => {
+                    // Every early return releases the buffer created above.
+                    unsafe { device.destroy_buffer(buffer, None) };
+                    return Err(err);
+                }
+            };
+        let memory = match unsafe {
             device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
                     .memory_type_index(mem_idx),
                 None,
-            )?
+            )
+        } {
+            Ok(memory) => memory,
+            Err(err) => {
+                unsafe { device.destroy_buffer(buffer, None) };
+                return Err(VkError::Vk(err));
+            }
         };
-        unsafe { device.bind_buffer_memory(buffer, memory, 0)? };
-        let mapped = unsafe { device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())? } as *mut u8;
+        if let Err(err) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            }
+            return Err(VkError::Vk(err));
+        }
+        let mapped =
+            match unsafe { device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) } {
+                Ok(mapped) => mapped as *mut u8,
+                Err(err) => {
+                    unsafe {
+                        device.destroy_buffer(buffer, None);
+                        device.free_memory(memory, None);
+                    }
+                    return Err(VkError::Vk(err));
+                }
+            };
         Ok(AllocatedBuffer {
             buffer,
             memory,
@@ -562,6 +906,8 @@ impl VkRenderer {
         format: vk::Format,
         bpp: u32,
     ) -> Result<AtlasTexture, VkError> {
+        // Every early return releases the objects created so far through this guard.
+        let mut init = AtlasInit::new(device);
         let image = unsafe {
             device.create_image(
                 &vk::ImageCreateInfo::default()
@@ -581,6 +927,7 @@ impl VkRenderer {
                 None,
             )?
         };
+        init.image = Some(image);
         let req = unsafe { device.get_image_memory_requirements(image) };
         let mem_idx = Self::find_memory_type(
             instance,
@@ -596,6 +943,7 @@ impl VkRenderer {
                 None,
             )?
         };
+        init.memory = Some(memory);
         unsafe { device.bind_image_memory(image, memory, 0)? };
 
         let view = unsafe {
@@ -614,6 +962,7 @@ impl VkRenderer {
                 None,
             )?
         };
+        init.view = Some(view);
         let sampler = unsafe {
             device.create_sampler(
                 &vk::SamplerCreateInfo::default()
@@ -624,32 +973,22 @@ impl VkRenderer {
                 None,
             )?
         };
-        let staging = [
-            Self::create_buffer(
+        init.sampler = Some(sampler);
+
+        let staging_bytes = (size * size * bpp) as u64;
+        for slot in &mut init.staging {
+            *slot = Some(Self::create_buffer(
                 instance,
                 device,
                 physical_device,
-                (size * size * bpp) as u64,
+                staging_bytes,
                 vk::BufferUsageFlags::TRANSFER_SRC,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?,
-            Self::create_buffer(
-                instance,
-                device,
-                physical_device,
-                (size * size * bpp) as u64,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?,
-            Self::create_buffer(
-                instance,
-                device,
-                physical_device,
-                (size * size * bpp) as u64,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?,
-        ];
+            )?);
+        }
+        let staging = core::mem::take(&mut init.staging)
+            .map(|slot| slot.expect("staging buffer created above"));
+        init.armed = false;
         Ok(AtlasTexture {
             size,
             bpp,
@@ -686,21 +1025,37 @@ impl VkRenderer {
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(2)];
-        let pool = unsafe {
+        let pool = match unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(2)
                     .pool_sizes(&pool_sizes),
                 None,
-            )?
+            )
+        } {
+            Ok(pool) => pool,
+            Err(err) => {
+                unsafe { device.destroy_descriptor_set_layout(layout, None) };
+                return Err(VkError::Vk(err));
+            }
         };
         let layouts = [layout, layout];
-        let sets = unsafe {
+        let sets = match unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool)
                     .set_layouts(&layouts),
-            )?
+            )
+        } {
+            Ok(sets) => sets,
+            Err(err) => {
+                // Descriptor sets are freed with their pool.
+                unsafe {
+                    device.destroy_descriptor_pool(pool, None);
+                    device.destroy_descriptor_set_layout(layout, None);
+                }
+                return Err(VkError::Vk(err));
+            }
         };
         Ok((layout, pool, sets[0], sets[1]))
     }
@@ -718,7 +1073,10 @@ impl VkRenderer {
         unsafe { device.update_descriptor_sets(&write, &[]) };
     }
 
-    fn create_shader_module(device: &ash::Device, bytes: &[u8]) -> Result<vk::ShaderModule, VkError> {
+    fn create_shader_module(
+        device: &ash::Device,
+        bytes: &[u8],
+    ) -> Result<vk::ShaderModule, VkError> {
         let words: Vec<u32> = bytes
             .as_chunks::<4>()
             .0
@@ -726,7 +1084,8 @@ impl VkRenderer {
             .map(|&c| u32::from_le_bytes(c))
             .collect();
         Ok(unsafe {
-            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?
+            device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?
         })
     }
 
@@ -742,12 +1101,30 @@ impl VkRenderer {
                 None,
             )?
         };
-        let vert_mod = Self::create_shader_module(device, include_bytes!("../shaders/quad.vert.spv"))?;
-        let bg_mod = Self::create_shader_module(device, include_bytes!("../shaders/bg.frag.spv"))?;
-        let glyph_mod =
-            Self::create_shader_module(device, include_bytes!("../shaders/glyph.frag.spv"))?;
-        let image_mod =
-            Self::create_shader_module(device, include_bytes!("../shaders/image.frag.spv"))?;
+        // Shader modules are only needed while building the pipelines; every early
+        // return releases the modules created so far plus the pipeline layout.
+        let mut modules = Vec::with_capacity(4);
+        for bytes in [
+            include_bytes!("../shaders/quad.vert.spv").as_slice(),
+            include_bytes!("../shaders/bg.frag.spv").as_slice(),
+            include_bytes!("../shaders/glyph.frag.spv").as_slice(),
+            include_bytes!("../shaders/image.frag.spv").as_slice(),
+        ] {
+            match Self::create_shader_module(device, bytes) {
+                Ok(module) => modules.push(module),
+                Err(err) => {
+                    unsafe {
+                        for module in modules {
+                            device.destroy_shader_module(module, None);
+                        }
+                        device.destroy_pipeline_layout(pipeline_layout, None);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let [vert_mod, bg_mod, glyph_mod, image_mod]: [vk::ShaderModule; 4] =
+            modules.try_into().expect("four shader modules created");
 
         let binding_desc = [vk::VertexInputBindingDescription::default()
             .binding(0)
@@ -886,17 +1263,29 @@ impl VkRenderer {
                 .subpass(0),
         ];
 
-        let pipes = unsafe {
-            device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &infos, None)
-                .map_err(|(_, err)| err)?
+        let modules = [vert_mod, bg_mod, glyph_mod, image_mod];
+        let pipes = match unsafe {
+            device.create_graphics_pipelines(vk::PipelineCache::null(), &infos, None)
+        } {
+            Ok(pipes) => pipes,
+            Err((partial, err)) => {
+                unsafe {
+                    for pipeline in partial {
+                        device.destroy_pipeline(pipeline, None);
+                    }
+                    for module in modules {
+                        device.destroy_shader_module(module, None);
+                    }
+                    device.destroy_pipeline_layout(pipeline_layout, None);
+                }
+                return Err(VkError::Vk(err));
+            }
         };
 
         unsafe {
-            device.destroy_shader_module(vert_mod, None);
-            device.destroy_shader_module(bg_mod, None);
-            device.destroy_shader_module(glyph_mod, None);
-            device.destroy_shader_module(image_mod, None);
+            for module in modules {
+                device.destroy_shader_module(module, None);
+            }
         }
         Ok((pipeline_layout, pipes[0], pipes[1], pipes[2]))
     }
@@ -912,8 +1301,9 @@ impl VkRenderer {
             for (idx, q) in props.iter().enumerate() {
                 let idx = idx as u32;
                 let supports_gfx = q.queue_flags.contains(vk::QueueFlags::GRAPHICS);
-                let supports_present =
-                    unsafe { surface_loader.get_physical_device_surface_support(pdev, idx, surface)? };
+                let supports_present = unsafe {
+                    surface_loader.get_physical_device_surface_support(pdev, idx, surface)?
+                };
                 if supports_gfx && supports_present {
                     return Ok((pdev, idx));
                 }
@@ -983,18 +1373,16 @@ impl VkRenderer {
         let caps = unsafe {
             surface_loader.get_physical_device_surface_capabilities(physical_device, surface)?
         };
-        let formats =
-            unsafe { surface_loader.get_physical_device_surface_formats(physical_device, surface)? };
+        let formats = unsafe {
+            surface_loader.get_physical_device_surface_formats(physical_device, surface)?
+        };
         let (format, color_space) = Self::pick_surface_format(&formats)?;
         let max_image_count = if caps.max_image_count == 0 {
             u32::MAX
         } else {
             caps.max_image_count
         };
-        let min_image_count = caps
-            .min_image_count
-            .saturating_add(1)
-            .min(max_image_count);
+        let min_image_count = caps.min_image_count.saturating_add(1).min(max_image_count);
         let extent = if caps.current_extent.width != u32::MAX {
             caps.current_extent
         } else {
@@ -1038,7 +1426,10 @@ impl VkRenderer {
         Ok(swapchain)
     }
 
-    fn create_render_pass(device: &ash::Device, format: vk::Format) -> Result<vk::RenderPass, VkError> {
+    fn create_render_pass(
+        device: &ash::Device,
+        format: vk::Format,
+    ) -> Result<vk::RenderPass, VkError> {
         let color_attachment = [vk::AttachmentDescription::default()
             .format(format)
             .samples(vk::SampleCountFlags::TYPE_1)
@@ -1076,7 +1467,7 @@ impl VkRenderer {
         let mut views = Vec::with_capacity(images.len());
         let mut fbs = Vec::with_capacity(images.len());
         for img in images {
-            let view = unsafe {
+            let view = match unsafe {
                 device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(img)
@@ -1090,10 +1481,24 @@ impl VkRenderer {
                             layer_count: 1,
                         }),
                     None,
-                )?
+                )
+            } {
+                Ok(view) => view,
+                Err(err) => {
+                    // Release the partial swapchain attachments created so far.
+                    unsafe {
+                        for fb in fbs.drain(..) {
+                            device.destroy_framebuffer(fb, None);
+                        }
+                        for view in views.drain(..) {
+                            device.destroy_image_view(view, None);
+                        }
+                    }
+                    return Err(VkError::Vk(err));
+                }
             };
             let att = [view];
-            let fb = unsafe {
+            let fb = match unsafe {
                 device.create_framebuffer(
                     &vk::FramebufferCreateInfo::default()
                         .render_pass(render_pass)
@@ -1102,7 +1507,21 @@ impl VkRenderer {
                         .height(extent.height)
                         .layers(1),
                     None,
-                )?
+                )
+            } {
+                Ok(fb) => fb,
+                Err(err) => {
+                    unsafe {
+                        device.destroy_image_view(view, None);
+                        for fb in fbs.drain(..) {
+                            device.destroy_framebuffer(fb, None);
+                        }
+                        for view in views.drain(..) {
+                            device.destroy_image_view(view, None);
+                        }
+                    }
+                    return Err(VkError::Vk(err));
+                }
             };
             views.push(view);
             fbs.push(fb);
@@ -1125,8 +1544,10 @@ impl VkRenderer {
 
     /// Human-readable GPU/driver identity for startup diagnostics (one-shot log).
     pub fn device_description(&self) -> String {
-        let props =
-            unsafe { self.instance.get_physical_device_properties(self.physical_device) };
+        let props = unsafe {
+            self.instance
+                .get_physical_device_properties(self.physical_device)
+        };
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) };
         let api = props.api_version;
         format!(
@@ -1256,7 +1677,8 @@ impl VkRenderer {
                 self.device.destroy_pipeline(self.bg_pipeline, None);
                 self.device.destroy_pipeline(self.glyph_pipeline, None);
                 self.device.destroy_pipeline(self.image_pipeline, None);
-                self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+                self.device
+                    .destroy_pipeline_layout(self.pipeline_layout, None);
                 self.device.destroy_render_pass(self.render_pass, None);
                 self.render_pass = render_pass;
                 self.pipeline_layout = layout;
@@ -1305,7 +1727,10 @@ impl VkRenderer {
 
     /// Waits for every submission in the frame ring, with a timeout.
     fn wait_all_in_flight(&self, timeout_ns: u64) -> Result<(), VkError> {
-        unsafe { self.device.wait_for_fences(&self.in_flight, true, timeout_ns)? };
+        unsafe {
+            self.device
+                .wait_for_fences(&self.in_flight, true, timeout_ns)?
+        };
         Ok(())
     }
 
@@ -1354,7 +1779,9 @@ impl VkRenderer {
         for old in retired {
             if let Some(pool) = self.image_descriptor_pool {
                 unsafe {
-                    let _ = self.device.free_descriptor_sets(pool, &[old.descriptor_set]);
+                    let _ = self
+                        .device
+                        .free_descriptor_sets(pool, &[old.descriptor_set]);
                 }
             }
             unsafe { self.destroy_kitty_image(old) };
@@ -1402,7 +1829,11 @@ impl VkRenderer {
         height: u32,
         rgba: &[u8],
     ) -> Result<(usize, AllocatedBuffer), VkError> {
-        if let Some(pos) = self.kitty_images.iter().position(|i| i.image_id == image_id) {
+        if let Some(pos) = self
+            .kitty_images
+            .iter()
+            .position(|i| i.image_id == image_id)
+        {
             let old = self.kitty_images.remove(pos);
             self.retire_kitty_image(old);
         } else if self.kitty_images.len() >= MAX_KITTY_IMAGES as usize {
@@ -1411,6 +1842,7 @@ impl VkRenderer {
         }
 
         let pool = self.ensure_image_descriptor_pool()?;
+        let mut init = KittyInit::new(&self.device);
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::R8G8B8A8_UNORM)
@@ -1427,6 +1859,7 @@ impl VkRenderer {
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let image = unsafe { self.device.create_image(&image_info, None)? };
+        init.image = Some(image);
         let req = unsafe { self.device.get_image_memory_requirements(image) };
         let mem_type = Self::find_memory_type(
             &self.instance,
@@ -1442,6 +1875,7 @@ impl VkRenderer {
                 None,
             )?
         };
+        init.memory = Some(memory);
         unsafe { self.device.bind_image_memory(image, memory, 0)? };
 
         let view = unsafe {
@@ -1460,6 +1894,7 @@ impl VkRenderer {
                 None,
             )?
         };
+        init.view = Some(view);
         let sampler = unsafe {
             self.device.create_sampler(
                 &vk::SamplerCreateInfo::default()
@@ -1471,6 +1906,7 @@ impl VkRenderer {
                 None,
             )?
         };
+        init.sampler = Some(sampler);
         let byte_len = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
@@ -1482,9 +1918,15 @@ impl VkRenderer {
             vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
+        init.staging = Some(staging);
         unsafe {
             let copy_len = rgba.len().min(byte_len);
-            core::ptr::copy_nonoverlapping(rgba.as_ptr(), staging.mapped, copy_len);
+            let mapped = init
+                .staging
+                .as_ref()
+                .expect("staging buffer created above")
+                .mapped;
+            core::ptr::copy_nonoverlapping(rgba.as_ptr(), mapped, copy_len);
         }
         let layouts = [self.descriptor_set_layout];
         let sets = unsafe {
@@ -1517,6 +1959,8 @@ impl VkRenderer {
             sampler,
             descriptor_set,
         });
+        let staging = init.staging.take().expect("staging buffer created above");
+        init.armed = false;
         Ok((self.kitty_images.len() - 1, staging))
     }
 
@@ -1534,8 +1978,7 @@ impl VkRenderer {
         let row_stride_bytes = (row_bytes + 3) & !3;
         let expected = (row_bytes * rh) as usize;
         let staging_bytes = (row_stride_bytes * rh) as usize;
-        if pixels.len() < expected
-            || staging_bytes > (atlas.size * atlas.size * atlas.bpp) as usize
+        if pixels.len() < expected || staging_bytes > (atlas.size * atlas.size * atlas.bpp) as usize
         {
             return Err(VkError::AtlasRegionTooLarge);
         }
@@ -1553,15 +1996,32 @@ impl VkRenderer {
             }
         }
         unsafe {
+            // Flush the whole mapped allocation: drivers may require the range to
+            // be aligned to the non-coherent atom size, and WHOLE_SIZE is always
+            // valid for a mapping that covers the entire allocation.
             device.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
                 .memory(staging.memory)
                 .offset(0)
-                .size(staging_bytes as u64)])?;
+                .size(vk::WHOLE_SIZE)])?;
         }
         let old_layout = if *initialized {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
         } else {
             vk::ImageLayout::UNDEFINED
+        };
+        // A re-upload transitions from SHADER_READ_ONLY_OPTIMAL: the barrier must
+        // wait for every fragment-shader read of the previous contents (src) before
+        // the transfer write (dst) overwrites them.
+        let (src_stage, src_access) = if *initialized {
+            (
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::SHADER_READ,
+            )
+        } else {
+            (
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::AccessFlags::empty(),
+            )
         };
         let range = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1575,11 +2035,12 @@ impl VkRenderer {
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .image(atlas.image)
             .subresource_range(range)
+            .src_access_mask(src_access)
             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
         unsafe {
             device.cmd_pipeline_barrier(
                 cb,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
+                src_stage,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -1667,9 +2128,7 @@ impl VkRenderer {
         atlas_rgba8: Option<AtlasUpdate<'_>>,
         images: &[KittyDrawQuad<'_>],
     ) -> Result<bool, VkError> {
-        if !self.dirty
-            || self.swapchain == vk::SwapchainKHR::null()
-            || self.framebuffers.is_empty()
+        if !self.dirty || self.swapchain == vk::SwapchainKHR::null() || self.framebuffers.is_empty()
         {
             return Ok(false);
         }
@@ -1787,7 +2246,9 @@ impl VkRenderer {
         let glyph_count = glyph_instances.len().min(remaining);
         let remaining_after_glyph = remaining - glyph_count;
         let color_glyph_count = color_glyph_instances.len().min(remaining_after_glyph);
-        let img_count = draw_sets.len().min(remaining_after_glyph - color_glyph_count);
+        let img_count = draw_sets
+            .len()
+            .min(remaining_after_glyph - color_glyph_count);
         let glyph_offset_bytes = frame_offset_bytes + bg_count * instance_stride;
         let color_glyph_offset_bytes = glyph_offset_bytes + glyph_count * instance_stride;
         let img_offset_bytes = color_glyph_offset_bytes + color_glyph_count * instance_stride;
@@ -1838,8 +2299,10 @@ impl VkRenderer {
             }
 
             if img_count > 0 {
-                let img_instances: Vec<CellInstance> =
-                    draw_sets[..img_count].iter().map(|(inst, _)| *inst).collect();
+                let img_instances: Vec<CellInstance> = draw_sets[..img_count]
+                    .iter()
+                    .map(|(inst, _)| *inst)
+                    .collect();
                 let dst = self.instance_buffer.mapped.add(img_offset_bytes);
                 let src_bytes = bytemuck::cast_slice(&img_instances);
                 core::ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst, src_bytes.len());
@@ -1848,13 +2311,15 @@ impl VkRenderer {
             // The HarmonyOS emulator's Vulkan wrapper advertises HOST_COHERENT but
             // does not actually make host writes visible; flush explicitly (a no-op
             // on truly coherent memory).
-            self.device.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
-                .memory(self.instance_buffer.memory)
-                .offset(0)
-                .size(vk::WHOLE_SIZE)])?;
+            self.device
+                .flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
+                    .memory(self.instance_buffer.memory)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)])?;
 
             let cb = self.command_buffers[idx];
-            self.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
+            self.device
+                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
             self.device.begin_command_buffer(
                 cb,
                 &vk::CommandBufferBeginInfo::default()
@@ -1988,8 +2453,11 @@ impl VkRenderer {
                 let bufs = [self.instance_buffer.buffer];
                 let offsets = [frame_offset_bytes as u64];
                 self.device.cmd_bind_vertex_buffers(cb, 0, &bufs, &offsets);
-                self.device
-                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.bg_pipeline);
+                self.device.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.bg_pipeline,
+                );
                 self.device.cmd_draw(cb, 6, bg_count as u32, 0, 0);
             }
 
@@ -1997,8 +2465,11 @@ impl VkRenderer {
                 let bufs = [self.instance_buffer.buffer];
                 let offsets = [glyph_offset_bytes as u64];
                 self.device.cmd_bind_vertex_buffers(cb, 0, &bufs, &offsets);
-                self.device
-                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.glyph_pipeline);
+                self.device.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.glyph_pipeline,
+                );
                 self.device.cmd_bind_descriptor_sets(
                     cb,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -2014,8 +2485,11 @@ impl VkRenderer {
                 let bufs = [self.instance_buffer.buffer];
                 let offsets = [color_glyph_offset_bytes as u64];
                 self.device.cmd_bind_vertex_buffers(cb, 0, &bufs, &offsets);
-                self.device
-                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.image_pipeline);
+                self.device.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.image_pipeline,
+                );
                 self.device.cmd_bind_descriptor_sets(
                     cb,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -2031,8 +2505,11 @@ impl VkRenderer {
                 let bufs = [self.instance_buffer.buffer];
                 let offsets = [img_offset_bytes as u64];
                 self.device.cmd_bind_vertex_buffers(cb, 0, &bufs, &offsets);
-                self.device
-                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.image_pipeline);
+                self.device.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.image_pipeline,
+                );
                 for (i, &(_, dset)) in draw_sets[..img_count].iter().enumerate() {
                     self.device.cmd_bind_descriptor_sets(
                         cb,
@@ -2128,7 +2605,8 @@ impl Drop for VkRenderer {
             self.device.destroy_pipeline(self.bg_pipeline, None);
             self.device.destroy_pipeline(self.glyph_pipeline, None);
             self.device.destroy_pipeline(self.image_pipeline, None);
-            self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device
+                .destroy_pipeline_layout(self.pipeline_layout, None);
             for slot in &mut self.frame_staging {
                 for buf in slot.drain(..) {
                     Self::destroy_buffer_with(&self.device, buf);
@@ -2145,12 +2623,15 @@ impl Drop for VkRenderer {
             if let Some(pool) = self.image_descriptor_pool.take() {
                 self.device.destroy_descriptor_pool(pool, None);
             }
-            self.device.destroy_descriptor_pool(self.descriptor_pool, None);
-            self.device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            self.device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             self.device.destroy_command_pool(self.command_pool, None);
 
             self.device.unmap_memory(self.instance_buffer.memory);
-            self.device.destroy_buffer(self.instance_buffer.buffer, None);
+            self.device
+                .destroy_buffer(self.instance_buffer.buffer, None);
             self.device.free_memory(self.instance_buffer.memory, None);
 
             for buf in &self.atlas.staging {
@@ -2175,7 +2656,8 @@ impl Drop for VkRenderer {
 
             self.device.destroy_render_pass(self.render_pass, None);
             if self.swapchain != vk::SwapchainKHR::null() {
-                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+                self.swapchain_loader
+                    .destroy_swapchain(self.swapchain, None);
             }
             self.device.destroy_device(None);
             self.surface_loader.destroy_surface(self.surface, None);
@@ -2250,13 +2732,19 @@ mod tests {
     #[test]
     fn empty_surface_format_list_is_an_error_not_a_panic() {
         let err = VkRenderer::pick_surface_format(&[]).unwrap_err();
-        assert!(matches!(err, VkError::Vk(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)));
+        assert!(matches!(
+            err,
+            VkError::Vk(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)
+        ));
     }
 
     #[test]
     fn srgb_surface_format_is_preferred() {
         let formats = [
-            surface_format(vk::Format::B8G8R8A8_UNORM, vk::ColorSpaceKHR::SRGB_NONLINEAR),
+            surface_format(
+                vk::Format::B8G8R8A8_UNORM,
+                vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            ),
             surface_format(vk::Format::R8G8B8A8_SRGB, vk::ColorSpaceKHR::SRGB_NONLINEAR),
         ];
         let (format, color_space) = VkRenderer::pick_surface_format(&formats).unwrap();
@@ -2267,8 +2755,14 @@ mod tests {
     #[test]
     fn non_srgb_surface_format_is_used_as_fallback() {
         let formats = [
-            surface_format(vk::Format::B8G8R8A8_UNORM, vk::ColorSpaceKHR::SRGB_NONLINEAR),
-            surface_format(vk::Format::R8G8B8A8_UNORM, vk::ColorSpaceKHR::SRGB_NONLINEAR),
+            surface_format(
+                vk::Format::B8G8R8A8_UNORM,
+                vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            ),
+            surface_format(
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            ),
         ];
         let (format, _) = VkRenderer::pick_surface_format(&formats).unwrap();
         assert_eq!(format, vk::Format::B8G8R8A8_UNORM);

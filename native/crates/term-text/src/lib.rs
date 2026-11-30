@@ -13,9 +13,8 @@ use thiserror::Error;
 /// Default HarmonyOS system fonts directory (used ONLY as CJK / Emoji fallback).
 pub const OHOS_SYSTEM_FONTS_DIR: &str = "/system/fonts";
 
-/// Bundled primary monospace font (`JetBrainsMono-Regular.ttf` in `rawfile/fonts/`).
-pub const BUNDLED_MONO_FONT: &[u8] =
-    include_bytes!("../../../../entry/src/main/resources/rawfile/fonts/JetBrainsMono-Regular.ttf");
+/// Bundled primary monospace font (`JetBrainsMono-Regular.ttf` next to this crate).
+pub const BUNDLED_MONO_FONT: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
 
 const RGBA8_ATLAS_SIZE: u32 = 1024;
 
@@ -93,7 +92,10 @@ impl ShelfPacker {
         let pw = w + 1;
         let ph = h + 1;
         if pw > self.width || ph > self.height {
-            return Err(TextError::AtlasFull { width: w, height: h });
+            return Err(TextError::AtlasFull {
+                width: w,
+                height: h,
+            });
         }
 
         if self.cursor_x + pw > self.width {
@@ -103,7 +105,10 @@ impl ShelfPacker {
         }
 
         if self.cursor_y + ph > self.height {
-            return Err(TextError::AtlasFull { width: w, height: h });
+            return Err(TextError::AtlasFull {
+                width: w,
+                height: h,
+            });
         }
 
         let x = self.cursor_x;
@@ -218,8 +223,6 @@ impl TextEngine {
         self.rgba8_atlas_size
     }
 
-
-
     pub fn loaded_face_count(&self) -> usize {
         self.font_system.db().faces().count()
     }
@@ -320,13 +323,8 @@ impl TextEngine {
                 }
             }
             self.rgba8_dirty = true;
-            self.rgba8_dirty_rect = Some(Self::union_dirty_rect(
-                self.rgba8_dirty_rect,
-                ax,
-                ay,
-                w,
-                h,
-            ));
+            self.rgba8_dirty_rect =
+                Some(Self::union_dirty_rect(self.rgba8_dirty_rect, ax, ay, w, h));
             return Some(CachedGlyph {
                 uv,
                 left,
@@ -438,11 +436,16 @@ impl TextEngine {
     }
 
     /// Returns the full `R8` atlas plus the dirty bounding box `(x, y, w, h)` since last upload.
+    ///
+    /// The internal rectangle is stored as an exclusive `(x0, y0, x1, y1)` bound so
+    /// accumulation is cheap; it is converted to `(x, y, w, h)` here to match the
+    /// `AtlasDirty` contract and the GPU upload path.
     pub fn dirty_atlas(&self) -> Option<AtlasDirty<'_>> {
         if self.r8_dirty {
-            let rect = self
-                .r8_dirty_rect
-                .unwrap_or((0, 0, self.atlas_size, self.atlas_size));
+            let (x0, y0, x1, y1) =
+                self.r8_dirty_rect
+                    .unwrap_or((0, 0, self.atlas_size, self.atlas_size));
+            let rect = (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
             Some((&self.r8_pixels, rect))
         } else {
             None
@@ -455,11 +458,17 @@ impl TextEngine {
     }
 
     /// Returns the full `RGBA8` color emoji atlas plus the dirty bounding box `(x, y, w, h)`.
+    ///
+    /// Same exclusive-bound to origin/size conversion as [`Self::dirty_atlas`].
     pub fn dirty_rgba8_atlas(&self) -> Option<AtlasDirty<'_>> {
         if self.rgba8_dirty {
-            let rect = self
-                .rgba8_dirty_rect
-                .unwrap_or((0, 0, self.rgba8_atlas_size, self.rgba8_atlas_size));
+            let (x0, y0, x1, y1) = self.rgba8_dirty_rect.unwrap_or((
+                0,
+                0,
+                self.rgba8_atlas_size,
+                self.rgba8_atlas_size,
+            ));
+            let rect = (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
             Some((&self.rgba8_pixels, rect))
         } else {
             None
@@ -503,7 +512,6 @@ pub fn snap_shaped_columns(
 mod tests {
     use super::*;
 
-
     fn columns_for(engine: &mut TextEngine, text: &str, start_col: usize) -> Vec<usize> {
         let glyphs = engine.shape_run(text, 32.0, false, false);
         let mut cols = Vec::new();
@@ -521,7 +529,11 @@ mod tests {
         // over cells 0..2. Anchoring to cluster start 2 places it over those cells
         // instead of letting it hang left of the run.
         let equals = columns_for(&mut engine, "===", 7);
-        assert_eq!(equals, [9], "=== cluster must anchor at the last source char");
+        assert_eq!(
+            equals,
+            [9],
+            "=== cluster must anchor at the last source char"
+        );
 
         // `->` is a 1-cell anchor inside a 2-cell ligature; `!==` anchors at its
         // last source char. No glyph may move left of the run start.
@@ -594,6 +606,32 @@ mod tests {
         for (a, b) in first.iter().zip(second.iter()) {
             assert_eq!(a.glyph.uv, b.glyph.uv);
         }
+    }
+
+    #[test]
+    fn dirty_atlas_reports_origin_and_size() {
+        let mut engine = TextEngine::new(None, 256);
+        assert!(engine.dirty_atlas().is_none());
+
+        engine.shape_run("Ag", 32.0, false, false);
+        let (_, (x, y, w, h)) = engine.dirty_atlas().expect("dirty atlas after shaping");
+        assert!(w > 0 && h > 0, "empty dirty rect {x},{y},{w},{h}");
+        // (x, y, w, h), never an exclusive x1/y1 bound: the GPU upload slices
+        // exactly `w * h` pixels starting at (x, y).
+        assert!(
+            x + w <= 256 && y + h <= 256,
+            "rect {x},{y},{w},{h} exceeds the atlas"
+        );
+
+        engine.mark_atlas_uploaded();
+        assert!(engine.dirty_atlas().is_none());
+
+        engine.reset_atlas();
+        assert_eq!(
+            engine.dirty_atlas().map(|(_, rect)| rect),
+            Some((0, 0, 256, 256)),
+            "a full-atlas reset covers the whole atlas"
+        );
     }
 
     #[test]
