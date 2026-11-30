@@ -1,5 +1,7 @@
 # StarShell — 鸿蒙 7.0 下一代原生 Vulkan 终端模拟器工程规格书（Agent-Ready Spec）
 
+> **基线声明**：本文件为早期 v0.1 初始工程规格基线，部分里程碑与运行时边界已被实现超越；当前实现与运行时边界以 [README.md](README.md) 与 [docs/ADR-001-linux-runtime.md](docs/ADR-001-linux-runtime.md) 为准。
+
 > **目标平台**：HarmonyOS 7.0（麒麟 9000S / 9010 / 9020 及以上 / Maleoon GPU / ARM64，原生支持 Vulkan 1.1）  
 > **设计原则**：极简高质量代码、零重复造轮子、全链路选用社区前沿高认可项目、Termux 级 Linux 生态兼容  
 > **适用对象**：可直接作为本地 Coding Agent 的 `ARCHITECTURE.md` / `SPEC.md` 上下文，按 Phase 逐步拆解实现与验收。

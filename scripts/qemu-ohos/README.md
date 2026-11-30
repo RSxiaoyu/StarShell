@@ -33,7 +33,7 @@ prebuilt library or `-SkipQemuStatic` to build a HAP without the fallback.
 | zlib | 1.3.1 | `9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23` |
 
 glib/libffi/pcre2/zlib are linked **statically** into the library, so the only
-`DT_NEEDED` entry is the OHOS system `libc.so`.  All three are built with
+`DT_NEEDED` entry is the OHOS system `libc.so`.  All four are built with
 `-fPIC` (`b_staticpic=true`), which meson requires when static archives are
 linked into a shared library.
 
