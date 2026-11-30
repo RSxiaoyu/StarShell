@@ -61,11 +61,7 @@ export default class EntryAbility extends UIAbility {
       const right = Math.ceil(uiContext.px2vp(Math.max(system.rightRect.width, cutout.rightRect.width)));
       const rt = this.runtimeState();
       rt.safeTop = top;
-      // While the soft keyboard animates, the system hides the navigation bar
-      // and briefly reports a zero bottom inset. The key-bar height must stay
-      // constant or the XComponent surface (and its swapchain) resizes on every
-      // toggle, so the inset only ever grows.
-      rt.safeBottom = Math.max(rt.safeBottom, bottom);
+      rt.safeBottom = bottom;
       rt.safeLeft = left;
       rt.safeRight = right;
       hilog.info(DOMAIN, 'testTag', 'safe area top=%{public}d bottom=%{public}d left=%{public}d right=%{public}d',
@@ -90,10 +86,9 @@ export default class EntryAbility extends UIAbility {
       }
       windowStage.getMainWindow().then((win) => {
         this.mainWin = win;
-        // Keep the XComponent surface at a fixed size: the page insets the
-        // terminal grid and lifts the key bar by the reported keyboard height,
-        // so keyboard animations never recreate the swapchain.
-        win.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
+        // Single source of truth: the window and XComponent resize with the
+        // keyboard, so the grid always matches the visible terminal size.
+        win.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
         win.setWindowLayoutFullScreen(true);
         win.setWindowSystemBarProperties({
           statusBarColor: '#000000',
@@ -106,12 +101,8 @@ export default class EntryAbility extends UIAbility {
           this.applySafeArea(win);
         };
         this.keyboardHeightCallback = (height: number) => {
-          const visible = height > 0;
           const rt = this.runtimeState();
-          if (rt.keyboardVisible !== visible) {
-            rt.keyboardVisible = visible;
-          }
-          rt.keyboardHeightPx = height;
+          rt.keyboardVisible = height > 0;
         };
         win.on('avoidAreaChange', this.avoidAreaCallback);
         win.on('keyboardHeightChange', this.keyboardHeightCallback);

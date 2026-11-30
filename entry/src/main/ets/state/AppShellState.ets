@@ -17,10 +17,6 @@ export class RuntimeShellState {
   @Trace safeLeft: number = 0;
   @Trace safeRight: number = 0;
   @Trace keyboardVisible: boolean = false;
-  /** Soft keyboard height in surface px; the terminal grid insets by it. */
-  @Trace keyboardHeightPx: number = 0;
-  /** Soft keyboard height in vp; the key bar rides above the keyboard. */
-  @Trace keyboardHeightVp: number = 0;
   @Trace rootfsStaged: boolean = false;
   /** Non-empty when the bundled rootfs asset is missing or extraction failed; surfaced as a toast. */
   @Trace rootfsError: string = '';

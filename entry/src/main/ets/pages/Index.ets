@@ -19,6 +19,7 @@ struct Index {
   @Local ctrlActive: boolean = false;
   @Local altActive: boolean = false;
   @Local selecting: boolean = false;
+  @Local fnActive: boolean = false;
   @Local imeBuffer: string = IME_SENTINEL;
   @Local showSettings: boolean = false;
   @Local useSentinel: boolean = false;
@@ -396,28 +397,6 @@ struct Index {
     }
   }
 
-  @Monitor('runtime.keyboardHeightPx')
-  onKeyboardHeightChanged(): void {
-    const targetPx = this.runtime.keyboardHeightPx;
-    // The platform reports only the target height: the native render loop eases
-    // the terminal grid (fast-out/slow-in), while ArkUI animates the key bar
-    // with the same curve. No per-frame sampling on the ArkTS side.
-    try {
-      termBridge.setKeyboardInset(targetPx);
-    } catch (err) {
-      // Inset updates are best effort.
-    }
-    this.runtime.keyboardHeightVp = this.toVp(targetPx);
-  }
-
-  private toVp(px: number): number {
-    try {
-      return this.getUIContext().px2vp(px);
-    } catch (err) {
-      return px / 3.5;
-    }
-  }
-
   @Monitor('runtime.rootfsStaged')
   onRootfsStaged(): void {
     if (this.runtime.rootfsStaged) {
@@ -714,6 +693,7 @@ struct Index {
     switch (keyId) {
       case 'ctrl': this.ctrlActive = !this.ctrlActive; break;
       case 'alt': this.altActive = !this.altActive; break;
+      case 'fn': this.fnActive = !this.fnActive; break;
       case 'esc': dispatchKey(KeyCode.KEYCODE_ESCAPE); break;
       case 'tab': dispatchKey(KeyCode.KEYCODE_TAB); break;
       case 'left': dispatchKey(KeyCode.KEYCODE_DPAD_LEFT); break;
@@ -912,6 +892,29 @@ struct Index {
   build() {
     Stack() {
       Column() {
+      Row() {
+        Column() {
+          SessionStripBuilder(this.sessionState, {
+            onSwitch: (tabId: number) => this.switchSession(tabId),
+            onClose: (tabId: number) => this.closeSession(tabId),
+            onCreate: () => this.createSession()
+          })
+        }
+        .layoutWeight(1)
+
+        SymbolGlyph($r('sys.symbol.gearshape'))
+          .width(30)
+          .height(30)
+          .fontSize(20)
+          .fontColor(['#D8DEE9'])
+          .focusable(false)
+          .onClick(() => {
+            this.showSettings = true;
+          })
+      }
+      .width('100%')
+      .padding({ left: 6, right: 6 })
+
       Stack({ alignContent: Alignment.TopStart }) {
         XComponent({
           id: 'starshell_surface',
@@ -1109,35 +1112,16 @@ struct Index {
       }
       .layoutWeight(1)
       .width('100%')
+      .clip(true)
 
-      // The window keeps its size with the soft keyboard; the strip and key bar
-      // ride above it while the grid insets by keyboardHeightPx.
-      Column() {
-        SessionStripBuilder(this.sessionState, {
-          onSwitch: (tabId: number) => this.switchSession(tabId),
-          onClose: (tabId: number) => this.closeSession(tabId),
-          onCreate: () => this.createSession()
-        })
-
-        ExtraKeysBar({
-          ctrlActive: this.ctrlActive,
-          altActive: this.altActive,
-          keyboardVisible: this.runtime.keyboardVisible,
-          safeBottom: this.runtime.safeBottom,
-          onKeyTap: (keyId: string) => this.onKeyTap(keyId),
-          onPaste: () => this.pasteClipboard(),
-          onPasteError: (msg: string, err?: BusinessError) => {
-            if (err !== undefined) {
-              this.reportError(msg, err);
-            } else {
-              this.toast(msg);
-            }
-          }
-        })
-      }
-      .width('100%')
-      .translate({ y: -Math.max(0, this.runtime.keyboardHeightVp - this.runtime.safeBottom - 6) })
-      .animation({ duration: 250, curve: Curve.FastOutSlowIn })
+      ExtraKeysBar({
+        ctrlActive: this.ctrlActive,
+        altActive: this.altActive,
+        fnActive: this.fnActive,
+        keyboardVisible: this.runtime.keyboardVisible,
+        safeBottom: this.runtime.safeBottom,
+        onKeyTap: (keyId: string) => this.onKeyTap(keyId)
+      })
     }
     .width('100%')
     .height('100%')
