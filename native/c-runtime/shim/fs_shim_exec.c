@@ -113,17 +113,19 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
     char *p = line + 2;
     while (*p == ' ' || *p == '\t') p++;
     char *interp = p;
-    while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
-    char *rest = p;
-    int has_nl = (*rest == '\n');
-    *rest = '\0';
-    p = rest + 1;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+    /* Remember the delimiter before NUL-terminating the interpreter token.  We
+       may only step past it when it really is whitespace: a truncated line or a
+       bare "#!/bin/sh" ends on '\0' and advancing would read past the buffer. */
+    char delimiter = *p;
+    *p = '\0';
     char interp_arg[256] = {0};
-    if (!has_nl) {
+    if (delimiter == ' ' || delimiter == '\t') {
+        p++;
         while (*p == ' ' || *p == '\t') p++;
-        if (*p && *p != '\n') {
+        if (*p && *p != '\n' && *p != '\r') {
             char *arg_start = p;
-            while (*p && *p != '\n' && *p != ' ' && *p != '\t') p++;
+            while (*p && *p != '\n' && *p != '\r' && *p != ' ' && *p != '\t') p++;
             *p = '\0';
             snprintf(interp_arg, sizeof(interp_arg), "%s", arg_start);
         }

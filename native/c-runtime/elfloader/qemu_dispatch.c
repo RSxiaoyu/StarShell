@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
@@ -22,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../tty_state.h"
@@ -301,19 +303,51 @@ static unsigned long starshell_read_tp(void)
 int starshell_qemu_host_dispatch(const char *guest_path, int argc,
                                char *const argv[], char *const envp[]);
 
+/* One startup capability value per process.  Replaces the former compile-time
+   magic constant: the environment descriptor alone must not be enough to
+   forge a host ops pointer. */
+static uint64_t starshell_host_ops_new_cookie(void)
+{
+    uint64_t cookie = 0;
+
+    if (syscall(SYS_getrandom, &cookie, sizeof(cookie), 0) ==
+            (long)sizeof(cookie) && cookie != 0)
+        return cookie;
+    {
+        struct timespec ts;
+        uint64_t seed = 0;
+
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+            seed = (uint64_t)ts.tv_sec * 1000000007ULL ^ (uint64_t)ts.tv_nsec;
+        seed ^= ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&cookie;
+        seed += 0x9e3779b97f4a7c15ULL;
+        seed = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        seed = (seed ^ (seed >> 27)) * 0x94d049bb133111ebULL;
+        seed ^= seed >> 31;
+        return seed ? seed : 1;
+    }
+}
+
+static int g_host_ops_published;
+
 void starshell_host_ops_publish(void)
 {
     char value[64];
+    uint64_t cookie;
 
-    if (g_host_ops.magic == STARSHELL_HOST_OPS_MAGIC) return;
-    g_host_ops.magic = STARSHELL_HOST_OPS_MAGIC;
+    if (g_host_ops_published) return;
+    cookie = starshell_host_ops_new_cookie();
+    g_host_ops.magic = cookie;
     g_host_ops.musl_tp = starshell_read_tp();
     g_host_ops.run_static = starshell_host_run_static;
     g_host_ops.qemu_ops.exec_native = starshell_host_exec_native;
     g_host_ops.qemu_ops.log = starshell_log_cb;
     g_host_ops.qemu_ops.tty_ioctl = starshell_tty_ioctl;
-    snprintf(value, sizeof(value), "%p", (void *)&g_host_ops);
+    snprintf(value, sizeof(value), "%llx:%llx",
+             (unsigned long long)(uintptr_t)&g_host_ops,
+             (unsigned long long)cookie);
     setenv(STARSHELL_HOST_OPS_ENV, value, 1);
+    g_host_ops_published = 1;
 }
 
 int starshell_qemu_host_dispatch(const char *guest_path, int argc,
@@ -351,23 +385,48 @@ static void starshell_guest_program_path(const char *host_path, char *out,
     }
 }
 
+/* Startup snapshot: parse the musl-side descriptor once, validate the random
+   cookie and drop the variable so no guest program can see the host pointer.
+   The bridge must survive exec: starshell_rt_env_snapshot() captured the
+   variable first and starshell_env_merge() re-adds it for the next image. */
+static const starshell_host_ops *g_guest_host_ops;
+static int g_guest_host_ops_ready;
+
+const starshell_host_ops *starshell_host_ops_get(void)
+{
+    if (!g_guest_host_ops_ready) {
+        const char *published = getenv(STARSHELL_HOST_OPS_ENV);
+
+        if (published && *published) {
+            char *end = NULL;
+            unsigned long long ptr = strtoull(published, &end, 16);
+            uint64_t cookie = 0;
+
+            if (end && *end == ':')
+                cookie = strtoull(end + 1, NULL, 16);
+            if (ptr != 0 && cookie != 0) {
+                const starshell_host_ops *ops =
+                    (const starshell_host_ops *)(uintptr_t)ptr;
+                if (ops->magic == cookie && ops->run_static)
+                    g_guest_host_ops = ops;
+            }
+        }
+        unsetenv(STARSHELL_HOST_OPS_ENV);
+        g_guest_host_ops_ready = 1;
+    }
+    return g_guest_host_ops;
+}
+
 int starshell_qemu_guest_dispatch(const char *host_elf_path, int argc,
                                   char *const argv[], char *const envp[])
 {
-    const char *published = getenv(STARSHELL_HOST_OPS_ENV);
-    const starshell_host_ops *ops;
+    const starshell_host_ops *ops = starshell_host_ops_get();
     char guest_path[PATH_MAX];
 
     (void)argc;
-    if (!published || !*published) {
+    if (!ops) {
         starshell_diag_write("[starshell] pure static ELF: host bridge "
                              "unavailable (STARSHELL_HOST_OPS not set)");
-        return -ENOENT;
-    }
-    ops = (const starshell_host_ops *)(uintptr_t)strtoull(published, NULL, 0);
-    if (!ops || ops->magic != STARSHELL_HOST_OPS_MAGIC || !ops->run_static) {
-        starshell_diag_write("[starshell] pure static ELF: host bridge "
-                             "descriptor invalid");
         return -ENOENT;
     }
 #if !defined(__aarch64__)

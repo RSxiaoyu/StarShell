@@ -42,7 +42,11 @@ static int is_passthrough_prefix(const char *path) {
         "/proc", "/dev", "/sys", "/data", "/storage", "/mnt", "/system", "/vendor",
     };
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-        if (strncmp(path, prefixes[i], strlen(prefixes[i])) == 0) return 1;
+        size_t len = strlen(prefixes[i]);
+        /* Component boundary only: "/procfoo" is a guest path, not /proc. */
+        if (strncmp(path, prefixes[i], len) == 0 &&
+            (path[len] == '/' || path[len] == '\0'))
+            return 1;
     }
     return 0;
 }

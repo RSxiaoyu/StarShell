@@ -64,7 +64,11 @@ static void starshell_guest_env_init(void) {
         }
     }
     starshell_cache_env_flags();
+    /* Snapshot the env list first, then pin the musl-side host bridge once and
+       drop STARSHELL_HOST_OPS from the guest environment (the random cookie is
+       validated inside the getter). */
     starshell_rt_env_snapshot();
+    (void)starshell_host_ops_get();
 
     typedef void (*reg_hooks_fn)(const struct starshell_gate_hooks *);
     reg_hooks_fn reg = (reg_hooks_fn)dlsym(RTLD_DEFAULT, "__starshell_register_hooks");

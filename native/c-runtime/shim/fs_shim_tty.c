@@ -2,6 +2,7 @@
 
 #ifdef STARSHELL_GLIBC_EXEC
 #include <pthread.h>
+#include <stddef.h>
 #include <dirent.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -11,6 +12,60 @@
 #include <termios.h>
 
 #include "../tty_state.h"
+#include "../elfloader/qemu_host.h"
+
+/* Kernel ABI layout of struct termios (linux/termios.h, NCCS == 19): 36 bytes.
+   TCGETS/TCSETS* exchange exactly this layout with the kernel; glibc's public
+   struct termios is 60 bytes and must never be written through the kernel
+   pointer (the previous 24-byte stack/heap overflow).  Keep in sync with
+   starshell_tty_termios in native/c-runtime/elfloader/qemu_host.h and with
+   linux-user/starshell_host.h in the QEMU patch. */
+struct starshell_k_termios {
+    uint32_t c_iflag;
+    uint32_t c_oflag;
+    uint32_t c_cflag;
+    uint32_t c_lflag;
+    uint8_t c_line;
+    uint8_t c_cc[19];
+};
+
+_Static_assert(sizeof(struct starshell_k_termios) == 36,
+               "kernel termios ABI is 36 bytes");
+_Static_assert(sizeof(struct starshell_k_termios) ==
+                   sizeof(struct starshell_tty_termios),
+               "kernel termios layout must match qemu_host.h");
+_Static_assert(offsetof(struct starshell_k_termios, c_iflag) ==
+                   offsetof(struct starshell_tty_termios, c_iflag),
+               "kernel termios layout must match qemu_host.h");
+_Static_assert(offsetof(struct starshell_k_termios, c_cflag) ==
+                   offsetof(struct starshell_tty_termios, c_cflag),
+               "kernel termios layout must match qemu_host.h");
+_Static_assert(offsetof(struct starshell_k_termios, c_line) ==
+                   offsetof(struct starshell_tty_termios, c_line),
+               "kernel termios layout must match qemu_host.h");
+_Static_assert(NCCS >= 19, "glibc termios must expose the 19 kernel c_cc slots");
+
+static void k_termios_to_glibc(const struct starshell_k_termios *k,
+                               struct termios *g) {
+    memset(g, 0, sizeof(*g));
+    g->c_iflag = k->c_iflag;
+    g->c_oflag = k->c_oflag;
+    g->c_cflag = k->c_cflag;
+    g->c_lflag = k->c_lflag;
+    g->c_line = (cc_t)k->c_line;
+    for (size_t i = 0; i < 19; i++) g->c_cc[i] = k->c_cc[i];
+}
+
+static void glibc_to_k_termios(const struct termios *g,
+                               struct starshell_k_termios *k) {
+    memset(k, 0, sizeof(*k));
+    k->c_iflag = g->c_iflag;
+    k->c_oflag = g->c_oflag;
+    k->c_cflag = g->c_cflag;
+    k->c_lflag = g->c_lflag;
+    k->c_line = (uint8_t)g->c_line;
+    for (size_t i = 0; i < 19; i++) k->c_cc[i] = g->c_cc[i];
+}
 
 #ifndef TIOCGPTN
 #define TIOCGPTN 0x80045430UL
@@ -582,12 +637,23 @@ long starshell_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
         return 0;
     }
     if (req == 0x5401 /* TCGETS */ && arg) {
+        /* arg is the 36-byte kernel termios, not glibc's 60-byte struct. */
+        struct termios g;
+        struct starshell_k_termios k;
         *handled = 1;
-        return tcgetattr(fd, (struct termios *)arg) == 0 ? 0 : -errno;
+        if (tcgetattr(fd, &g) != 0) return -errno;
+        glibc_to_k_termios(&g, &k);
+        memcpy(arg, &k, sizeof(k));
+        return 0;
     }
-    if ((req == 0x5402 || req == 0x5403 || req == 0x5404) && arg) {
+    if ((req == 0x5402 /* TCSETS */ || req == 0x5403 /* TCSETSW */ ||
+         req == 0x5404 /* TCSETSF */) && arg) {
+        struct starshell_k_termios k;
+        struct termios g;
         *handled = 1;
-        return tcsetattr(fd, 0, (const struct termios *)arg) == 0 ? 0 : -errno;
+        memcpy(&k, arg, sizeof(k));
+        k_termios_to_glibc(&k, &g);
+        return tcsetattr(fd, 0, &g) == 0 ? 0 : -errno;
     }
     return 0;
 }

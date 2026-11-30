@@ -1791,7 +1791,7 @@ diff --git a/util/path.c b/util/path.c
          errno = ENAMETOOLONG;
          return false;
      }
-@@ -34,600 +66,753 @@
+@@ -34,600 +66,837 @@
      return true;
  }
  
@@ -1805,7 +1805,11 @@ diff --git a/util/path.c b/util/path.c
  }
  
 -void init_paths(const char* prefix)
-+static bool st_prefix(const char *path, const char *prefix)
++/* Collapse "//", "." and ".." components in an absolute guest path without
++ * ever crossing the root.  Passthrough classification must only see the
++ * normalized spelling: "/proc/../etc/passwd" would otherwise be treated as a
++ * passthrough (/proc) name and forwarded to the host filesystem. */
++static bool st_normalize_guest(const char *in, char *out, size_t cap)
  {
 -    /*
 -     * Always initialize the shared state, even when no rootfs prefix is
@@ -1815,15 +1819,16 @@ diff --git a/util/path.c b/util/path.c
 -     */
 -    hash = g_hash_table_new(g_str_hash, g_str_equal);
 -    qemu_mutex_init(&lock);
--
++    const char *p;
++    size_t o = 0;
+ 
 -    if (prefix[0] == '\0' || !strcmp(prefix, "/")) {
 -        base = NULL;
 -        return;
--    }
-+    size_t len = strlen(prefix);
-+    return strncmp(path, prefix, len) == 0;
-+}
- 
++    if (!in || in[0] != '/') {
++        return st_copy(out, cap, in ? in : "");
+     }
+-
 -    char* tmp_base;
 -    if (prefix[0] == '/') {
 -        tmp_base = g_strdup(prefix);
@@ -1832,20 +1837,66 @@ diff --git a/util/path.c b/util/path.c
 -        char* cwd = g_get_current_dir();
 -        tmp_base = g_build_filename(cwd, prefix, NULL);
 -        g_free(cwd);
--    }
++    if (cap < 2) {
++        errno = ENAMETOOLONG;
++        return false;
+     }
 -    char real[PATH_MAX];
 -    if (!realpath(tmp_base, real)) {
 -        pstrcpy(real, sizeof(real), tmp_base);
--    }
++    out[o++] = '/';
++    out[o] = '\0';
++    p = in;
++    while (*p) {
++        const char *start;
++        size_t len;
++
++        while (*p == '/') {
++            p++;
++        }
++        if (!*p) {
++            break;
++        }
++        start = p;
++        while (*p && *p != '/') {
++            p++;
++        }
++        len = (size_t)(p - start);
++        if (len == 1 && start[0] == '.') {
++            continue;
++        }
++        if (len == 2 && start[0] == '.' && start[1] == '.') {
++            while (o > 1 && out[o - 1] != '/') {
++                o--;
++            }
++            if (o > 1) {
++                o--;
++            }
++            out[o] = '\0';
++            continue;
++        }
++        if (o != 1) {
++            if (o + 1 >= cap) {
++                errno = ENAMETOOLONG;
++                return false;
++            }
++            out[o++] = '/';
++        }
++        if (o + len >= cap) {
++            errno = ENAMETOOLONG;
++            return false;
++        }
++        memcpy(out + o, start, len);
++        o += len;
++        out[o] = '\0';
+     }
 -    g_free(tmp_base);
 -    base = g_strdup(real);
-+bool starshell_active(void)
-+{
-+    return base != NULL;
++    return true;
  }
  
 -static bool skip_relocation(const char* name)
-+const char *starshell_sysroot(void)
++static bool st_prefix(const char *path, const char *prefix)
  {
 -    return strstr(name, "/proc/") == name
 -        || strcmp(name, "/proc") == 0
@@ -1855,11 +1906,12 @@ diff --git a/util/path.c b/util/path.c
 -        || strcmp(name, "/dev") == 0
 -        || strstr(name, "/dev/") == name
 -    ;
-+    return base;
++    size_t len = strlen(prefix);
++    return strncmp(path, prefix, len) == 0;
  }
  
 -const char* do_relocate_path(const char* guest, char* out)
-+static bool st_is_passthrough(const char *guest)
++bool starshell_active(void)
  {
 -    if (!guest) {
 -        out[0] = '\0';
@@ -1868,6 +1920,16 @@ diff --git a/util/path.c b/util/path.c
 -    if (!base) {
 -        //  no rootfs configured: identity mapping
 -        goto use_original;
++    return base != NULL;
++}
++
++const char *starshell_sysroot(void)
++{
++    return base;
++}
++
++static bool st_is_passthrough(const char *guest)
++{
 +    size_t i;
 +
 +    if (!guest || guest[0] != '/') {
@@ -2043,22 +2105,29 @@ diff --git a/util/path.c b/util/path.c
 -    while (*s == '/') s++;
 -    return s - s0;
 +    char folded[PATH_MAX];
++    char normalized[PATH_MAX];
 +    const char *use = guest;
 +    size_t i;
 +
 +    if (!base) {
 +        return st_copy(out, cap, guest) ? 0 : -ENAMETOOLONG;
 +    }
-+    if (st_is_passthrough(guest)) {
-+        return st_copy(out, cap, guest) ? 0 : -ENAMETOOLONG;
++    if (guest && guest[0] == '/') {
++        if (!st_normalize_guest(guest, normalized, sizeof(normalized))) {
++            return -ENAMETOOLONG;
++        }
++        use = normalized;
++    }
++    if (st_is_passthrough(use)) {
++        return st_copy(out, cap, use) ? 0 : -ENAMETOOLONG;
 +    }
 +    for (i = 0; i < ARRAY_SIZE(st_merged); i++) {
 +        size_t len = strlen(st_merged[i].from);
 +
-+        if (strncmp(guest, st_merged[i].from, len) == 0 &&
++        if (strncmp(use, st_merged[i].from, len) == 0 &&
 +            st_fold_applies(i)) {
 +            if (!st_copy(folded, sizeof(folded), st_merged[i].to) ||
-+                !st_append(folded, sizeof(folded), guest + len)) {
++                !st_append(folded, sizeof(folded), use + len)) {
 +                return -ENAMETOOLONG;
 +            }
 +            use = folded;
@@ -2169,20 +2238,12 @@ diff --git a/util/path.c b/util/path.c
 -            nup = 0;
 -            q = 0;
 -            output[q++] = '/';
--            p++;
--            /* Initial // is special. */
--            if (stack[p] == '/' && stack[p + 1] != '/')
--                output[q++] = '/';
--            continue;
--        }
 +    char remaining[PATH_MAX];
 +    char resolved[PATH_MAX];
 +    size_t rpos = 0;
 +    char *p;
 +    int hops = 0;
- 
--        char* z = str_chrnul(stack + p, '/');
--        l0 = l = z - (stack + p);
++
 +    resolved[0] = '\0';
 +    if (!st_copy(remaining, sizeof(remaining), host_abs)) {
 +        return -ENAMETOOLONG;
@@ -2195,10 +2256,12 @@ diff --git a/util/path.c b/util/path.c
 +        char scratch[PATH_MAX];
 +        size_t len, cpos, rest;
 +        bool is_last;
- 
--        if (!l && !check_dir) break;
++
 +        while (*p == '/') {
-+            p++;
+             p++;
+-            /* Initial // is special. */
+-            if (stack[p] == '/' && stack[p + 1] != '/')
+-                output[q++] = '/';
 +        }
 +        if (!*p) {
 +            break;
@@ -2210,14 +2273,67 @@ diff --git a/util/path.c b/util/path.c
 +        len = (size_t)(p - comp);
 +        rest = strlen(p);
 +        is_last = (rest == 0);
++
++        if (len == 1 && comp[0] == '.') {
++            continue;
++        }
++        if (len == 2 && comp[0] == '.' && comp[1] == '.') {
++            if (st_root_len && rpos == st_root_len && rpos > 0 &&
++                strncmp(resolved, st_root, st_root_len) == 0) {
++                continue;
++            }
++            while (rpos > 0 && resolved[rpos - 1] != '/') {
++                rpos--;
++            }
++            if (rpos > 0) {
++                rpos--;
++            }
++            resolved[rpos] = '\0';
+             continue;
+         }
+ 
+-        char* z = str_chrnul(stack + p, '/');
+-        l0 = l = z - (stack + p);
++        cpos = rpos;
++        if (!st_copy(cand, sizeof(cand), resolved) ||
++            (!(cpos == 1 && resolved[0] == '/') &&
++             !st_append(cand, sizeof(cand), "/"))) {
++            return -ENAMETOOLONG;
++        }
++        cpos = strlen(cand);
++        if (cpos + len >= sizeof(cand)) {
++            return -ENAMETOOLONG;
++        }
++        memcpy(cand + cpos, comp, len);
++        cand[cpos + len] = '\0';
++
++        if (is_last && !follow_last) {
++            if (!st_copy(scratch, sizeof(scratch), cand)) {
++                return -ENAMETOOLONG;
++            }
++            resolved[0] = '\0';
++            rpos = 0;
++            /* keep the parent and jump straight to the final component */
++            st_copy(resolved, sizeof(resolved), cand);
++            p += 0;
++            return st_copy(out, cap, resolved) ? 0 : -ENAMETOOLONG;
++        }
+ 
+-        if (!l && !check_dir) break;
++        if (starshell_host_is_sidecar(cand, target, sizeof(target))) {
++            char joined[PATH_MAX];
  
 -        /* Skip any . component but preserve check_dir status. */
 -        if (l == 1 && stack[p] == '.') {
 -            p += l;
-+        if (len == 1 && comp[0] == '.') {
-             continue;
-         }
--
+-            continue;
+-        }
++            if (++hops > ST_SYMLOOP_MAX) {
++                return -ELOOP;
++            }
++            if (target[0] == '/') {
++                char guest_mapped[PATH_MAX];
+ 
 -        /* Copy next component onto output at least temporarily, to
 -         * call readlink, but wait to advance output position until
 -         * determining it's not a link. */
@@ -2241,10 +2357,34 @@ diff --git a/util/path.c b/util/path.c
 -            if (q <= 3 * nup) {
 -                nup++;
 -                q += l;
-+        if (len == 2 && comp[0] == '.' && comp[1] == '.') {
-+            if (st_root_len && rpos == st_root_len && rpos > 0 &&
-+                strncmp(resolved, st_root, st_root_len) == 0) {
-                 continue;
+-                continue;
++                if (st_guest_to_host_raw(target, guest_mapped,
++                                         sizeof(guest_mapped)) != 0) {
++                    return -ENAMETOOLONG;
++                }
++                if (!st_copy(joined, sizeof(joined), guest_mapped) ||
++                    !st_append(joined, sizeof(joined), p)) {
++                    return -ENAMETOOLONG;
++                }
++                resolved[0] = '\0';
++                rpos = 0;
++            } else {
++                if (st_prefix(target, st_root) &&
++                    (target[st_root_len] == '/' ||
++                     target[st_root_len] == '\0')) {
++                    /* host-form target written by an earlier vroot layout */
++                    if (!st_copy(joined, sizeof(joined), target) ||
++                        !st_append(joined, sizeof(joined), p)) {
++                        return -ENAMETOOLONG;
++                    }
++                    resolved[0] = '\0';
++                    rpos = 0;
++                } else {
++                    if (!st_copy(joined, sizeof(joined), target) ||
++                        !st_append(joined, sizeof(joined), p)) {
++                        return -ENAMETOOLONG;
++                    }
++                }
              }
 -            /* When previous components are already known to be
 -             * directories, processing .. can skip readlink. */
@@ -2265,15 +2405,12 @@ diff --git a/util/path.c b/util/path.c
 -                while (q && output[q - 1] != '/') q--;
 -                if (q > 1 && (q > 2 || output[0] != '/')) q--;
 -                continue;
-+            while (rpos > 0 && resolved[rpos - 1] != '/') {
-+                rpos--;
++            if (!st_copy(remaining, sizeof(remaining), joined)) {
++                return -ENAMETOOLONG;
              }
 -            if (l0) q += l;
 -            check_dir = stack[p];
-+            if (rpos > 0) {
-+                rpos--;
-+            }
-+            resolved[rpos] = '\0';
++            p = remaining;
              continue;
          }
 -        if (++cnt == SYMLOOP_MAX) {
@@ -2310,87 +2447,6 @@ diff --git a/util/path.c b/util/path.c
 -        memmove(output + l, output + p, q - p + 1);
 -        memcpy(output, stack, l);
 -        q = l + q - p;
--    }
- 
--    if (resolved) return memcpy(resolved, output, q + 1);
--    else return strdup(output);
-+        cpos = rpos;
-+        if (!st_copy(cand, sizeof(cand), resolved) ||
-+            (!(cpos == 1 && resolved[0] == '/') &&
-+             !st_append(cand, sizeof(cand), "/"))) {
-+            return -ENAMETOOLONG;
-+        }
-+        cpos = strlen(cand);
-+        if (cpos + len >= sizeof(cand)) {
-+            return -ENAMETOOLONG;
-+        }
-+        memcpy(cand + cpos, comp, len);
-+        cand[cpos + len] = '\0';
-+
-+        if (is_last && !follow_last) {
-+            if (!st_copy(scratch, sizeof(scratch), cand)) {
-+                return -ENAMETOOLONG;
-+            }
-+            resolved[0] = '\0';
-+            rpos = 0;
-+            /* keep the parent and jump straight to the final component */
-+            st_copy(resolved, sizeof(resolved), cand);
-+            p += 0;
-+            return st_copy(out, cap, resolved) ? 0 : -ENAMETOOLONG;
-+        }
- 
--toolong:
--    errno = ENAMETOOLONG;
--    return 0;
--}
-+        if (starshell_host_is_sidecar(cand, target, sizeof(target))) {
-+            char joined[PATH_MAX];
- 
--static bool real_exists(const char* path)
--{
--    struct stat s;
--    if (lstat(path, &s) < 0) {
--        return false;
-+            if (++hops > ST_SYMLOOP_MAX) {
-+                return -ELOOP;
-+            }
-+            if (target[0] == '/') {
-+                char guest_mapped[PATH_MAX];
-+
-+                if (st_guest_to_host_raw(target, guest_mapped,
-+                                         sizeof(guest_mapped)) != 0) {
-+                    return -ENAMETOOLONG;
-+                }
-+                if (!st_copy(joined, sizeof(joined), guest_mapped) ||
-+                    !st_append(joined, sizeof(joined), p)) {
-+                    return -ENAMETOOLONG;
-+                }
-+                resolved[0] = '\0';
-+                rpos = 0;
-+            } else {
-+                if (st_prefix(target, st_root) &&
-+                    (target[st_root_len] == '/' ||
-+                     target[st_root_len] == '\0')) {
-+                    /* host-form target written by an earlier vroot layout */
-+                    if (!st_copy(joined, sizeof(joined), target) ||
-+                        !st_append(joined, sizeof(joined), p)) {
-+                        return -ENAMETOOLONG;
-+                    }
-+                    resolved[0] = '\0';
-+                    rpos = 0;
-+                } else {
-+                    if (!st_copy(joined, sizeof(joined), target) ||
-+                        !st_append(joined, sizeof(joined), p)) {
-+                        return -ENAMETOOLONG;
-+                    }
-+                }
-+            }
-+            if (!st_copy(remaining, sizeof(remaining), joined)) {
-+                return -ENAMETOOLONG;
-+            }
-+            p = remaining;
-+            continue;
-+        }
 +
 +        if (rpos + 1 + len >= sizeof(resolved)) {
 +            return -ENAMETOOLONG;
@@ -2403,91 +2459,76 @@ diff --git a/util/path.c b/util/path.c
 +    if (rpos == 0) {
 +        st_copy(resolved, sizeof(resolved), "/");
      }
--    return !S_ISLNK(s.st_mode);
 +    return st_copy(out, cap, resolved) ? 0 : -ENAMETOOLONG;
- }
++}
  
--char* relocate_path_at(int host_dirfd, const char* guest_path, char* out, bool follow_symlink)
+-    if (resolved) return memcpy(resolved, output, q + 1);
+-    else return strdup(output);
 +static int st_dirfd_guest(int host_dirfd, char *out, size_t cap)
- {
--    char host_full_path[PATH_MAX];
--    if (!convert_to_abs_path(host_dirfd, guest_path, host_full_path)) {
--        if (errno == ENAMETOOLONG) {
--            out[0] = '\0';
--            return NULL;
++{
 +    char host[PATH_MAX];
 +    char pfd[64];
 +    ssize_t n;
-+
+ 
+-toolong:
+-    errno = ENAMETOOLONG;
+-    return 0;
 +    if (host_dirfd == AT_FDCWD) {
 +        if (!getcwd(host, sizeof(host))) {
 +            return -errno;
-         }
--        if (!bounded_copy(out, PATH_MAX, guest_path)) {
--            out[0] = '\0';
--            return NULL;
++        }
 +    } else {
 +        snprintf(pfd, sizeof(pfd), "/proc/self/fd/%d", host_dirfd);
 +        n = readlink(pfd, host, sizeof(host) - 1);
 +        if (n <= 0) {
 +            return -EBADF;
-         }
--        return out;
++        }
 +        host[n] = '\0';
-     }
++    }
 +    return starshell_host_to_guest(host, out, cap);
-+}
+ }
  
--    if (follow_symlink
--        && !skip_relocation(guest_path)
--        && !real_exists(host_full_path)) {
--        char* res = readpath_with_relocation(host_full_path, out);
--        if (!res) {
--            if (errno == ENAMETOOLONG) {
--                out[0] = '\0';
--                return NULL;
--            }
--            if (!bounded_copy(out, PATH_MAX, host_full_path)) {
--                out[0] = '\0';
--                return NULL;
--            }
--        }
+-static bool real_exists(const char* path)
 +/* Absolute guest path (dirfd + relative tolerated). */
 +static int st_abs_guest(int host_dirfd, const char *guest_path,
 +                        char *out, size_t cap)
-+{
+ {
+-    struct stat s;
+-    if (lstat(path, &s) < 0) {
+-        return false;
 +    char dir[PATH_MAX];
 +
 +    if (guest_path[0] == '/') {
 +        return st_copy(out, cap, guest_path) ? 0 : -ENAMETOOLONG;
-     }
--    else {
--        if (!bounded_copy(out, PATH_MAX, host_full_path)) {
--            out[0] = '\0';
--            return NULL;
++    }
 +    if (st_dirfd_guest(host_dirfd, dir, sizeof(dir)) != 0) {
 +        return -EBADF;
 +    }
 +    if (strcmp(dir, "/") == 0) {
 +        if (!st_copy(out, cap, "/") || !st_append(out, cap, guest_path)) {
 +            return -ENAMETOOLONG;
-         }
++        }
 +        return 0;
-     }
++    }
 +    if (!st_copy(out, cap, dir) || !st_append(out, cap, "/") ||
 +        !st_append(out, cap, guest_path)) {
 +        return -ENAMETOOLONG;
-+    }
+     }
+-    return !S_ISLNK(s.st_mode);
 +    return 0;
-+}
-+
+ }
+ 
+-char* relocate_path_at(int host_dirfd, const char* guest_path, char* out, bool follow_symlink)
 +char *relocate_path_at(int host_dirfd, const char *guest_path, char *out,
 +                       bool follow_symlink)
-+{
+ {
+-    char host_full_path[PATH_MAX];
+-    if (!convert_to_abs_path(host_dirfd, guest_path, host_full_path)) {
+-        if (errno == ENAMETOOLONG) {
 +    char abs_guest[PATH_MAX];
 +    char host[PATH_MAX];
 +    int rc;
- 
++
 +    if (!guest_path) {
 +        out[0] = '\0';
 +        return NULL;
@@ -2505,9 +2546,43 @@ diff --git a/util/path.c b/util/path.c
 +        out[0] = '\0';
 +        return NULL;
 +    }
++    if (abs_guest[0] == '/') {
++        char normalized[PATH_MAX];
++
++        if (!st_normalize_guest(abs_guest, normalized, sizeof(normalized))) {
+             out[0] = '\0';
+             return NULL;
+         }
+-        if (!bounded_copy(out, PATH_MAX, guest_path)) {
++        if (!st_copy(abs_guest, sizeof(abs_guest), normalized)) {
+             out[0] = '\0';
+             return NULL;
+         }
+-        return out;
+     }
+-
+-    if (follow_symlink
+-        && !skip_relocation(guest_path)
+-        && !real_exists(host_full_path)) {
+-        char* res = readpath_with_relocation(host_full_path, out);
+-        if (!res) {
+-            if (errno == ENAMETOOLONG) {
+-                out[0] = '\0';
+-                return NULL;
+-            }
+-            if (!bounded_copy(out, PATH_MAX, host_full_path)) {
+-                out[0] = '\0';
+-                return NULL;
+-            }
+-        }
 +    if (st_is_passthrough(abs_guest)) {
 +        return st_copy(out, PATH_MAX, abs_guest) ? out : NULL;
-+    }
+     }
+-    else {
+-        if (!bounded_copy(out, PATH_MAX, host_full_path)) {
+-            out[0] = '\0';
+-            return NULL;
+-        }
 +    rc = st_guest_to_host_raw(abs_guest, host, sizeof(host));
 +    if (rc != 0) {
 +        out[0] = '\0';
@@ -2517,7 +2592,8 @@ diff --git a/util/path.c b/util/path.c
 +    if (rc != 0) {
 +        out[0] = '\0';
 +        return NULL;
-+    }
+     }
+-
      return out;
  }
  
@@ -2685,11 +2761,11 @@ diff --git a/util/path.c b/util/path.c
 +    }
 +    if (!starshell_host_is_sidecar(host, side, sizeof(side))) {
 +        return -1;
-     }
++    }
 +    if (!st_copy(side, sizeof(side), host) ||
 +        !st_append(side, sizeof(side), STARSHELL_SYM_SUFFIX)) {
 +        return -ENAMETOOLONG;
-+    }
+     }
 +    return unlink(side) == 0 ? 0 : -errno;
 +}
  
@@ -2766,11 +2842,11 @@ diff --git a/util/path.c b/util/path.c
 +                               size_t cap)
  {
 -    if (!path_env || !name || !out) return NULL;
--
--    char* paths = strdup(path_env);
--    if (!paths) return NULL;
 +    char host[PATH_MAX];
  
+-    char* paths = strdup(path_env);
+-    if (!paths) return NULL;
+-
 -    char reloc[PATH_MAX];
 -    const int r = access(relocate_path_at(dirfd, name, reloc, true), F_OK);
 -    if (r == 0) {

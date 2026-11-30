@@ -29,6 +29,9 @@
 
 #include <limits.h>
 #include <poll.h>
+#include <stdarg.h>
+
+extern char **environ;
 
 static char g_files_dir[PATH_MAX] = {0};
 static char g_sysroot_dir[PATH_MAX] = {0};
@@ -91,8 +94,9 @@ struct starshell_session {
 
 /* Guest runtimes (libuv in Node, JVM, ...) issue statx as a raw syscall, which
    bypasses the path-mapping shim. Return ENOSYS so they fall back to stat(),
-   which the shim does translate. */
-static void install_guest_seccomp(void) {
+   which the shim does translate.  Runs in the forked child: prctl only, no
+   getenv/stdio (the debug flag is decided in the parent). */
+static void install_guest_seccomp(int debug) {
     struct sock_filter filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_statx, 0, 1),
@@ -102,102 +106,109 @@ static void install_guest_seccomp(void) {
     struct sock_fprog prog = {.len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
                               .filter = filter};
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return;
-    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0 && getenv("STARSHELL_SECCOMP_DBG")) {
-        dprintf(STDERR_FILENO, "[procmgr] seccomp install failed: %d\n", errno);
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0 && debug) {
+        static const char msg[] = "[procmgr] seccomp install failed\r\n";
+        (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
     }
 }
 
-/* Shared child-process setup for every session backend: detach, wire stdio to
-   the SoftPTY socketpair and export the standard Guest environment. Every
-   exported path is Guest-absolute; the syscall gate translates it to the
-   staged sysroot. Host paths appear only in the internal STARSHELL_* variables
-   consumed by the guest-side shims as implementation detail. */
-static void session_child_setup(int master_fd, int event_fd, uint16_t cols, uint16_t rows,
-                                const char *ws_file, const char *sysroot_dir) {
-    setsid();
+#define CHILD_ENV_MAX_OVERRIDES 48
 
-    if (dup2(master_fd, STDIN_FILENO) < 0 ||
-        dup2(master_fd, STDOUT_FILENO) < 0 ||
-        dup2(master_fd, STDERR_FILENO) < 0) {
+/* Parent-only bounded formatting: returns -1 instead of truncating, so a
+   path that cannot fit aborts the spawn rather than producing a broken env. */
+static int build_text(char *out, size_t cap, const char *fmt, ...) {
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vsnprintf(out, cap, fmt, ap);
+    va_end(ap);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+/* Does one environ entry use the same key as an "KEY=VALUE" override? */
+static int env_entry_overridden(const char *entry, const char *const *overrides, int count) {
+    for (int i = 0; i < count; i++) {
+        const char *kv = overrides[i];
+        size_t key_len = 0;
+        while (kv[key_len] && kv[key_len] != '=') key_len++;
+        if (strncmp(entry, kv, key_len) == 0 && entry[key_len] == '=') return 1;
+    }
+    return 0;
+}
+
+/* Everything the forked child needs, computed in the parent.  After fork()
+   only async-signal-safe calls are allowed: another parent thread may hold the
+   malloc/stdio/locale locks, so the child must not setenv(), format strings,
+   allocate or use stdio. */
+struct starshell_child_launch {
+    int master_fd;
+    int close_a;
+    int close_b;
+    int close_c;
+    int global_mode;
+    int seccomp_debug;
+    int jit;
+    int argc;
+    char *const *argv;
+    char **envp;
+    const char *elf_path;
+    const char *guest_path;
+    const char *root_dir;
+};
+
+static void session_child_exec(const struct starshell_child_launch *launch) {
+    char *default_argv[2];
+
+    setsid();
+    if (dup2(launch->master_fd, STDIN_FILENO) < 0 ||
+        dup2(launch->master_fd, STDOUT_FILENO) < 0 ||
+        dup2(launch->master_fd, STDERR_FILENO) < 0) {
         _exit(120);
     }
-    if (master_fd > STDERR_FILENO) {
-        close(master_fd);
-    }
-    {
-        struct stat tty_st;
-        if (fstat(STDIN_FILENO, &tty_st) == 0) {
-            char tty_id[64];
-            snprintf(tty_id, sizeof(tty_id), "%llu:%llu",
-                     (unsigned long long)tty_st.st_dev,
-                     (unsigned long long)tty_st.st_ino);
-            setenv("STARSHELL_TTY_INODE", tty_id, 1);
-        }
-    }
+    if (launch->master_fd > STDERR_FILENO) close(launch->master_fd);
+    if (launch->close_a >= 0) close(launch->close_a);
+    if (launch->close_b >= 0) close(launch->close_b);
+    if (launch->close_c >= 0) close(launch->close_c);
 
     /* The Guest home is /root; chdir() needs its host-side location, which
-       stays internal to this process. Nothing is created per fork: the staged
-       rootfs layout is produced once, outside the process manager. */
-    char root_dir[PATH_MAX];
-    snprintf(root_dir, sizeof(root_dir), "%s/root", sysroot_dir);
-    if (chdir(root_dir) != 0) {
+       stays internal to this process. */
+    if (chdir(launch->root_dir) != 0) {
         (void)chdir("/");
-    }
-
-    setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", 1);
-    setenv("HOME", "/root", 1);
-    setenv("PWD", "/root", 1);
-    setenv("TMPDIR", "/tmp", 1);
-    setenv("TMUX_TMPDIR", "/tmp", 1);
-    setenv("SHELL", "/bin/bash", 1);
-    setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt", 1);
-    setenv("LANG", "C.UTF-8", 1);
-    /* HarmonyOS seals the raw rseq(2) syscall.  The patched dynamic glibc
-       returns ENOSYS through the gate, but a statically linked guest libc
-       issues rseq directly and would die with SIGSYS; disable it generically. */
-    setenv("GLIBC_TUNABLES", "glibc.pthread.rseq=0", 1);
-    setenv("TERM", "xterm-256color", 1);
-    setenv("COLORTERM", "truecolor", 1);
-    char cols_buf[16], rows_buf[16];
-    snprintf(cols_buf, sizeof(cols_buf), "%u", (unsigned)cols);
-    snprintf(rows_buf, sizeof(rows_buf), "%u", (unsigned)rows);
-    setenv("COLUMNS", cols_buf, 1);
-    setenv("LINES", rows_buf, 1);
-
-    /* Internal implementation variables: host paths and private side-channels,
-       consumed by the guest shims, never by guest programs. */
-    if (event_fd >= 0) {
-        int fd = event_fd;
-        if (fd <= STDERR_FILENO) {
-            fd = fcntl(event_fd, F_DUPFD, 10);
-        }
-        if (fd > STDERR_FILENO) {
-            (void)fcntl(fd, F_SETFD, 0); /* survives exec; shim read() polls it */
-            char ev_buf[16];
-            snprintf(ev_buf, sizeof(ev_buf), "%d", fd);
-            setenv("STARSHELL_TTY_EVENT_FD", ev_buf, 1);
-        }
-    }
-    setenv("STARSHELL_SYSROOT", sysroot_dir, 1);
-    setenv("STARSHELL_FAKE_ROOT", "1", 1);
-    /* Publish the musl-side host bridge (qemu static-ELF fallback) for the
-       guest-side glibc shim: it cannot dlopen the OHOS-built emulator library
-       itself, so it switches to this thread pointer and calls run_static(). */
-    starshell_host_ops_publish();
-    setenv("STARSHELL_WINSIZE_FILE", ws_file, 1);
-    {
-        char tty_file[PATH_MAX];
-        snprintf(tty_file, sizeof(tty_file), "%s.tty", ws_file);
-        setenv("STARSHELL_TTY_FILE", tty_file, 1);
     }
     /* The native path requests the sandbox JIT toggle once for the whole guest
        process tree so V8 and other JIT runtimes never race on mprotect(PROT_EXEC).
        Global QEMU (TCI) mode runs guest code in the interpreter and needs no
        executable mappings of its own. */
-    if (!starshell_qemu_global_mode()) {
-        syscall(SYS_prctl, 0x6a6974L, 0, 0, 0, 0);
+    if (launch->jit) syscall(SYS_prctl, 0x6a6974L, 0, 0, 0, 0);
+    install_guest_seccomp(launch->seccomp_debug);
+
+    /* elfloader and the host-side emulator helpers read the environment with
+       getenv(); install the parent-built environment by plain pointer swap
+       instead of setenv(). */
+    environ = launch->envp;
+
+    default_argv[0] = (char *)launch->elf_path;
+    default_argv[1] = NULL;
+    if (launch->global_mode) {
+        (void)starshell_qemu_global_dispatch(
+            launch->guest_path, launch->argc,
+            launch->argc > 0 ? launch->argv : (char *const *)default_argv,
+            launch->envp);
+        {
+            static const char msg[] = "starshell: qemu global dispatch failed\r\n";
+            (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        }
+        _exit(126);
     }
-    install_guest_seccomp();
+    (void)starshell_elf_load_and_exec(
+        launch->elf_path, launch->argc > 0 ? launch->argc : 1,
+        launch->argc > 0 ? launch->argv : (char *const *)default_argv,
+        launch->envp);
+    {
+        static const char msg[] = "starshell: elfloader failed\r\n";
+        (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    }
+    _exit(126);
 }
 
 /* Global QEMU mode: no jit/prctl-rwx available (or forced for testing).
@@ -285,7 +296,7 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
 
     /* Resolve the mode in the parent before fork(): the cache must not stay
        "unknown" in the parent, or every new tab repeats the capability probe. */
-    (void)starshell_qemu_global_mode();
+    int global_mode = starshell_qemu_global_mode();
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
@@ -308,67 +319,205 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         }
     }
 
-    pid_t pid = fork();
-    if (pid < 0) {
+    /* ---- Parent-side preparation -----------------------------------------
+       Everything the child needs is formatted, allocated and published here.
+       After fork() the child may only issue async-signal-safe system calls:
+       another parent thread may hold the malloc/stdio/locale locks. */
+
+    const int seccomp_debug = getenv("STARSHELL_SECCOMP_DBG") != NULL;
+
+    /* SoftPTY identity: the child's stdin will be sv[1]. */
+    char tty_env[64] = {0};
+    {
+        struct stat tty_st;
+        if (fstat(sv[1], &tty_st) == 0) {
+            (void)build_text(tty_env, sizeof(tty_env),
+                             "STARSHELL_TTY_INODE=%llu:%llu",
+                             (unsigned long long)tty_st.st_dev,
+                             (unsigned long long)tty_st.st_ino);
+        }
+    }
+
+    /* VEOF side channel: it must survive exec (shim read() polls it). */
+    int child_event_fd = -1;
+    int child_drop_ev1 = -1;
+    char event_env[32] = {0};
+    if (ev[1] > STDERR_FILENO) {
+        child_event_fd = ev[1];
+    } else {
+        child_event_fd = fcntl(ev[1], F_DUPFD, 10);
+        child_drop_ev1 = ev[1];
+        if (child_event_fd <= STDERR_FILENO) child_event_fd = -1;
+    }
+    if (child_event_fd > STDERR_FILENO) {
+        (void)fcntl(child_event_fd, F_SETFD, 0);
+        (void)build_text(event_env, sizeof(event_env),
+                         "STARSHELL_TTY_EVENT_FD=%d", child_event_fd);
+    }
+
+    /* Publish the musl-side host bridge now: the descriptor carries a random
+       startup cookie and must exist before the environment array is built. */
+    starshell_host_ops_publish();
+
+    char root_dir[PATH_MAX + 16];
+    char guest_path[PATH_MAX];
+    char sysroot_env[PATH_MAX + 32];
+    char winsize_env[PATH_MAX + 48];
+    char tty_file_env[PATH_MAX + 64];
+    char cols_env[32];
+    char rows_env[32];
+    char glibc_dir[PATH_MAX];
+    char glibc_env[PATH_MAX + 32];
+    char ld_path[PATH_MAX * 4];
+    char ld_path_env[PATH_MAX * 4 + 32];
+    char ld_preload[PATH_MAX];
+    char ld_preload_env[PATH_MAX + 32];
+    int prep_ok = 1;
+    size_t root_len = strlen(sysroot_dir);
+
+    if (build_text(root_dir, sizeof(root_dir), "%s/root", sysroot_dir) != 0 ||
+        build_text(sysroot_env, sizeof(sysroot_env),
+                   "STARSHELL_SYSROOT=%s", sysroot_dir) != 0 ||
+        build_text(winsize_env, sizeof(winsize_env),
+                   "STARSHELL_WINSIZE_FILE=%s", ws_file) != 0 ||
+        build_text(tty_file_env, sizeof(tty_file_env),
+                   "STARSHELL_TTY_FILE=%s.tty", ws_file) != 0 ||
+        build_text(cols_env, sizeof(cols_env), "COLUMNS=%u", (unsigned)cols) != 0 ||
+        build_text(rows_env, sizeof(rows_env), "LINES=%u", (unsigned)rows) != 0) {
+        prep_ok = 0;
+    }
+    if (strncmp(elf_path, sysroot_dir, root_len) == 0 && elf_path[root_len] == '/') {
+        if (build_text(guest_path, sizeof(guest_path), "%s", elf_path + root_len) != 0)
+            prep_ok = 0;
+    } else if (build_text(guest_path, sizeof(guest_path), "%s", elf_path) != 0) {
+        prep_ok = 0;
+    }
+    if (!global_mode) {
+        if (build_text(glibc_dir, sizeof(glibc_dir), "%s/glibc-ohos", files_dir) != 0 ||
+            build_text(glibc_env, sizeof(glibc_env),
+                       "STARSHELL_GLIBC_DIR=%s", glibc_dir) != 0 ||
+            build_text(ld_path, sizeof(ld_path),
+                       "%s:%s/lib:%s/lib64:%s/lib/aarch64-linux-gnu:%s/lib/x86_64-linux-gnu:"
+                       "%s/usr/lib:%s/usr/lib/aarch64-linux-gnu:%s/usr/lib/x86_64-linux-gnu",
+                       glibc_dir, sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir,
+                       sysroot_dir, sysroot_dir, sysroot_dir) != 0 ||
+            build_text(ld_path_env, sizeof(ld_path_env),
+                       "LD_LIBRARY_PATH=%s", ld_path) != 0 ||
+            build_text(ld_preload, sizeof(ld_preload),
+                       "%s/libfs_shim_glibc.so", glibc_dir) != 0 ||
+            build_text(ld_preload_env, sizeof(ld_preload_env),
+                       "LD_PRELOAD=%s", ld_preload) != 0) {
+            prep_ok = 0;
+        }
+    }
+
+    const char *overrides[CHILD_ENV_MAX_OVERRIDES];
+    int nover = 0;
+    overrides[nover++] = "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    overrides[nover++] = "HOME=/root";
+    overrides[nover++] = "PWD=/root";
+    overrides[nover++] = "TMPDIR=/tmp";
+    overrides[nover++] = "TMUX_TMPDIR=/tmp";
+    overrides[nover++] = "SHELL=/bin/bash";
+    overrides[nover++] = "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt";
+    overrides[nover++] = "LANG=C.UTF-8";
+    /* HarmonyOS seals the raw rseq(2) syscall.  The patched dynamic glibc
+       returns ENOSYS through the gate, but a statically linked guest libc
+       issues rseq directly and would die with SIGSYS; disable it generically. */
+    overrides[nover++] = "GLIBC_TUNABLES=glibc.pthread.rseq=0";
+    overrides[nover++] = "TERM=xterm-256color";
+    overrides[nover++] = "COLORTERM=truecolor";
+    overrides[nover++] = cols_env;
+    overrides[nover++] = rows_env;
+    if (tty_env[0]) overrides[nover++] = tty_env;
+    if (event_env[0]) overrides[nover++] = event_env;
+    overrides[nover++] = sysroot_env;
+    overrides[nover++] = "STARSHELL_FAKE_ROOT=1";
+    overrides[nover++] = winsize_env;
+    overrides[nover++] = tty_file_env;
+    if (global_mode) {
+        /* No jit/prctl-rwx: run the whole guest under the TCI emulator.
+           No glibc-ohos / LD_PRELOAD injection -- Ubuntu's own ld.so and
+           libc run inside qemu, and execve images stay in-process. */
+        overrides[nover++] = "NODE_OPTIONS=--jitless";
+    } else {
+        overrides[nover++] = glibc_env;
+        overrides[nover++] = ld_path_env;
+        overrides[nover++] = ld_preload_env;
+    }
+    if (nover > CHILD_ENV_MAX_OVERRIDES) prep_ok = 0;
+
+    if (!prep_ok) {
         close(sv[0]);
         close(sv[1]);
         close(ev[0]);
         close(ev[1]);
+        if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
+            close(child_event_fd);
+        return NULL;
+    }
+
+    /* Build the complete child environment array in the parent. */
+    int nenv = 0;
+    for (char **e = environ; e && *e; e++) nenv++;
+    char **child_envp = (char **)malloc(((size_t)nenv + (size_t)nover + 1) *
+                                        sizeof(char *));
+    if (!child_envp) {
+        close(sv[0]);
+        close(sv[1]);
+        close(ev[0]);
+        close(ev[1]);
+        if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
+            close(child_event_fd);
+        return NULL;
+    }
+    {
+        int n = 0;
+        for (char **e = environ; e && *e; e++) {
+            if (env_entry_overridden(*e, overrides, nover)) continue;
+            child_envp[n++] = *e;
+        }
+        for (int i = 0; i < nover; i++) child_envp[n++] = (char *)overrides[i];
+        child_envp[n] = NULL;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(child_envp);
+        close(sv[0]);
+        close(sv[1]);
+        close(ev[0]);
+        close(ev[1]);
+        if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
+            close(child_event_fd);
         return NULL;
     }
 
     if (pid == 0) {
-        close(sv[0]);
-        close(ev[0]);
-        session_child_setup(sv[1], ev[1], cols, rows, ws_file, sysroot_dir);
-        if (starshell_qemu_global_mode()) {
-            /* No jit/prctl-rwx: run the whole guest under the TCI emulator.
-               No glibc-ohos / LD_PRELOAD injection -- Ubuntu's own ld.so and
-               libc run inside qemu, and execve images stay in-process. */
-            char guest_path[PATH_MAX];
-            size_t root_len = strlen(sysroot_dir);
-            if (strncmp(elf_path, sysroot_dir, root_len) == 0 &&
-                elf_path[root_len] == '/') {
-                snprintf(guest_path, sizeof(guest_path), "%s", elf_path + root_len);
-            } else {
-                snprintf(guest_path, sizeof(guest_path), "%s", elf_path);
-            }
-            setenv("NODE_OPTIONS", "--jitless", 1);
-            {
-                extern char **environ;
-                int rc = starshell_qemu_global_dispatch(
-                    guest_path, argc, (char *const *)argv, environ);
-                dprintf(STDERR_FILENO,
-                        "starshell: qemu global(%s) failed: rc=%d\r\n",
-                        guest_path, rc);
-            }
-            _exit(126);
-        }
-        /* Guest rootfs binaries load through the isolated patched glibc + fs shim. */
-        char glibc_dir[PATH_MAX];
-        char ld_path[PATH_MAX * 4];
-        char ld_preload[PATH_MAX];
-        snprintf(glibc_dir, sizeof(glibc_dir), "%s/glibc-ohos", files_dir);
-        setenv("STARSHELL_GLIBC_DIR", glibc_dir, 1);
-        snprintf(ld_path, sizeof(ld_path),
-                 "%s:%s/lib:%s/lib64:%s/lib/aarch64-linux-gnu:%s/lib/x86_64-linux-gnu:"
-                 "%s/usr/lib:%s/usr/lib/aarch64-linux-gnu:%s/usr/lib/x86_64-linux-gnu",
-                 glibc_dir, sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir,
-                 sysroot_dir, sysroot_dir, sysroot_dir);
-        setenv("LD_LIBRARY_PATH", ld_path, 1);
-        snprintf(ld_preload, sizeof(ld_preload), "%s/libfs_shim_glibc.so", glibc_dir);
-        setenv("LD_PRELOAD", ld_preload, 1);
-
-        extern char **environ;
-        char *default_argv[] = {(char *)elf_path, NULL};
-        int rc = starshell_elf_load_and_exec(
-            elf_path, argc > 0 ? argc : 1, argc > 0 ? (char *const *)argv : default_argv, environ);
-        dprintf(STDERR_FILENO, "starshell: elfloader(%s) failed: rc=%d\r\n", elf_path, rc);
+        struct starshell_child_launch launch = {
+            .master_fd = sv[1],
+            .close_a = sv[0] > STDERR_FILENO ? sv[0] : -1,
+            .close_b = ev[0] > STDERR_FILENO ? ev[0] : -1,
+            .close_c = child_drop_ev1 > STDERR_FILENO ? child_drop_ev1 : -1,
+            .global_mode = global_mode,
+            .seccomp_debug = seccomp_debug,
+            .jit = !global_mode,
+            .argc = argc,
+            .argv = (char *const *)argv,
+            .envp = child_envp,
+            .elf_path = elf_path,
+            .guest_path = guest_path,
+            .root_dir = root_dir,
+        };
+        session_child_exec(&launch);
         _exit(126);
     }
 
+    free(child_envp);
     close(sv[1]);
     close(ev[1]);
+    if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
+        close(child_event_fd);
     return session_parent_adopt(sv[0], ev[0], pid, cols, rows, ws_file);
 }
 

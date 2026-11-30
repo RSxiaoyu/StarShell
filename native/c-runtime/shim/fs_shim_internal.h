@@ -24,6 +24,8 @@ const char *starshell_remap_sys_path(const char *path, char *buf, size_t cap);
 void starshell_strip_guest_root(char *path);
 
 #ifdef STARSHELL_GLIBC_EXEC
+#include "../elfloader/qemu_host.h"
+
 struct starshell_gate_hooks {
     long (*execve_hook)(const char *path, char *const argv[], char *const envp[]);
     long (*tty_open_hook)(const char *guest_path, int flags, mode_t mode, int *handled);

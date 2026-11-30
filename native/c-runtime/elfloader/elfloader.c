@@ -603,6 +603,21 @@ static int dispatch_static_emulator(const char *elf_path, int argc,
     return qemu_rc;
 }
 
+/* Release every mapping created before the guest stack layout was rejected. */
+static int stack_layout_fail(char *path_copy, char **argv_copy, char **envp_copy,
+                             void *main_base, size_t main_span, void *ld_base,
+                             size_t ld_span, void *stack_mem, size_t stack_sz,
+                             void *guest_vec, size_t guest_vec_sz) {
+    if (guest_vec && guest_vec != MAP_FAILED) xunmap(guest_vec, guest_vec_sz);
+    if (stack_mem && stack_mem != MAP_FAILED) munmap(stack_mem, stack_sz);
+    if (ld_base && ld_span) munmap(ld_base, ld_span);
+    if (main_base && main_span) munmap(main_base, main_span);
+    free_str_mmap(path_copy);
+    free_strv(argv_copy);
+    free_strv(envp_copy);
+    return -E2BIG;
+}
+
 int starshell_elf_load_and_exec(const char *elf_path,
                                 int argc,
                                 char *const argv[],
@@ -793,19 +808,51 @@ int starshell_elf_load_and_exec(const char *elf_path,
        classic process-title trick) assume argv[0]..argv[n-1] occupy one writable
        span, which is not true when the pointers refer to the parent process. */
     size_t str_area = strlen(guest_execfn) + 1;
-    for (int i = 0; i < argc; i++) str_area += strlen(argv[i]) + 1;
+    int str_overflow = 0;
+    for (int i = 0; i < argc; i++) {
+        size_t len = strlen(argv[i]) + 1;
+        if (__builtin_add_overflow(str_area, len, &str_area)) str_overflow = 1;
+    }
     for (int i = 0; i < envc; i++) {
         const char *e = (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env : envp[i];
-        str_area += strlen(e) + 1;
+        size_t len = strlen(e) + 1;
+        if (__builtin_add_overflow(str_area, len, &str_area)) str_overflow = 1;
     }
-    if (!has_self_exe) str_area += strlen(self_exe_env) + 1;
+    if (!has_self_exe) {
+        size_t len = strlen(self_exe_env) + 1;
+        if (__builtin_add_overflow(str_area, len, &str_area)) str_overflow = 1;
+    }
+
+    /* Validate the complete stack footprint before moving sp: string area,
+       pointer slots, auxv and the 16 random bytes, with a 64 KiB red zone so
+       the guest can never start with a stack that immediately overflows. */
+    size_t ptr_slots = 0;
+    size_t stack_need = 0;
+    int need_overflow = str_overflow;
+    if (!need_overflow &&
+        (__builtin_add_overflow((size_t)argc, (size_t)out_envc, &ptr_slots) ||
+         __builtin_add_overflow(ptr_slots, 3, &ptr_slots) ||
+         __builtin_mul_overflow(ptr_slots, sizeof(uintptr_t), &stack_need) ||
+         __builtin_add_overflow(stack_need, sizeof(uintptr_t) * 34, &stack_need) ||
+         __builtin_add_overflow(stack_need, str_area, &stack_need) ||
+         __builtin_add_overflow(stack_need, sizeof(random_bytes), &stack_need)))
+      need_overflow = 1;
+    {
+        size_t stack_left = (size_t)((uintptr_t)sp - (uintptr_t)stack_mem);
+        if (need_overflow || stack_need > stack_left ||
+            stack_left - stack_need < 65536) {
+            return stack_layout_fail(path_copy, argv_copy, envp_copy,
+                                     main_base, main_span, ld_base, ld_span,
+                                     stack_mem, stack_sz, NULL, 0);
+        }
+    }
     sp -= str_area;
     char *str_cursor = (char *)sp;
-    uintptr_t *guest_argv = (uintptr_t *)xmap(sizeof(uintptr_t) * (size_t)(argc + out_envc + 2));
+    uintptr_t *guest_argv = (uintptr_t *)xmap(sizeof(uintptr_t) * (size_t)ptr_slots);
     if (guest_argv == MAP_FAILED) {
-        free_str_mmap(path_copy);
-        free_strv(argv_copy);
-        free_strv(envp_copy);
+        (void)stack_layout_fail(path_copy, argv_copy, envp_copy,
+                                main_base, main_span, ld_base, ld_span,
+                                stack_mem, stack_sz, NULL, 0);
         return -ENOMEM;
     }
     for (int i = 0; i < argc; i++) {
@@ -855,7 +902,8 @@ int starshell_elf_load_and_exec(const char *elf_path,
         AT_NULL,   0,
     };
 
-    size_t ptr_slots = 1 + (size_t)argc + 1 + (size_t)envc + 1;
+    /* The validation above reserved sizeof(uintptr_t) * 34 for this table. */
+    _Static_assert(sizeof(auxv) == sizeof(uintptr_t) * 34, "auxv size changed");
     sp = (sp - ptr_slots * sizeof(uintptr_t) - sizeof(auxv)) & ~15UL;
 
     uintptr_t *slot = (uintptr_t *)sp;
@@ -871,7 +919,7 @@ int starshell_elf_load_and_exec(const char *elf_path,
     memcpy((void *)slot, auxv, sizeof(auxv));
     /* The guest stack now owns every pointer; drop the temporary vector.
        Without this each successful exec leaked one anonymous page. */
-    xunmap(guest_argv, sizeof(uintptr_t) * (size_t)(argc + out_envc + 2));
+    xunmap(guest_argv, sizeof(uintptr_t) * (size_t)ptr_slots);
     for (int i = 0; envp && envp[i]; i++) {
         if (strncmp(envp[i], "STARSHELL_CRASH_DBG=", 20) == 0 && envp[i][20] != '0') {
             struct sigaction sa;
