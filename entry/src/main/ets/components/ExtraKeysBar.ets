@@ -146,7 +146,9 @@ export struct ExtraKeysBar {
       left: 6,
       right: 6,
       top: 2,
-      bottom: this.keyboardVisible ? 2 : 6 + this.safeBottom
+      // Constant bottom padding: the window keeps its size while the keyboard
+      // is up, so the bar's reserved height must not depend on visibility.
+      bottom: 6 + this.safeBottom
     })
     .backgroundColor('#000000')
     .onAreaChange((_oldValue: Area, newValue: Area) => {

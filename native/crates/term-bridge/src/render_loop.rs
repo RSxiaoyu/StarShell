@@ -190,6 +190,8 @@ pub struct AppState {
     /// PTY winsize update is waiting for `pty_resize_deadline`.
     pub pty_resize_dirty: bool,
     pub force_render: bool,
+    /// Soft keyboard height in surface px; the terminal grid never fills it.
+    pub keyboard_inset_px: u32,
     pub surface_gen: u64,
     /// False between XComponent surface destruction and the next creation; the render
     /// thread must not submit while the OHNativeWindow is gone.
@@ -213,7 +215,8 @@ impl AppState {
         self.cell_h_px = cell_h_px;
         self.baseline_y_px = baseline_y_px;
         let usable_w = (self.width as f32 - SIDE_PAD_PX * 2.0).max(self.cell_w_px);
-        let usable_h = (self.height as f32 - TOP_PAD_PX - 16.0).max(self.cell_h_px);
+        let usable_h = (self.height as f32 - TOP_PAD_PX - 16.0 - self.keyboard_inset_px as f32)
+            .max(self.cell_h_px);
         let cols = (usable_w / self.cell_w_px).floor().clamp(20.0, 240.0) as u16;
         let rows = (usable_h / self.cell_h_px).floor().clamp(8.0, 120.0) as u16;
         let defer_pty = self.pty_resize_dirty;
@@ -543,7 +546,18 @@ fn submit_frame(
         return Ok(false);
     }
     if allow_resize && renderer.extent() != frame.extent {
+        let started = Instant::now();
         renderer.resize(frame.extent.0, frame.extent.1)?;
+        let elapsed = started.elapsed().as_millis();
+        if elapsed >= 8 {
+            shell_log!(
+                LOG_INFO,
+                "swapchain resize {}x{} took {} ms",
+                frame.extent.0,
+                frame.extent.1,
+                elapsed
+            );
+        }
     }
     renderer.mark_dirty();
     let atlas = frame
@@ -714,7 +728,7 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
     let _flight_guard = RenderFlightGuard::enter();
     // Phase 1 (short STATE lock): pump I/O, timers, metrics request, renderer.
     let allow_resize;
-    let (mut renderer, captured_gen, more_pty, force, need_metrics, reset_atlas, grid) = {
+    let (mut renderer, captured_gen, more_pty, force, need_metrics, reset_atlas, grid, resize_pending) = {
         let Ok(mut guard) = STATE.lock() else {
             log_message(LOG_ERROR, "terminal state lock is unavailable");
             return false;
@@ -763,11 +777,32 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
             force = true;
         }
         allow_resize = !state.metrics_dirty && state.pending_resize_until.is_none();
+        let resize_pending = state.pending_resize_until.is_some();
         let captured_gen = state.surface_gen;
         let grid = (state.width, state.height, state.font_scale);
-        let renderer = if state.surface_valid { state.renderer.take() } else { None };
-        (renderer, captured_gen, more_pty, force, need_metrics, reset_atlas, grid)
+        // While the window (keyboard) resize is still animating, keep the last
+        // presented frame on screen instead of submitting frames for in-between
+        // surface sizes.  The settle iteration below resizes the swapchain once
+        // and draws the final frame.
+        let renderer = if state.surface_valid && !resize_pending {
+            state.renderer.take()
+        } else {
+            None
+        };
+        (renderer, captured_gen, more_pty, force, need_metrics, reset_atlas, grid, resize_pending)
     };
+
+    if resize_pending {
+        if let Ok(mut guard) = STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            state.force_render = true;
+            if reset_atlas {
+                state.reset_atlas_requested = true;
+            }
+        }
+        return true;
+    }
 
     if reset_atlas {
         engine.reset_atlas();

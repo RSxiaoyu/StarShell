@@ -17,6 +17,7 @@ export interface ImeClientCallbacks {
   onInsertText: (text: string) => void;
   onWrite: (data: string) => void;
   onFallbackToSentinel: () => void;
+  isKeyboardVisible: () => boolean;
   onPreviewChange: (preview: PreviewGeometry) => void;
   onError: (action: string, error: BusinessError) => void;
 }
@@ -27,6 +28,9 @@ export class ImeClient {
   private controller: inputMethod.InputMethodController = inputMethod.getController();
   private attached: boolean = false;
   private eventsBound: boolean = false;
+  // OHOS rejects overlapping attach/detach calls on the shared controller;
+  // serializing them keeps rapid keyboard toggles race-free.
+  private queue: Promise<void> = Promise.resolve();
   private previewBound: boolean = false;
   private previewText: string = '';
   private callbacks: ImeClientCallbacks;
@@ -58,7 +62,17 @@ export class ImeClient {
     return application ? ('\x1bO' + letter) : ('\x1b[' + letter);
   }
 
-  async show(showKeyboard: boolean): Promise<void> {
+  private enqueue(task: () => Promise<void>): Promise<void> {
+    const run = this.queue.then(task, task);
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  show(showKeyboard: boolean): Promise<void> {
+    return this.enqueue(() => this.attachAndShow(showKeyboard));
+  }
+
+  private async attachAndShow(showKeyboard: boolean): Promise<void> {
     let failure: BusinessError | undefined = undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -77,7 +91,7 @@ export class ImeClient {
           await this.controller.attachWithUIContext(this.callbacks.getUIContext(), config, options);
           this.attached = true;
           this.bindImeEvents();
-        } else if (showKeyboard) {
+        } else if (showKeyboard && !this.callbacks.isKeyboardVisible()) {
           await this.controller.showTextInput();
         }
         this.updateCursor();
@@ -86,7 +100,7 @@ export class ImeClient {
         failure = err as BusinessError;
         this.attached = false;
         this.eventsBound = false;
-        await this.detach();
+        await this.detachInternal();
       }
     }
     this.callbacks.onFallbackToSentinel();
@@ -95,7 +109,11 @@ export class ImeClient {
     }
   }
 
-  async detach(): Promise<void> {
+  detach(): Promise<void> {
+    return this.enqueue(() => this.detachInternal());
+  }
+
+  private async detachInternal(): Promise<void> {
     try {
       await this.controller.hideTextInput();
     } catch (err) {
@@ -111,7 +129,11 @@ export class ImeClient {
     this.previewBound = false;
   }
 
-  async hideKeyboard(): Promise<void> {
+  hideKeyboard(): Promise<void> {
+    return this.enqueue(() => this.hideKeyboardInternal());
+  }
+
+  private async hideKeyboardInternal(): Promise<void> {
     if (!this.attached) {
       return;
     }
@@ -120,11 +142,6 @@ export class ImeClient {
     } catch (err) {
       // Keyboard may already be hidden.
     }
-  }
-
-  invalidateAttachment(): void {
-    this.attached = false;
-    this.eventsBound = false;
   }
 
   updateCursor(): void {

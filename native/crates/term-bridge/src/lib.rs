@@ -658,6 +658,28 @@ pub fn set_window_active(active: bool) -> bool {
     true
 }
 
+/// Sets the soft keyboard height (surface px) that the terminal grid must keep
+/// clear. The key bar and keyboard overlay that area, so the grid rows shrink
+/// without resizing the XComponent surface.
+#[napi]
+pub fn set_keyboard_inset(inset_px: u32) -> bool {
+    let Ok(mut guard) = STATE.lock() else {
+        return false;
+    };
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    if state.keyboard_inset_px == inset_px {
+        return true;
+    }
+    state.keyboard_inset_px = inset_px;
+    state.recompute_grid();
+    shell_log!(LOG_INFO, "keyboard inset={inset_px}px");
+    drop(guard);
+    wake_render_thread();
+    true
+}
+
 /// Whether the active terminal enabled DECCKM (application cursor keys).
 #[napi]
 pub fn get_cursor_keys_mode() -> bool {
@@ -976,6 +998,7 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         cursor_visible: true,
         cursor_blink: true,
         window_active: true,
+        keyboard_inset_px: 0,
         cursor_style: 0,
         last_blink: Instant::now(),
         pending_resize_until: None,

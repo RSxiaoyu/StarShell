@@ -44,6 +44,7 @@ export declare function closeAllSessions(): number
 
 /** Tracks window focus (stops cursor blinking in the background). */
 export declare function setWindowActive(active: boolean): boolean
+export declare function setKeyboardInset(insetPx: number): boolean
 
 /** Whether the active terminal enabled DECCKM (application cursor keys). */
 export declare function getCursorKeysMode(): boolean

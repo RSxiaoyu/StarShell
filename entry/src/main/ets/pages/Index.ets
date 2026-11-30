@@ -39,6 +39,7 @@ struct Index {
   private panFlingTimer: number = -1;
   private startupCheckTimer: number = -1;
   private initOverlayTimer: number = -1;
+  private keyboardInsetTimer: number = -1;
   private cachedCellHeight: number = 45;
   private cachedDensity: number = 2.5;
   private boundWindow: window.Window | undefined = undefined;
@@ -64,6 +65,7 @@ struct Index {
         onFallbackToSentinel: () => {
           this.useSentinel = true;
         },
+        isKeyboardVisible: () => this.runtime.keyboardVisible,
         onPreviewChange: (preview: PreviewGeometry) => {
           this.previewText = preview.text;
           this.previewLeft = preview.left;
@@ -112,6 +114,10 @@ struct Index {
       clearTimeout(this.initOverlayTimer);
       this.initOverlayTimer = -1;
     }
+    if (this.keyboardInsetTimer !== -1) {
+      clearTimeout(this.keyboardInsetTimer);
+      this.keyboardInsetTimer = -1;
+    }
     if (this.boundWindow !== undefined && this.windowEventCallback !== undefined) {
       try {
         this.boundWindow.off('windowEvent', this.windowEventCallback);
@@ -136,6 +142,15 @@ struct Index {
 
   onPageHide(): void {
     this.imeClient?.hideKeyboard();
+  }
+
+  onBackPress(): boolean {
+    // With the keyboard up, Back hides it instead of leaving the app.
+    if (this.runtime.keyboardVisible) {
+      this.imeClient?.hideKeyboard();
+      return true;
+    }
+    return false;
   }
 
   private registerEventSink(): void {
@@ -371,11 +386,29 @@ struct Index {
   @Monitor('showSettings')
   onSettingsChanged(): void {
     if (this.showSettings) {
+      // Keep the input-method attachment alive while the sheet is open; the
+      // keyboard is hidden anyway, and re-attaching on every open/close pair
+      // churns the system input method service.
       this.imeClient?.hideKeyboard();
-      this.imeClient?.detach();
-    } else {
-      this.imeClient?.invalidateAttachment();
     }
+  }
+
+  @Monitor('runtime.keyboardHeightPx')
+  onKeyboardHeightChanged(): void {
+    // Reflow once the keyboard animation settles; during the animation the
+    // key bar follows the height, while the grid stays put to avoid a PTY
+    // resize per animation frame.
+    if (this.keyboardInsetTimer !== -1) {
+      clearTimeout(this.keyboardInsetTimer);
+    }
+    this.keyboardInsetTimer = setTimeout(() => {
+      this.keyboardInsetTimer = -1;
+      try {
+        termBridge.setKeyboardInset(this.runtime.keyboardHeightPx);
+      } catch (err) {
+        // Inset updates are best effort.
+      }
+    }, 120);
   }
 
   @Monitor('runtime.rootfsStaged')
@@ -1062,28 +1095,34 @@ struct Index {
       .layoutWeight(1)
       .width('100%')
 
-      SessionStripBuilder(this.sessionState, {
-        onSwitch: (tabId: number) => this.switchSession(tabId),
-        onClose: (tabId: number) => this.closeSession(tabId),
-        onCreate: () => this.createSession()
-      })
+      // The window keeps its size with the soft keyboard; the strip and key bar
+      // ride above it while the grid insets by keyboardHeightPx.
+      Column() {
+        SessionStripBuilder(this.sessionState, {
+          onSwitch: (tabId: number) => this.switchSession(tabId),
+          onClose: (tabId: number) => this.closeSession(tabId),
+          onCreate: () => this.createSession()
+        })
 
-      ExtraKeysBar({
-        ctrlActive: this.ctrlActive,
-        altActive: this.altActive,
-        fnActive: this.fnActive,
-        keyboardVisible: this.runtime.keyboardVisible,
-        safeBottom: this.runtime.safeBottom,
-        onKeyTap: (keyId: string) => this.onKeyTap(keyId),
-        onPaste: () => this.pasteClipboard(),
-        onPasteError: (msg: string, err?: BusinessError) => {
-          if (err !== undefined) {
-            this.reportError(msg, err);
-          } else {
-            this.toast(msg);
+        ExtraKeysBar({
+          ctrlActive: this.ctrlActive,
+          altActive: this.altActive,
+          fnActive: this.fnActive,
+          keyboardVisible: this.runtime.keyboardVisible,
+          safeBottom: this.runtime.safeBottom,
+          onKeyTap: (keyId: string) => this.onKeyTap(keyId),
+          onPaste: () => this.pasteClipboard(),
+          onPasteError: (msg: string, err?: BusinessError) => {
+            if (err !== undefined) {
+              this.reportError(msg, err);
+            } else {
+              this.toast(msg);
+            }
           }
-        }
-      })
+        })
+      }
+      .width('100%')
+      .translate({ y: -Math.max(0, this.runtime.keyboardHeightVp - this.runtime.safeBottom - 6) })
     }
     .width('100%')
     .height('100%')
