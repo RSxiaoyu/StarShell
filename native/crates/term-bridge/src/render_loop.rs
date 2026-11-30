@@ -192,6 +192,10 @@ pub struct AppState {
     pub force_render: bool,
     /// Soft keyboard height in surface px; the terminal grid never fills it.
     pub keyboard_inset_px: u32,
+    /// Native ease-out animation towards a new keyboard height.
+    pub keyboard_anim_start: Option<Instant>,
+    pub keyboard_anim_from_px: f32,
+    pub keyboard_anim_target_px: f32,
     pub surface_gen: u64,
     /// False between XComponent surface destruction and the next creation; the render
     /// thread must not submit while the OHNativeWindow is gone.
@@ -210,10 +214,58 @@ impl AppState {
 
     /// Applies font metrics measured by the render-thread TextEngine and reflows the
     /// active VT/PTY. Called under `STATE` from the render thread only.
+    /// Starts the native keyboard animation. The platform only reports the
+    /// final height, so the render loop eases the grid from the current inset
+    /// to the target over 250 ms (fast-out/slow-in) without any JS sampling.
+    pub fn start_keyboard_animation(&mut self, target_px: u32) {
+        let target = target_px as f32;
+        if (self.keyboard_inset_px as f32 - target).abs() < 0.5
+            && self.keyboard_anim_start.is_none()
+        {
+            return;
+        }
+        self.keyboard_anim_from_px = self.keyboard_inset_px as f32;
+        self.keyboard_anim_target_px = target;
+        self.keyboard_anim_start = Some(Instant::now());
+        self.pty_resize_dirty = true;
+        self.pty_resize_deadline = Some(Instant::now() + Duration::from_millis(430));
+        self.force_render = true;
+    }
+
+    /// Advances the keyboard animation by one render iteration. Returns true
+    /// while the animation is still running.
+    pub fn advance_keyboard_animation(&mut self, now: Instant) -> bool {
+        let Some(start) = self.keyboard_anim_start else {
+            return false;
+        };
+        let t = ((now.saturating_duration_since(start).as_millis() as f32) / 250.0).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let value =
+            self.keyboard_anim_from_px + (self.keyboard_anim_target_px - self.keyboard_anim_from_px) * eased;
+        self.apply_keyboard_inset(value.max(0.0).round() as u32);
+        if t >= 1.0 {
+            let target = self.keyboard_anim_target_px.max(0.0).round() as u32;
+            self.apply_keyboard_inset(target);
+            self.keyboard_anim_start = None;
+            shell_log!(
+                LOG_INFO,
+                "keyboard animation done from={} to={} in {} ms",
+                self.keyboard_anim_from_px.round() as u32,
+                target,
+                now.saturating_duration_since(start).as_millis()
+            );
+        }
+        true
+    }
+
+    pub fn keyboard_animating(&self) -> bool {
+        self.keyboard_anim_start.is_some()
+    }
+
     /// Applies a soft-keyboard height change to the local grid only. The view
     /// follows the keyboard animation, while the PTY winsize notification is
     /// deferred to one SIGWINCH after the animation settles.
-    pub fn apply_keyboard_inset(&mut self, inset_px: u32) {
+    fn apply_keyboard_inset(&mut self, inset_px: u32) {
         if self.keyboard_inset_px == inset_px {
             return;
         }
@@ -725,6 +777,9 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
         } else {
             -1
         };
+        if state.keyboard_animating() {
+            timeout = if timeout < 0 { 16 } else { timeout.min(16) };
+        }
         for deadline in [state.pending_resize_until, state.pty_resize_deadline]
             .into_iter()
             .flatten()
@@ -771,8 +826,9 @@ fn render_iteration(engine: &mut RenderEngine) -> bool {
                 let _ = driver.flush_pending();
             }
         }
-        let mut force = std::mem::take(&mut state.force_render);
         let now = Instant::now();
+        state.advance_keyboard_animation(now);
+        let mut force = std::mem::take(&mut state.force_render);
         if let Some(deadline) = state.pty_resize_deadline
             && now >= deadline
         {

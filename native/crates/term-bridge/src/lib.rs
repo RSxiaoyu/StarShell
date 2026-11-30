@@ -669,10 +669,8 @@ pub fn set_keyboard_inset(inset_px: u32) -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    if state.keyboard_inset_px != inset_px {
-        state.apply_keyboard_inset(inset_px);
-        shell_log!(LOG_INFO, "keyboard inset={inset_px}px");
-    }
+    state.start_keyboard_animation(inset_px);
+    shell_log!(LOG_INFO, "keyboard target={inset_px}px");
     drop(guard);
     wake_render_thread();
     true
@@ -997,6 +995,9 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         cursor_blink: true,
         window_active: true,
         keyboard_inset_px: 0,
+        keyboard_anim_start: None,
+        keyboard_anim_from_px: 0.0,
+        keyboard_anim_target_px: 0.0,
         cursor_style: 0,
         last_blink: Instant::now(),
         pending_resize_until: None,

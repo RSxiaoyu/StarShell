@@ -41,7 +41,6 @@ const FN_KEYS: KeyDef[] = [
 export struct ExtraKeysBar {
   @Param ctrlActive: boolean = false;
   @Param altActive: boolean = false;
-  @Param fnActive: boolean = false;
   @Param keyboardVisible: boolean = false;
   @Param safeBottom: number = 0;
   @Local private unitWidth: number = 40;
@@ -55,9 +54,6 @@ export struct ExtraKeysBar {
     }
     if (keyId === 'alt') {
       return this.altActive;
-    }
-    if (keyId === 'fn') {
-      return this.fnActive;
     }
     return false;
   }
@@ -94,54 +90,33 @@ export struct ExtraKeysBar {
 
   build() {
     Column({ space: 2 }) {
-      Row({ space: 2 }) {
-        Scroll() {
-          Row({ space: 2 }) {
-            Repeat<KeyDef>(MAIN_KEYS)
-              .each((obj: RepeatItem<KeyDef>) => {
-                Text(obj.item.label)
-                  .width(this.cellWidth())
-                  .height(KEY_HEIGHT)
-                  .fontSize(12)
-                  .fontWeight(this.isKeyActive(obj.item.id) ? FontWeight.Bold : FontWeight.Medium)
-                  .fontColor(this.isKeyActive(obj.item.id) ? '#7DCFFF' : '#D8DEE9')
-                  .textAlign(TextAlign.Center)
-                  .backgroundColor(this.isKeyActive(obj.item.id) ? '#16202C' : '#000000')
-                  .borderRadius(4)
-                  .focusable(false)
-                  .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
-                  .onClick(() => {
-                    this.onKeyTap(obj.item.id);
-                  })
-              })
-              .key((key: KeyDef) => key.id)
-          }
+      Scroll() {
+        Row({ space: 2 }) {
+          Repeat<KeyDef>(MAIN_KEYS)
+            .each((obj: RepeatItem<KeyDef>) => {
+              Text(obj.item.label)
+                .width(this.cellWidth())
+                .height(KEY_HEIGHT)
+                .fontSize(12)
+                .fontWeight(this.isKeyActive(obj.item.id) ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(this.isKeyActive(obj.item.id) ? '#7DCFFF' : '#D8DEE9')
+                .textAlign(TextAlign.Center)
+                .backgroundColor(this.isKeyActive(obj.item.id) ? '#16202C' : '#000000')
+                .borderRadius(4)
+                .focusable(false)
+                .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
+                .onClick(() => {
+                  this.onKeyTap(obj.item.id);
+                })
+            })
+            .key((key: KeyDef) => key.id)
         }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .layoutWeight(1)
-
-        // Pinned Fn toggle: the main row scrolls, this button never leaves the
-        // right edge, so the second row stays one tap away.
-        Text('⋯')
-          .width(44)
-          .height(KEY_HEIGHT)
-          .fontSize(12)
-          .fontWeight(this.fnActive ? FontWeight.Bold : FontWeight.Medium)
-          .fontColor(this.fnActive ? '#7DCFFF' : '#D8DEE9')
-          .textAlign(TextAlign.Center)
-          .backgroundColor(this.fnActive ? '#16202C' : '#000000')
-          .borderRadius(4)
-          .focusable(false)
-          .stateStyles({ pressed: { .backgroundColor('#2B3648') } })
-          .onClick(() => {
-            this.onKeyTap('fn');
-          })
       }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
       .width('100%')
 
-      if (this.fnActive) {
-        Scroll() {
+      Scroll() {
           Row({ space: 2 }) {
             Repeat<KeyDef>(FN_KEYS)
               .each((obj: RepeatItem<KeyDef>) => {
@@ -170,7 +145,6 @@ export struct ExtraKeysBar {
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .width('100%')
-      }
     }
     .width('100%')
     .padding({

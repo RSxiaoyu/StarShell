@@ -18,7 +18,6 @@ const IME_SENTINEL: string = ' ';
 struct Index {
   @Local ctrlActive: boolean = false;
   @Local altActive: boolean = false;
-  @Local fnActive: boolean = false;
   @Local selecting: boolean = false;
   @Local imeBuffer: string = IME_SENTINEL;
   @Local showSettings: boolean = false;
@@ -37,11 +36,6 @@ struct Index {
   private imeClient: ImeClient | undefined = undefined;
   private panAccumY: number = 0;
   private panFlingTimer: number = -1;
-  private keyboardAnimTimer: number = -1;
-  private keyboardAnimStartMs: number = 0;
-  private keyboardAnimFromPx: number = 0;
-  private keyboardAnimTargetPx: number = 0;
-  private keyboardDisplayPx: number = 0;
   private startupCheckTimer: number = -1;
   private initOverlayTimer: number = -1;
   private cachedCellHeight: number = 45;
@@ -110,10 +104,6 @@ struct Index {
 
   aboutToDisappear(): void {
     this.stopPanFling();
-    if (this.keyboardAnimTimer !== -1) {
-      clearInterval(this.keyboardAnimTimer);
-      this.keyboardAnimTimer = -1;
-    }
     if (this.startupCheckTimer !== -1) {
       clearTimeout(this.startupCheckTimer);
       this.startupCheckTimer = -1;
@@ -408,45 +398,16 @@ struct Index {
 
   @Monitor('runtime.keyboardHeightPx')
   onKeyboardHeightChanged(): void {
-    this.startKeyboardAnimation(this.runtime.keyboardHeightPx);
-  }
-
-  /** Drives the terminal grid and key bar with the platform keyboard height.
-   *  The window surface stays fixed; only the grid inset and the bar offset
-   *  animate, so the view rises and falls together with the input method. */
-  private startKeyboardAnimation(targetPx: number): void {
-    if (this.keyboardAnimTimer !== -1) {
-      clearInterval(this.keyboardAnimTimer);
-      this.keyboardAnimTimer = -1;
+    const targetPx = this.runtime.keyboardHeightPx;
+    // The platform reports only the target height: the native render loop eases
+    // the terminal grid (fast-out/slow-in), while ArkUI animates the key bar
+    // with the same curve. No per-frame sampling on the ArkTS side.
+    try {
+      termBridge.setKeyboardInset(targetPx);
+    } catch (err) {
+      // Inset updates are best effort.
     }
-    const from = this.keyboardDisplayPx;
-    if (Math.abs(from - targetPx) < 1) {
-      this.keyboardDisplayPx = targetPx;
-      this.runtime.keyboardHeightVp = this.toVp(targetPx);
-      this.applyKeyboardInset(targetPx);
-      return;
-    }
-    this.keyboardAnimFromPx = from;
-    this.keyboardAnimTargetPx = targetPx;
-    this.keyboardAnimStartMs = Date.now();
-    this.keyboardAnimTimer = setInterval(() => {
-      const elapsed = Date.now() - this.keyboardAnimStartMs;
-      const t = Math.min(1, elapsed / 220);
-      const eased = 1 - Math.pow(1 - t, 3);
-      const value = this.keyboardAnimFromPx + (this.keyboardAnimTargetPx - this.keyboardAnimFromPx) * eased;
-      this.keyboardDisplayPx = value;
-      this.runtime.keyboardHeightVp = this.toVp(value);
-      this.applyKeyboardInset(value);
-      if (t >= 1) {
-        if (this.keyboardAnimTimer !== -1) {
-          clearInterval(this.keyboardAnimTimer);
-          this.keyboardAnimTimer = -1;
-        }
-        this.keyboardDisplayPx = this.keyboardAnimTargetPx;
-        this.runtime.keyboardHeightVp = this.toVp(this.keyboardDisplayPx);
-        this.applyKeyboardInset(this.keyboardDisplayPx);
-      }
-    }, 16);
+    this.runtime.keyboardHeightVp = this.toVp(targetPx);
   }
 
   private toVp(px: number): number {
@@ -454,14 +415,6 @@ struct Index {
       return this.getUIContext().px2vp(px);
     } catch (err) {
       return px / 3.5;
-    }
-  }
-
-  private applyKeyboardInset(px: number): void {
-    try {
-      termBridge.setKeyboardInset(Math.max(0, Math.round(px)));
-    } catch (err) {
-      // Inset updates are best effort.
     }
   }
 
@@ -761,7 +714,6 @@ struct Index {
     switch (keyId) {
       case 'ctrl': this.ctrlActive = !this.ctrlActive; break;
       case 'alt': this.altActive = !this.altActive; break;
-      case 'fn': this.fnActive = !this.fnActive; break;
       case 'esc': dispatchKey(KeyCode.KEYCODE_ESCAPE); break;
       case 'tab': dispatchKey(KeyCode.KEYCODE_TAB); break;
       case 'left': dispatchKey(KeyCode.KEYCODE_DPAD_LEFT); break;
@@ -1170,7 +1122,6 @@ struct Index {
         ExtraKeysBar({
           ctrlActive: this.ctrlActive,
           altActive: this.altActive,
-          fnActive: this.fnActive,
           keyboardVisible: this.runtime.keyboardVisible,
           safeBottom: this.runtime.safeBottom,
           onKeyTap: (keyId: string) => this.onKeyTap(keyId),
@@ -1186,6 +1137,7 @@ struct Index {
       }
       .width('100%')
       .translate({ y: -Math.max(0, this.runtime.keyboardHeightVp - this.runtime.safeBottom - 6) })
+      .animation({ duration: 250, curve: Curve.FastOutSlowIn })
     }
     .width('100%')
     .height('100%')
