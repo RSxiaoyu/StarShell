@@ -1,80 +1,61 @@
+[English](README.md) | [简体中文](README_zh-CN.md)
+
 # StarShell
 
-HarmonyOS 上的原生 Vulkan 终端，内置真实 Ubuntu 26.04.1 LTS 用户态。终端由 ArkUI + Rust + Vulkan
-直接绘制，Linux 侧运行发行版自带的 `bash`/`apt`/`dpkg`/`node`/`npm`；动态链接 ELF 以 1.0x 原生
-速度执行，纯静态 ELF 与缺少 JIT 的设备由单份 QEMU TCI 运行时承接。
-
-> 目标平台：HarmonyOS API 26（`targetSdkVersion` / `compatibleSdkVersion` 26.0.0），arm64 真机
-> 与 x86_64 模拟器。包名 `com.starshell.app`，模块 `entry`，设备形态 phone / tablet / 2in1。
+Native Vulkan terminal emulator for **HarmonyOS (API 26)** with a real **Ubuntu 26.04.1 LTS** userland. ArkUI + Rust + Vulkan render directly to `XComponent` (`libghostty-vt` state machine), while guest Linux binaries execute at 1.0× native speed when `prctl-rwx` is available, or transparently through an optimized QEMU TCI + same-arch AArch64 thunking runtime when JIT is restricted.
 
 ![StarShell on Pura X](docs/evidence/2026-11-29-03-tab-completion.png)
 
-## 特性
+## Architecture & Execution Routing
 
-- **终端渲染与交互**：`XComponent` + Vulkan 原生渲染，`libghostty-vt` 终端状态机；原生 IME，终端
-  视图与功能键栏随输入法动画同步上移；多标签、常驻双层 Termux 风格功能键栏（修饰键/导航/方向键/F1–F12/
-  INS/DEL/IME 开关）、捏合字体缩放实时重排、OSC 52 剪贴板，以及后台 `dataTransfer` 长时任务保活。
-- **Linux 用户态**：Ubuntu 26.04.1 LTS rootfs 中的真实 `bash`，`apt`/`dpkg`/`update-alternatives`
-  与 `node`/`npm`/`gcc`/`python3` 可用；进程内 loader + patched glibc Single-Gate 负责路径、
-  软链 sidecar 与伪 root 语义。
-- **双模运行时**：单份 `libqemu_aarch64.so`（QEMU 10.1.0 linux-user + TCI 解释器）；设备具备
-  `prctl-rwx` 时动态 ELF 走 1.0x 原生、纯静态 ELF 交给 QEMU；设备缺少 `prctl-rwx` 时整个
-  guest 在 QEMU 内运行并导出 `NODE_OPTIONS=--jitless`；`STARSHELL_FORCE_QEMU=1` 用于链路演练。
-- **环境管理**：设置页「重置 Linux 环境」支持保留 `/root` 个人目录；首启解包显示初始化遮罩并
-  自动拉起 `bash`；`e2e_journey.sh` 与 `compat_audit.sh` 随包提供回归用例。
-
-## 性能实测
-
-HUAWEI Pura X（HarmonyOS 7.0，API 26），`sysbench 1.0.20`，二次热跑（括号内为 StarShell 相对竞品的倍数）：
-
-| 基准 | StarShell | HiSH 侧载 JIT | HiSH 应用市场 |
-| --- | --- | --- | --- |
-| `sysbench cpu --threads=1` | **5,214.38** events/s | 513.07（10.2×） | 354.44（14.7×） |
-| `sysbench cpu --threads=4` | **16,543.22** events/s | — | 422.45（39.2×） |
-| `time -p seq 1 100000` | **0.04 s** | — | 3.07 s（76.8×） |
-
-## 架构
-
-| 层 | 位置 | 职责 |
-| --- | --- | --- |
-| ArkTS 外壳 | `entry/src/main/ets/` | XComponent 挂载、原生 IME、手势、键栏、多会话与设置 |
-| Rust 核心 | `native/crates/` | `term-bridge`（N-API/会话/渲染调度）、`term-vt`、`term-render-vk`、`term-text`、`term-transport` |
-| C11 运行时 | `native/c-runtime/` | `procmgr`、`elfloader`、`caps` 与 `shim`（路径、tty、exec、软链 sidecar） |
-| guest glibc gate | `scripts/glibc-ohos/` | 无文件映射补丁版 glibc + syscall gate（arm64 原生路径） |
-| QEMU TCI 底座 | `scripts/qemu-ohos/` | 单份 `libqemu_aarch64.so`：QEMU 10.1.0 linux-user + TCI 解释器 |
-| 资源 | `entry/src/main/resources/rawfile/` | rootfs 归档、guest glibc shim、字体、locale、SSL 证书 |
-
-## 构建
-
-前置：DevEco Studio（API 26）、`OHOS_NDK_HOME`、Rust stable、`zig`、PowerShell 7。
-
-```pwsh
-# 1. vendor 源码（ghostty，commit 由 gitlink 钉死）
-git submodule update --init --recursive
-
-# 2. rootfs 资产（SHA-256 钉死，arm64 与 x86_64）
-pwsh -NoProfile -File scripts/fetch_rootfs.ps1
-
-# 3. QEMU TCI 底座（Linux/WSL 构建机 + OHOS Linux SDK NDK）
-export OHOS_LINUX_NDK=/path/to/ohos-sdk/linux/native
-./scripts/qemu-ohos/build.sh        # -> scripts/qemu-ohos/build/libqemu_aarch64.so
-
-# 4. 原生库
-pwsh -NoProfile -File scripts/build_native.ps1 -Arch arm64-v8a
-pwsh -NoProfile -File scripts/build_native.ps1 -Arch x86_64
-
-# 5. HAP：调试（双 ABI）或 release（arm64-only）
-devecocli build
-pwsh -NoProfile -File scripts/build_hap_release.ps1
+```mermaid
+flowchart TD
+    UI["ArkUI V2 Shell (entry/src/main/ets)"] --> BR["Rust Core: term-bridge / term-vt / term-render-vk (libghostty-vt + Vulkan 1.1)"]
+    BR --> RT["C11 Sandbox Runtime (procmgr / elfloader / shim)"]
+    RT -->|"prctl(0x6a6974) probe"| CAP{"caps.can_jit_rwx and !STARSHELL_FORCE_QEMU"}
+    CAP -->|"Yes + Dynamic ELF"| DYN["In-process elfloader + patched glibc 2.43 Single-Gate (1.0x native)"]
+    CAP -->|"Yes + Static ELF"| STC["Freestanding svc #0 rewrite (b stub, 1.0x native; QEMU fallback on fail)"]
+    CAP -->|"No / Forced No-JIT"| QEM["Global QEMU 10.1.0 TCI + AArch64 Thunking (libc/libm/libz/libzstd/liblzma)"]
 ```
 
-## 许可
+- **Rendering & UX**: `XComponent` + Vulkan 1.1 (`VK_OHOS_surface`) + `libghostty-vt`; zero-swapchain-resize keyboard animation, multi-tab sessions, Termux-style dual-row function bar, pinch-to-zoom, OSC 52 clipboard, and `dataTransfer` background keepalive.
+- **Linux Userland**: Real Ubuntu 26.04.1 LTS (`resolute`, `glibc 2.43` tag `ohos-2.43-r9`) with `bash`, `apt`, `dpkg`, `.starshell_sym` virtual symlinks, 16-slot emulated hardlinks (`st_nlink=2`), `NETLINK_AUDIT` virtualization, and SoftPTY.
+- **Docs**: [Architecture](docs/architecture.md) · [Building](docs/building.md) · [ADR-001](docs/ADR-001-linux-runtime.md) · [No-JIT Benchmark Report](docs/reviews/2026-12-01-nojit-fast-path.md)
 
-本项目以 [MIT License](LICENSE) 发布；`native/vendor/ghostty` 为 MIT。`libqemu_aarch64.so` 为
-QEMU 10.1.0 linux-user 派生构建，以 **GPL-2.0** 分发，固定 tarball（SHA-256 校验）、完整补丁链
-与构建脚本见 [`scripts/qemu-ohos/README.md`](scripts/qemu-ohos/README.md)。
+## Real-Device Benchmarks (HUAWEI Pura X, HarmonyOS 7.0)
 
-第三方组件（ghostty MIT、QEMU GPL-2.0、预编译 GNU glibc LGPL-2.1+、JetBrains Mono OFL-1.1、
-Mozilla CA 证书包 MPL-2.0）的版权归属、完整许可文本与源码获取方式见
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)；GPL-2.0 与 LGPL-2.1 全文分别见
-[`COPYING`](COPYING) 与 [`COPYING.LIB`](COPYING.LIB)。
+| Mode & Workload | Result | Comparison / Notes |
+| --- | --- | --- |
+| **JIT: `sysbench cpu --threads=1`** | **5,214.38** events/s | 10.2× vs HiSH sideload JIT; 14.7× vs HiSH store |
+| **JIT: `sysbench cpu --threads=4`** | **16,543.22** events/s | 39.2× vs HiSH store |
+| **JIT: `time -p seq 1 100000`** | **0.04 s** | 76.8× vs HiSH store |
+| **JIT Static: `/usr/sbin/ldconfig`** | **69 ms** (`rc=0`) | Freestanding `svc #0` rewrite (1.0× native) |
+| **No-JIT (`STARSHELL_FORCE_QEMU=1`): 64 MiB mem/str** | **10.95 ms** | **565.81×** vs stock TCI (6,195.60 ms) |
+| **No-JIT: `libzstd` 4 MiB / `liblzma` 1 MiB** | **4.36 ms** / **14.64 ms** | Same-arch AArch64 native thunking (`ok=1`) |
+
+## Quick Build
+
+See [docs/building.md](docs/building.md) for prerequisites (`DevEco Studio`, `OHOS_NDK_HOME`, `OHOS_LINUX_NDK`, Rust, `zig`, WSL2) and troubleshooting.
+
+```pwsh
+# 1. Submodule (ghostty) & rootfs archives (SHA-256 pinned)
+git submodule update --init --recursive
+pwsh -NoProfile -File scripts/fetch_rootfs.ps1
+
+# 2. QEMU 10.1.0 TCI + AArch64 thunking runtime (in Linux/WSL)
+wsl -e bash -c "cd /mnt/d/Code/StarShell && OHOS_LINUX_NDK=/path/to/ohos-sdk/linux/native bash scripts/qemu-ohos/build.sh"
+
+# 3. Native libraries (arm64-v8a / x86_64)
+pwsh -NoProfile -File scripts/build_native.ps1 -Arch arm64-v8a
+
+# 4. Build & sign HAP (debug or arm64-only release)
+devecocli build
+pwsh -NoProfile -File scripts/build_hap_release.ps1
+
+# 5. Deploy to device
+hdc install -r entry/build/default/outputs/default/entry-default-signed.hap
+```
+
+## License & Third-Party Notices
+
+StarShell is licensed under the [MIT License](LICENSE) (`native/vendor/ghostty` is MIT). `libqemu_aarch64.so` (7.40 MiB) is a **GPL-2.0** derivative of QEMU 10.1.0 linux-user; its pinned tarballs, patches, and build script live in [`scripts/qemu-ohos/README.md`](scripts/qemu-ohos/README.md). Prebuilt `glibc 2.43` is **LGPL-2.1-or-later**. Full notices and source pointers are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), [`COPYING`](COPYING), and [`COPYING.LIB`](COPYING.LIB).

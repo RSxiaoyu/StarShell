@@ -23,7 +23,7 @@ export OHOS_LINUX_NDK=/path/to/ohos-sdk/linux/native   # has llvm/ + sysroot/
 ./scripts/qemu-ohos/build.sh --clean    # wipe cache and rebuild
 ```
 
-Output: `scripts/qemu-ohos/build/libqemu_aarch64.so` (~6.6 MiB stripped; TCI).
+Output: `scripts/qemu-ohos/build/libqemu_aarch64.so` (~7.40 MiB stripped; TCI + AArch64 thunking).
 `scripts/build_native.ps1 -Arch arm64-v8a` copies it into
 `entry/libs/arm64-v8a/` for HAP packaging; pass `-QemuStaticLib <path>` for a
 prebuilt library or `-SkipQemuStatic` to build a HAP without the fallback.
@@ -37,10 +37,12 @@ prebuilt library or `-SkipQemuStatic` to build a HAP without the fallback.
 | libffi | 3.4.6 | `b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e` |
 | pcre2 | 10.44 | `86b9cb0aa3bcb7994faa88018292bc704cdbb708e785f7c74352ff6ea7d3175b` |
 | zlib | 1.3.1 | `9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23` |
+| xz (liblzma) | 5.6.3 | `b1d45295d3f71f25a4c9101bd7c8d16cb56348bbef3bbc738da0351e17c73317` |
+| zstd (libzstd) | 1.5.6 | `8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1` |
 
-glib/libffi/pcre2/zlib are linked **statically** into the library, so the only
-`DT_NEEDED` entry is the OHOS system `libc.so`.  All four are built with
-`-fPIC` (`b_staticpic=true`), which meson requires when static archives are
+All seven dependencies are linked **statically** into the library (`zlib` fetched from GitHub releases), so the only
+`DT_NEEDED` entry is the OHOS system `libc.so`.  All static archives are built with
+`-O3 -fPIC` (`b_staticpic=true`), which meson requires when static archives are
 linked into a shared library.
 
 ## Patch chain
@@ -49,28 +51,30 @@ linked into a shared library.
    (vroot path relocation, OHOS JIT `prctl`, fake-root credentials, OHOS
    build fixes), derived from the GPL-2.0 `hackeris/qemu`
    `termony-qemu-10-vroot` branch.  These are applied first, in order.
-2. `patches/0001-starshell-sysroot-emulator.patch` — StarShell's own delta:
+2. `patches/0001-starshell-sysroot-emulator.patch` — StarShell's sysroot & syscall delta:
    * `util/path.c` + `include/qemu/path.h`: `STARSHELL_SYSROOT` path mapping
      with the same semantics as `scripts/glibc-ohos/starshell_gate.c`
      (merged-`/usr` fold, passthrough namespaces, `.starshell_sym` sidecar
      resolution and virtual-symlink synthesis);
    * `linux-user/syscall.c`: sidecar-aware stat/readlink/getdents/symlink/
      unlink/rename/mkdir/faccessat/chmod/utimes, virtual credentials and
-     umask, openat2/close_range fallbacks for the blocked host syscalls;
+     umask, openat2/close_range fallbacks, 16-slot emulated hardlink (`st_nlink=2`)
+     and `NETLINK_AUDIT` socketpair virtualization;
+   * `crypto/random-platform.c`: `getrandom()` probe and `EBADF` reopen fallback
+     for `/dev/urandom` after in-process `execve()` fd cleanup;
    * `linux-user/main.c`, `linux-user/syscall.c`: `-L` activation and
-     `execve()` virtualization.  With `ops->exec_native` present a dynamic
-     target is handed back to the native StarShell loader; with it NULL (global
-     no-JIT mode) every image is replaced in-process through `loader_exec()`;
-     `starshell_signal_reset_after_exec()` resets guest signal state without
-     re-running the host rt-signal table init;
-   * `linux-user/syscall.c`: `tty_ioctl` host-op emulation for the socketpair
-     SoftPTY (TCGETS/TCSETS*/TIOCGWINSZ/TCFLSH), so readline stays interactive
-     in global mode; termios structs are converted with qemu's own thunks;
+     `execve()` virtualization (`tb_flush` + `starshell_signal_reset_after_exec()`);
+   * `linux-user/syscall.c`: `tty_ioctl` host-op emulation for SoftPTY;
    * `meson.build`, `meson_options.txt`, `linux-user/starshell_entry.c`,
-     `linux-user/starshell.map`: build the linux-user emulator as
-     `libqemu_aarch64.so` (`--enable-starshell-libqemu`), export only
-     `starshell_qemu_aarch64_main`, link with `-Bsymbolic` and a version
-     script.
+     `linux-user/starshell.map`: build `libqemu_aarch64.so` (`--enable-starshell-libqemu`).
+3. `patches/0002-starshell-tci-fast-helper.patch` — `tcg/tci.c` computed goto
+   dispatch (`tci_dispatch[256]`) and direct AArch64 AAPCS64 helper call fast path
+   (bypassing `libffi` `ffi_call()` for 0–6 integer/pointer arguments).
+4. `patches/0003-starshell-aarch64-thunking.patch` — `linux-user/starshell_thunk.c/h`,
+   `mmap.c`, `translate-a64.c`: intercept `PROT_EXEC` mappings of `libc.so.6`
+   (including `STT_GNU_IFUNC` resolvers), `libm.so.6`, `libz.so.1`, `liblzma.so.5`,
+   and `libzstd.so.1` via `HLT #0x53xx`/`#0x54xx`, forwarding to host native AArch64
+   implementations with `g2h()` translation and strict `NULL`-allocator checks.
 
 ## Build environment notes
 

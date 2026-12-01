@@ -10,6 +10,8 @@ StarShell 本身以 [MIT License](LICENSE) 发布。本文件汇总随 StarShell
 | --- | --- | --- | --- |
 | ghostty / libghostty-vt | `native/vendor/ghostty`（git submodule，静态链接进 `libterm_bridge.so`） | MIT | Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors |
 | QEMU 10.1.0 linux-user + TCI | `libqemu_aarch64.so`（`scripts/qemu-ohos/` 构建） | GPL-2.0 | Copyright (c) 2003-2025 Fabrice Bellard and the QEMU Project developers |
+| XZ Utils (`liblzma` 5.6.3) | 静态链入 `libqemu_aarch64.so`（`scripts/qemu-ohos/build.sh`） | 0BSD | Copyright (C) The XZ Utils authors and contributors |
+| Zstandard (`libzstd` 1.5.6) | 静态链入 `libqemu_aarch64.so`（`scripts/qemu-ohos/build.sh`） | BSD-3-Clause | Copyright (c) Meta Platforms, Inc. and affiliates |
 | GNU C Library 2.43（预编译） | `entry/src/main/resources/rawfile/glibc/`（`scripts/glibc-ohos/` 构建） | LGPL-2.1-or-later | Copyright (C) 1991-2025 Free Software Foundation, Inc. |
 | JetBrains Mono Regular | `native/crates/term-text/assets/JetBrainsMono-Regular.ttf` | SIL OFL-1.1 | Copyright 2020 The JetBrains Mono Project Authors |
 | Mozilla CA 证书包 | `entry/src/main/resources/rawfile/ssl/cacert.pem` | MPL-2.0 | Copyright (c) Mozilla Foundation |
@@ -53,6 +55,10 @@ SOFTWARE.
   脚本见 [`scripts/qemu-ohos/README.md`](scripts/qemu-ohos/README.md) 与 `scripts/qemu-ohos/build.sh`。
 - 对应源码：按上述脚本在构建机下载并打补丁即可得到与二进制完全对应的源码；QEMU 源码本身
   亦可从 <https://download.qemu.org/qemu-10.1.0.tar.xz> 获取（SHA-256 已在构建脚本中固定）。
+
+### XZ Utils / `liblzma` 5.6.3（0BSD）与 Zstandard / `libzstd` 1.5.6（BSD-3-Clause）
+
+- 两者均由 `scripts/qemu-ohos/build.sh` 按固定 SHA-256 从 GitHub 官方发布源拉取并静态链入 `libqemu_aarch64.so`（用于同架构原生 Thunking），分别以 0BSD 与 BSD-3-Clause 许可分发。
 
 ### GNU C Library 2.43（LGPL-2.1-or-later）
 

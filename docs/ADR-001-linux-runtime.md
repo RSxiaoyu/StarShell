@@ -276,3 +276,14 @@ M1 验收按上述规格细化（不是"能跑 bash"就算过）：
 - `libqemu_aarch64.so` 为 QEMU 10.1.0 linux-user 派生物，**GPL-2.0**：固定 tarball
   SHA-256 + 完整补丁链 + 构建脚本都在 `scripts/qemu-ohos/`，HAP 内以独立 `.so` 动态加载，
   与 MIT 主项目保持边界；分发含该库的 HAP 时需履行 GPL-2.0 源码提供义务。
+
+---
+
+## 2026-12-01 最终裁决：静态 `svc #0` 重写合入主干与无 JIT TCI + Thunking 优化
+
+1. **有 JIT 静态 ELF 主路径（`static_rewrite`）**：将 `static_gate.c/h`、`static_gate_entry.S`、`static_rewrite.c/h` 合入 `main`（`7e88e7d`）。`elfloader` 在映射纯静态 ELF（无 `PT_INTERP`）后扫描代码段将 `svc #0` 原地重写为 `b <stub>`，使静态 Go / `/usr/sbin/ldconfig` 等二进制以 1.0× 原生速度运行（`ldconfig` 69 ms）；仅在 `starshell_static_gate_init()` 不可用时回退 `libqemu_aarch64.so`。
+2. **全量零补丁备胎归档**：完全去除补丁版 glibc、仅靠 `svc #0` 重写同时承接动态与静态 ELF 的实验线已达成 M3 验收并作为 tag `exp-full-svc-rewrite-m3-pass` 归档，其通用修复（目录权限自愈、16 槽模拟硬链 `st_nlink=2`、`NETLINK_AUDIT` socket 虚拟化、shebang 被调用名保留）已反向合入 `main`。
+3. **无 JIT 模式（`STARSHELL_FORCE_QEMU=1` / 受限设备）**：合入 `exp/nojit-fast-path`（`3f062fc`），保留单份 `libqemu_aarch64.so`（7.40 MiB，GPL-2.0）：
+   - `0001-starshell-sysroot-emulator.patch`：补齐 `crypto/random-platform.c` `EBADF` 自愈、`starshell_exec_static_image` `tb_flush` 以及 16 槽模拟硬链 + `NETLINK_AUDIT` 语义对齐；
+   - `0002-starshell-tci-fast-helper.patch`：TCI computed goto 分发 + 0–6 参整型 helper 直调（跳过 `ffi_call`）；
+   - `0003-starshell-aarch64-thunking.patch`：利用 Guest/Host 同为 AArch64（AAPCS64）优势，拦截 `libc.so.6`（含 `STT_GNU_IFUNC`）、`libm.so.6`、`libz.so.1`、`liblzma.so.5`（`xz 5.6.3`）与 `libzstd.so.1`（`zstd 1.5.6`）直调宿主原生实现，64 MiB 内存/字符串密集测试从 6,195.60 ms 降至 10.95 ms（565.81×）。
