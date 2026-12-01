@@ -1,0 +1,816 @@
+--- a/tcg/tci.c	2025-08-27 02:32:38.000000000 +0800
++++ b/tcg/tci.c	2026-12-01 21:21:14.297720572 +0800
+@@ -331,6 +331,32 @@
+  * One possible operation in the pseudo code is a call to binary code.
+  * Therefore, disable CFI checks in the interpreter function
+  */
++
++#if TCG_TARGET_REG_BITS == 64 && defined(__aarch64__)
++static inline bool tci_fast_call_ok(const ffi_cif *cif, uint8_t len)
++{
++    unsigned n = cif->nargs;
++    if (len > 2 || n > 6 || cif->abi != FFI_DEFAULT_ABI) {
++        return false;
++    }
++    if (cif->rtype->type == FFI_TYPE_FLOAT ||
++        cif->rtype->type == FFI_TYPE_DOUBLE ||
++        cif->rtype->type == FFI_TYPE_STRUCT) {
++        return false;
++    }
++    for (unsigned i = 0; i < n; i++) {
++        ffi_type *t = cif->arg_types[i];
++        if (t->size > 8 ||
++            t->type == FFI_TYPE_FLOAT ||
++            t->type == FFI_TYPE_DOUBLE ||
++            t->type == FFI_TYPE_STRUCT) {
++            return false;
++        }
++    }
++    return true;
++}
++#endif
++
+ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+                                             const void *v_tb_ptr)
+ {
+@@ -344,24 +370,132 @@
+     regs[TCG_REG_CALL_STACK] = (uintptr_t)stack;
+     tci_assert(tb_ptr);
+ 
+-    for (;;) {
+-        uint32_t insn;
+-        TCGOpcode opc;
+-        TCGReg r0, r1, r2, r3, r4;
+-        tcg_target_ulong t1;
+-        TCGCond condition;
+-        uint8_t pos, len;
+-        uint32_t tmp32;
+-        uint64_t tmp64, taddr;
+-        MemOpIdx oi;
+-        int32_t ofs;
+-        void *ptr;
+-
+-        insn = *tb_ptr++;
+-        opc = extract32(insn, 0, 8);
++    uint32_t insn;
++    TCGOpcode opc;
++    TCGReg r0, r1, r2, r3, r4;
++    tcg_target_ulong t1;
++    TCGCond condition;
++    uint8_t pos, len;
++    uint32_t tmp32;
++    uint64_t tmp64, taddr;
++    MemOpIdx oi;
++    int32_t ofs;
++    void *ptr;
++
++    static const void * const tci_dispatch[256] = {
++        [0 ... 255] = &&L_default,
++        [INDEX_op_call] = &&L_INDEX_op_call,
++#if TCG_TARGET_REG_BITS == 64 && defined(__aarch64__)
++#endif
++        [INDEX_op_br] = &&L_INDEX_op_br,
++#if TCG_TARGET_REG_BITS == 32
++        [INDEX_op_setcond2_i32] = &&L_INDEX_op_setcond2_i32,
++#elif TCG_TARGET_REG_BITS == 64
++        [INDEX_op_setcond] = &&L_INDEX_op_setcond,
++        [INDEX_op_movcond] = &&L_INDEX_op_movcond,
++#endif
++        [INDEX_op_mov] = &&L_INDEX_op_mov,
++        [INDEX_op_tci_movi] = &&L_INDEX_op_tci_movi,
++        [INDEX_op_tci_movl] = &&L_INDEX_op_tci_movl,
++        [INDEX_op_tci_setcarry] = &&L_INDEX_op_tci_setcarry,
++        [INDEX_op_ld8u] = &&L_INDEX_op_ld8u,
++        [INDEX_op_ld8s] = &&L_INDEX_op_ld8s,
++        [INDEX_op_ld16u] = &&L_INDEX_op_ld16u,
++        [INDEX_op_ld16s] = &&L_INDEX_op_ld16s,
++        [INDEX_op_ld] = &&L_INDEX_op_ld,
++        [INDEX_op_st8] = &&L_INDEX_op_st8,
++        [INDEX_op_st16] = &&L_INDEX_op_st16,
++        [INDEX_op_st] = &&L_INDEX_op_st,
++        [INDEX_op_add] = &&L_INDEX_op_add,
++        [INDEX_op_sub] = &&L_INDEX_op_sub,
++        [INDEX_op_mul] = &&L_INDEX_op_mul,
++        [INDEX_op_and] = &&L_INDEX_op_and,
++        [INDEX_op_or] = &&L_INDEX_op_or,
++        [INDEX_op_xor] = &&L_INDEX_op_xor,
++        [INDEX_op_andc] = &&L_INDEX_op_andc,
++        [INDEX_op_orc] = &&L_INDEX_op_orc,
++        [INDEX_op_eqv] = &&L_INDEX_op_eqv,
++        [INDEX_op_nand] = &&L_INDEX_op_nand,
++        [INDEX_op_nor] = &&L_INDEX_op_nor,
++        [INDEX_op_neg] = &&L_INDEX_op_neg,
++        [INDEX_op_not] = &&L_INDEX_op_not,
++        [INDEX_op_ctpop] = &&L_INDEX_op_ctpop,
++        [INDEX_op_addco] = &&L_INDEX_op_addco,
++        [INDEX_op_addci] = &&L_INDEX_op_addci,
++        [INDEX_op_addcio] = &&L_INDEX_op_addcio,
++        [INDEX_op_subbo] = &&L_INDEX_op_subbo,
++        [INDEX_op_subbi] = &&L_INDEX_op_subbi,
++        [INDEX_op_subbio] = &&L_INDEX_op_subbio,
++        [INDEX_op_muls2] = &&L_INDEX_op_muls2,
++#if TCG_TARGET_REG_BITS == 32
++#else
++#endif
++        [INDEX_op_mulu2] = &&L_INDEX_op_mulu2,
++#if TCG_TARGET_REG_BITS == 32
++#else
++#endif
++        [INDEX_op_tci_divs32] = &&L_INDEX_op_tci_divs32,
++        [INDEX_op_tci_divu32] = &&L_INDEX_op_tci_divu32,
++        [INDEX_op_tci_rems32] = &&L_INDEX_op_tci_rems32,
++        [INDEX_op_tci_remu32] = &&L_INDEX_op_tci_remu32,
++        [INDEX_op_tci_clz32] = &&L_INDEX_op_tci_clz32,
++        [INDEX_op_tci_ctz32] = &&L_INDEX_op_tci_ctz32,
++        [INDEX_op_tci_setcond32] = &&L_INDEX_op_tci_setcond32,
++        [INDEX_op_tci_movcond32] = &&L_INDEX_op_tci_movcond32,
++        [INDEX_op_shl] = &&L_INDEX_op_shl,
++        [INDEX_op_shr] = &&L_INDEX_op_shr,
++        [INDEX_op_sar] = &&L_INDEX_op_sar,
++        [INDEX_op_tci_rotl32] = &&L_INDEX_op_tci_rotl32,
++        [INDEX_op_tci_rotr32] = &&L_INDEX_op_tci_rotr32,
++        [INDEX_op_deposit] = &&L_INDEX_op_deposit,
++        [INDEX_op_extract] = &&L_INDEX_op_extract,
++        [INDEX_op_sextract] = &&L_INDEX_op_sextract,
++        [INDEX_op_brcond] = &&L_INDEX_op_brcond,
++        [INDEX_op_bswap16] = &&L_INDEX_op_bswap16,
++        [INDEX_op_bswap32] = &&L_INDEX_op_bswap32,
++#if TCG_TARGET_REG_BITS == 64
++        [INDEX_op_ld32u] = &&L_INDEX_op_ld32u,
++        [INDEX_op_ld32s] = &&L_INDEX_op_ld32s,
++        [INDEX_op_st32] = &&L_INDEX_op_st32,
++        [INDEX_op_divs] = &&L_INDEX_op_divs,
++        [INDEX_op_divu] = &&L_INDEX_op_divu,
++        [INDEX_op_rems] = &&L_INDEX_op_rems,
++        [INDEX_op_remu] = &&L_INDEX_op_remu,
++        [INDEX_op_clz] = &&L_INDEX_op_clz,
++        [INDEX_op_ctz] = &&L_INDEX_op_ctz,
++        [INDEX_op_rotl] = &&L_INDEX_op_rotl,
++        [INDEX_op_rotr] = &&L_INDEX_op_rotr,
++        [INDEX_op_ext_i32_i64] = &&L_INDEX_op_ext_i32_i64,
++        [INDEX_op_extu_i32_i64] = &&L_INDEX_op_extu_i32_i64,
++        [INDEX_op_bswap64] = &&L_INDEX_op_bswap64,
++#endif /* TCG_TARGET_REG_BITS == 64 */
++        [INDEX_op_exit_tb] = &&L_INDEX_op_exit_tb,
++        [INDEX_op_goto_tb] = &&L_INDEX_op_goto_tb,
++        [INDEX_op_goto_ptr] = &&L_INDEX_op_goto_ptr,
++        [INDEX_op_qemu_ld] = &&L_INDEX_op_qemu_ld,
++        [INDEX_op_qemu_st] = &&L_INDEX_op_qemu_st,
++        [INDEX_op_qemu_ld2] = &&L_INDEX_op_qemu_ld2,
++        [INDEX_op_qemu_st2] = &&L_INDEX_op_qemu_st2,
++        [INDEX_op_mb] = &&L_INDEX_op_mb,
++    };
++
++#ifdef CONFIG_TCG_INTERPRETER
++#define TCI_NEXT() do { \
++        tci_tb_ptr = (uintptr_t)tb_ptr; \
++        insn = *tb_ptr++; \
++        opc = extract32(insn, 0, 8); \
++        goto *tci_dispatch[opc]; \
++    } while (0)
++#else
++#define TCI_NEXT() do { \
++        insn = *tb_ptr++; \
++        opc = extract32(insn, 0, 8); \
++        goto *tci_dispatch[opc]; \
++    } while (0)
++#endif
+ 
+-        switch (opc) {
+-        case INDEX_op_call:
++    TCI_NEXT();
++L_INDEX_op_call:
+             {
+                 void *call_slots[MAX_CALL_IARGS];
+                 ffi_cif *cif;
+@@ -373,6 +507,50 @@
+                 cif = ((void **)ptr)[1];
+ 
+                 n = cif->nargs;
++#if TCG_TARGET_REG_BITS == 64 && defined(__aarch64__)
++                if (likely(tci_fast_call_ok(cif, len))) {
++                    uint64_t r = 0;
++                    tci_tb_ptr = (uintptr_t)tb_ptr;
++                    switch (n) {
++                    case 0:
++                        r = ((uint64_t (*)(void))func)();
++                        break;
++                    case 1:
++                        r = ((uint64_t (*)(uint64_t))func)(stack[0]);
++                        break;
++                    case 2:
++                        r = ((uint64_t (*)(uint64_t, uint64_t))func)(
++                            stack[0], stack[1]);
++                        break;
++                    case 3:
++                        r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t))func)(
++                            stack[0], stack[1], stack[2]);
++                        break;
++                    case 4:
++                        r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t,
++                                           uint64_t))func)(
++                            stack[0], stack[1], stack[2], stack[3]);
++                        break;
++                    case 5:
++                        r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t,
++                                           uint64_t, uint64_t))func)(
++                            stack[0], stack[1], stack[2], stack[3], stack[4]);
++                        break;
++                    case 6:
++                        r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t,
++                                           uint64_t, uint64_t, uint64_t))func)(
++                            stack[0], stack[1], stack[2], stack[3], stack[4],
++                            stack[5]);
++                        break;
++                    }
++                    if (len == 1) {
++                        regs[TCG_REG_R0] = (uint32_t)r;
++                    } else if (len == 2) {
++                        regs[TCG_REG_R0] = r;
++                    }
++                    TCI_NEXT();
++                }
++#endif
+                 for (i = s = 0; i < n; ++i) {
+                     ffi_type *t = cif->arg_types[i];
+                     call_slots[i] = &stack[s];
+@@ -412,158 +590,158 @@
+             default:
+                 g_assert_not_reached();
+             }
+-            break;
++            TCI_NEXT();
+ 
+-        case INDEX_op_br:
++L_INDEX_op_br:
+             tci_args_l(insn, tb_ptr, &ptr);
+             tb_ptr = ptr;
+-            continue;
++            TCI_NEXT();
+ #if TCG_TARGET_REG_BITS == 32
+-        case INDEX_op_setcond2_i32:
++L_INDEX_op_setcond2_i32:
+             tci_args_rrrrrc(insn, &r0, &r1, &r2, &r3, &r4, &condition);
+             regs[r0] = tci_compare64(tci_uint64(regs[r2], regs[r1]),
+                                      tci_uint64(regs[r4], regs[r3]),
+                                      condition);
+-            break;
++            TCI_NEXT();
+ #elif TCG_TARGET_REG_BITS == 64
+-        case INDEX_op_setcond:
++L_INDEX_op_setcond:
+             tci_args_rrrc(insn, &r0, &r1, &r2, &condition);
+             regs[r0] = tci_compare64(regs[r1], regs[r2], condition);
+-            break;
+-        case INDEX_op_movcond:
++            TCI_NEXT();
++L_INDEX_op_movcond:
+             tci_args_rrrrrc(insn, &r0, &r1, &r2, &r3, &r4, &condition);
+             tmp32 = tci_compare64(regs[r1], regs[r2], condition);
+             regs[r0] = regs[tmp32 ? r3 : r4];
+-            break;
++            TCI_NEXT();
+ #endif
+-        case INDEX_op_mov:
++L_INDEX_op_mov:
+             tci_args_rr(insn, &r0, &r1);
+             regs[r0] = regs[r1];
+-            break;
+-        case INDEX_op_tci_movi:
++            TCI_NEXT();
++L_INDEX_op_tci_movi:
+             tci_args_ri(insn, &r0, &t1);
+             regs[r0] = t1;
+-            break;
+-        case INDEX_op_tci_movl:
++            TCI_NEXT();
++L_INDEX_op_tci_movl:
+             tci_args_rl(insn, tb_ptr, &r0, &ptr);
+             regs[r0] = *(tcg_target_ulong *)ptr;
+-            break;
+-        case INDEX_op_tci_setcarry:
++            TCI_NEXT();
++L_INDEX_op_tci_setcarry:
+             carry = true;
+-            break;
++            TCI_NEXT();
+ 
+             /* Load/store operations (32 bit). */
+ 
+-        case INDEX_op_ld8u:
++L_INDEX_op_ld8u:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             regs[r0] = *(uint8_t *)ptr;
+-            break;
+-        case INDEX_op_ld8s:
++            TCI_NEXT();
++L_INDEX_op_ld8s:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             regs[r0] = *(int8_t *)ptr;
+-            break;
+-        case INDEX_op_ld16u:
++            TCI_NEXT();
++L_INDEX_op_ld16u:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             regs[r0] = *(uint16_t *)ptr;
+-            break;
+-        case INDEX_op_ld16s:
++            TCI_NEXT();
++L_INDEX_op_ld16s:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             regs[r0] = *(int16_t *)ptr;
+-            break;
+-        case INDEX_op_ld:
++            TCI_NEXT();
++L_INDEX_op_ld:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             regs[r0] = *(tcg_target_ulong *)ptr;
+-            break;
+-        case INDEX_op_st8:
++            TCI_NEXT();
++L_INDEX_op_st8:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             *(uint8_t *)ptr = regs[r0];
+-            break;
+-        case INDEX_op_st16:
++            TCI_NEXT();
++L_INDEX_op_st16:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             *(uint16_t *)ptr = regs[r0];
+-            break;
+-        case INDEX_op_st:
++            TCI_NEXT();
++L_INDEX_op_st:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             *(tcg_target_ulong *)ptr = regs[r0];
+-            break;
++            TCI_NEXT();
+ 
+             /* Arithmetic operations (mixed 32/64 bit). */
+ 
+-        case INDEX_op_add:
++L_INDEX_op_add:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] + regs[r2];
+-            break;
+-        case INDEX_op_sub:
++            TCI_NEXT();
++L_INDEX_op_sub:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] - regs[r2];
+-            break;
+-        case INDEX_op_mul:
++            TCI_NEXT();
++L_INDEX_op_mul:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] * regs[r2];
+-            break;
+-        case INDEX_op_and:
++            TCI_NEXT();
++L_INDEX_op_and:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] & regs[r2];
+-            break;
+-        case INDEX_op_or:
++            TCI_NEXT();
++L_INDEX_op_or:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] | regs[r2];
+-            break;
+-        case INDEX_op_xor:
++            TCI_NEXT();
++L_INDEX_op_xor:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] ^ regs[r2];
+-            break;
+-        case INDEX_op_andc:
++            TCI_NEXT();
++L_INDEX_op_andc:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] & ~regs[r2];
+-            break;
+-        case INDEX_op_orc:
++            TCI_NEXT();
++L_INDEX_op_orc:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] | ~regs[r2];
+-            break;
+-        case INDEX_op_eqv:
++            TCI_NEXT();
++L_INDEX_op_eqv:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = ~(regs[r1] ^ regs[r2]);
+-            break;
+-        case INDEX_op_nand:
++            TCI_NEXT();
++L_INDEX_op_nand:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = ~(regs[r1] & regs[r2]);
+-            break;
+-        case INDEX_op_nor:
++            TCI_NEXT();
++L_INDEX_op_nor:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = ~(regs[r1] | regs[r2]);
+-            break;
+-        case INDEX_op_neg:
++            TCI_NEXT();
++L_INDEX_op_neg:
+             tci_args_rr(insn, &r0, &r1);
+             regs[r0] = -regs[r1];
+-            break;
+-        case INDEX_op_not:
++            TCI_NEXT();
++L_INDEX_op_not:
+             tci_args_rr(insn, &r0, &r1);
+             regs[r0] = ~regs[r1];
+-            break;
+-        case INDEX_op_ctpop:
++            TCI_NEXT();
++L_INDEX_op_ctpop:
+             tci_args_rr(insn, &r0, &r1);
+             regs[r0] = ctpop_tr(regs[r1]);
+-            break;
+-        case INDEX_op_addco:
++            TCI_NEXT();
++L_INDEX_op_addco:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             t1 = regs[r1] + regs[r2];
+             carry = t1 < regs[r1];
+             regs[r0] = t1;
+-            break;
+-        case INDEX_op_addci:
++            TCI_NEXT();
++L_INDEX_op_addci:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] + regs[r2] + carry;
+-            break;
+-        case INDEX_op_addcio:
++            TCI_NEXT();
++L_INDEX_op_addcio:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             if (carry) {
+                 t1 = regs[r1] + regs[r2] + 1;
+@@ -573,17 +751,17 @@
+                 carry = t1 < regs[r1];
+             }
+             regs[r0] = t1;
+-            break;
+-        case INDEX_op_subbo:
++            TCI_NEXT();
++L_INDEX_op_subbo:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             carry = regs[r1] < regs[r2];
+             regs[r0] = regs[r1] - regs[r2];
+-            break;
+-        case INDEX_op_subbi:
++            TCI_NEXT();
++L_INDEX_op_subbi:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] - regs[r2] - carry;
+-            break;
+-        case INDEX_op_subbio:
++            TCI_NEXT();
++L_INDEX_op_subbio:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             if (carry) {
+                 carry = regs[r1] <= regs[r2];
+@@ -592,8 +770,8 @@
+                 carry = regs[r1] < regs[r2];
+                 regs[r0] = regs[r1] - regs[r2];
+             }
+-            break;
+-        case INDEX_op_muls2:
++            TCI_NEXT();
++L_INDEX_op_muls2:
+             tci_args_rrrr(insn, &r0, &r1, &r2, &r3);
+ #if TCG_TARGET_REG_BITS == 32
+             tmp64 = (int64_t)(int32_t)regs[r2] * (int32_t)regs[r3];
+@@ -601,8 +779,8 @@
+ #else
+             muls64(&regs[r0], &regs[r1], regs[r2], regs[r3]);
+ #endif
+-            break;
+-        case INDEX_op_mulu2:
++            TCI_NEXT();
++L_INDEX_op_mulu2:
+             tci_args_rrrr(insn, &r0, &r1, &r2, &r3);
+ #if TCG_TARGET_REG_BITS == 32
+             tmp64 = (uint64_t)(uint32_t)regs[r2] * (uint32_t)regs[r3];
+@@ -610,223 +788,222 @@
+ #else
+             mulu64(&regs[r0], &regs[r1], regs[r2], regs[r3]);
+ #endif
+-            break;
++            TCI_NEXT();
+ 
+             /* Arithmetic operations (32 bit). */
+ 
+-        case INDEX_op_tci_divs32:
++L_INDEX_op_tci_divs32:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = (int32_t)regs[r1] / (int32_t)regs[r2];
+-            break;
+-        case INDEX_op_tci_divu32:
++            TCI_NEXT();
++L_INDEX_op_tci_divu32:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = (uint32_t)regs[r1] / (uint32_t)regs[r2];
+-            break;
+-        case INDEX_op_tci_rems32:
++            TCI_NEXT();
++L_INDEX_op_tci_rems32:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = (int32_t)regs[r1] % (int32_t)regs[r2];
+-            break;
+-        case INDEX_op_tci_remu32:
++            TCI_NEXT();
++L_INDEX_op_tci_remu32:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = (uint32_t)regs[r1] % (uint32_t)regs[r2];
+-            break;
+-        case INDEX_op_tci_clz32:
++            TCI_NEXT();
++L_INDEX_op_tci_clz32:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             tmp32 = regs[r1];
+             regs[r0] = tmp32 ? clz32(tmp32) : regs[r2];
+-            break;
+-        case INDEX_op_tci_ctz32:
++            TCI_NEXT();
++L_INDEX_op_tci_ctz32:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             tmp32 = regs[r1];
+             regs[r0] = tmp32 ? ctz32(tmp32) : regs[r2];
+-            break;
+-        case INDEX_op_tci_setcond32:
++            TCI_NEXT();
++L_INDEX_op_tci_setcond32:
+             tci_args_rrrc(insn, &r0, &r1, &r2, &condition);
+             regs[r0] = tci_compare32(regs[r1], regs[r2], condition);
+-            break;
+-        case INDEX_op_tci_movcond32:
++            TCI_NEXT();
++L_INDEX_op_tci_movcond32:
+             tci_args_rrrrrc(insn, &r0, &r1, &r2, &r3, &r4, &condition);
+             tmp32 = tci_compare32(regs[r1], regs[r2], condition);
+             regs[r0] = regs[tmp32 ? r3 : r4];
+-            break;
++            TCI_NEXT();
+ 
+             /* Shift/rotate operations. */
+ 
+-        case INDEX_op_shl:
++L_INDEX_op_shl:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] << (regs[r2] % TCG_TARGET_REG_BITS);
+-            break;
+-        case INDEX_op_shr:
++            TCI_NEXT();
++L_INDEX_op_shr:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] >> (regs[r2] % TCG_TARGET_REG_BITS);
+-            break;
+-        case INDEX_op_sar:
++            TCI_NEXT();
++L_INDEX_op_sar:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = ((tcg_target_long)regs[r1]
+                         >> (regs[r2] % TCG_TARGET_REG_BITS));
+-            break;
+-        case INDEX_op_tci_rotl32:
++            TCI_NEXT();
++L_INDEX_op_tci_rotl32:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = rol32(regs[r1], regs[r2] & 31);
+-            break;
+-        case INDEX_op_tci_rotr32:
++            TCI_NEXT();
++L_INDEX_op_tci_rotr32:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = ror32(regs[r1], regs[r2] & 31);
+-            break;
+-        case INDEX_op_deposit:
++            TCI_NEXT();
++L_INDEX_op_deposit:
+             tci_args_rrrbb(insn, &r0, &r1, &r2, &pos, &len);
+             regs[r0] = deposit_tr(regs[r1], pos, len, regs[r2]);
+-            break;
+-        case INDEX_op_extract:
++            TCI_NEXT();
++L_INDEX_op_extract:
+             tci_args_rrbb(insn, &r0, &r1, &pos, &len);
+             regs[r0] = extract_tr(regs[r1], pos, len);
+-            break;
+-        case INDEX_op_sextract:
++            TCI_NEXT();
++L_INDEX_op_sextract:
+             tci_args_rrbb(insn, &r0, &r1, &pos, &len);
+             regs[r0] = sextract_tr(regs[r1], pos, len);
+-            break;
+-        case INDEX_op_brcond:
++            TCI_NEXT();
++L_INDEX_op_brcond:
+             tci_args_rl(insn, tb_ptr, &r0, &ptr);
+             if (regs[r0]) {
+                 tb_ptr = ptr;
+             }
+-            break;
+-        case INDEX_op_bswap16:
++            TCI_NEXT();
++L_INDEX_op_bswap16:
+             tci_args_rr(insn, &r0, &r1);
+             regs[r0] = bswap16(regs[r1]);
+-            break;
+-        case INDEX_op_bswap32:
++            TCI_NEXT();
++L_INDEX_op_bswap32:
+             tci_args_rr(insn, &r0, &r1);
+             regs[r0] = bswap32(regs[r1]);
+-            break;
++            TCI_NEXT();
+ #if TCG_TARGET_REG_BITS == 64
+             /* Load/store operations (64 bit). */
+ 
+-        case INDEX_op_ld32u:
++L_INDEX_op_ld32u:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             regs[r0] = *(uint32_t *)ptr;
+-            break;
+-        case INDEX_op_ld32s:
++            TCI_NEXT();
++L_INDEX_op_ld32s:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             regs[r0] = *(int32_t *)ptr;
+-            break;
+-        case INDEX_op_st32:
++            TCI_NEXT();
++L_INDEX_op_st32:
+             tci_args_rrs(insn, &r0, &r1, &ofs);
+             ptr = (void *)(regs[r1] + ofs);
+             *(uint32_t *)ptr = regs[r0];
+-            break;
++            TCI_NEXT();
+ 
+             /* Arithmetic operations (64 bit). */
+ 
+-        case INDEX_op_divs:
++L_INDEX_op_divs:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = (int64_t)regs[r1] / (int64_t)regs[r2];
+-            break;
+-        case INDEX_op_divu:
++            TCI_NEXT();
++L_INDEX_op_divu:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = (uint64_t)regs[r1] / (uint64_t)regs[r2];
+-            break;
+-        case INDEX_op_rems:
++            TCI_NEXT();
++L_INDEX_op_rems:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = (int64_t)regs[r1] % (int64_t)regs[r2];
+-            break;
+-        case INDEX_op_remu:
++            TCI_NEXT();
++L_INDEX_op_remu:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = (uint64_t)regs[r1] % (uint64_t)regs[r2];
+-            break;
+-        case INDEX_op_clz:
++            TCI_NEXT();
++L_INDEX_op_clz:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] ? clz64(regs[r1]) : regs[r2];
+-            break;
+-        case INDEX_op_ctz:
++            TCI_NEXT();
++L_INDEX_op_ctz:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = regs[r1] ? ctz64(regs[r1]) : regs[r2];
+-            break;
++            TCI_NEXT();
+ 
+             /* Shift/rotate operations (64 bit). */
+ 
+-        case INDEX_op_rotl:
++L_INDEX_op_rotl:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = rol64(regs[r1], regs[r2] & 63);
+-            break;
+-        case INDEX_op_rotr:
++            TCI_NEXT();
++L_INDEX_op_rotr:
+             tci_args_rrr(insn, &r0, &r1, &r2);
+             regs[r0] = ror64(regs[r1], regs[r2] & 63);
+-            break;
+-        case INDEX_op_ext_i32_i64:
++            TCI_NEXT();
++L_INDEX_op_ext_i32_i64:
+             tci_args_rr(insn, &r0, &r1);
+             regs[r0] = (int32_t)regs[r1];
+-            break;
+-        case INDEX_op_extu_i32_i64:
++            TCI_NEXT();
++L_INDEX_op_extu_i32_i64:
+             tci_args_rr(insn, &r0, &r1);
+             regs[r0] = (uint32_t)regs[r1];
+-            break;
+-        case INDEX_op_bswap64:
++            TCI_NEXT();
++L_INDEX_op_bswap64:
+             tci_args_rr(insn, &r0, &r1);
+             regs[r0] = bswap64(regs[r1]);
+-            break;
++            TCI_NEXT();
+ #endif /* TCG_TARGET_REG_BITS == 64 */
+ 
+             /* QEMU specific operations. */
+ 
+-        case INDEX_op_exit_tb:
++L_INDEX_op_exit_tb:
+             tci_args_l(insn, tb_ptr, &ptr);
+             return (uintptr_t)ptr;
+ 
+-        case INDEX_op_goto_tb:
++L_INDEX_op_goto_tb:
+             tci_args_l(insn, tb_ptr, &ptr);
+             tb_ptr = *(void **)ptr;
+-            break;
++            TCI_NEXT();
+ 
+-        case INDEX_op_goto_ptr:
++L_INDEX_op_goto_ptr:
+             tci_args_r(insn, &r0);
+             ptr = (void *)regs[r0];
+             if (!ptr) {
+                 return 0;
+             }
+             tb_ptr = ptr;
+-            break;
++            TCI_NEXT();
+ 
+-        case INDEX_op_qemu_ld:
++L_INDEX_op_qemu_ld:
+             tci_args_rrm(insn, &r0, &r1, &oi);
+             taddr = regs[r1];
+             regs[r0] = tci_qemu_ld(env, taddr, oi, tb_ptr);
+-            break;
++            TCI_NEXT();
+ 
+-        case INDEX_op_qemu_st:
++L_INDEX_op_qemu_st:
+             tci_args_rrm(insn, &r0, &r1, &oi);
+             taddr = regs[r1];
+             tci_qemu_st(env, taddr, regs[r0], oi, tb_ptr);
+-            break;
++            TCI_NEXT();
+ 
+-        case INDEX_op_qemu_ld2:
++L_INDEX_op_qemu_ld2:
+             tcg_debug_assert(TCG_TARGET_REG_BITS == 32);
+             tci_args_rrrr(insn, &r0, &r1, &r2, &r3);
+             taddr = regs[r2];
+             oi = regs[r3];
+             tmp64 = tci_qemu_ld(env, taddr, oi, tb_ptr);
+             tci_write_reg64(regs, r1, r0, tmp64);
+-            break;
++            TCI_NEXT();
+ 
+-        case INDEX_op_qemu_st2:
++L_INDEX_op_qemu_st2:
+             tcg_debug_assert(TCG_TARGET_REG_BITS == 32);
+             tci_args_rrrr(insn, &r0, &r1, &r2, &r3);
+             tmp64 = tci_uint64(regs[r1], regs[r0]);
+             taddr = regs[r2];
+             oi = regs[r3];
+             tci_qemu_st(env, taddr, tmp64, oi, tb_ptr);
+-            break;
++            TCI_NEXT();
+ 
+-        case INDEX_op_mb:
++L_INDEX_op_mb:
+             /* Ensure ordering for all kinds */
+             smp_mb();
+-            break;
+-        default:
+-            g_assert_not_reached();
+-        }
+-    }
++            TCI_NEXT();
++L_default:
++    g_assert_not_reached();
++#undef TCI_NEXT
+ }
+ 
+ /*

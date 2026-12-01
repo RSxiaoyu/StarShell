@@ -35,7 +35,7 @@ STRIP="$NDK/llvm/bin/llvm-strip"
 # Pinned upstream sources (SHA-256).
 ZLIB_VER=1.3.1
 ZLIB_SHA=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
-ZLIB_URL=https://zlib.net/fossils/zlib-$ZLIB_VER.tar.gz
+ZLIB_URL=https://github.com/madler/zlib/releases/download/v$ZLIB_VER/zlib-$ZLIB_VER.tar.gz
 PCRE2_VER=10.44
 PCRE2_SHA=86b9cb0aa3bcb7994faa88018292bc704cdbb708e785f7c74352ff6ea7d3175b
 PCRE2_URL=https://github.com/PCRE2Project/pcre2/releases/download/pcre2-$PCRE2_VER/pcre2-$PCRE2_VER.tar.gz
@@ -45,6 +45,12 @@ LIBFFI_URL=https://github.com/libffi/libffi/releases/download/v$LIBFFI_VER/libff
 GLIB_VER=2.82.0
 GLIB_SHA=f4c82ada51366bddace49d7ba54b33b4e4d6067afa3008e4847f41cb9b5c38d3
 GLIB_URL=https://download.gnome.org/sources/glib/2.82/glib-$GLIB_VER.tar.xz
+XZ_VER=5.6.3
+XZ_SHA=b1d45295d3f71f25a4c9101bd7c8d16cb56348bbef3bbc738da0351e17c73317
+XZ_URL=https://github.com/tukaani-project/xz/releases/download/v$XZ_VER/xz-$XZ_VER.tar.gz
+ZSTD_VER=1.5.6
+ZSTD_SHA=8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1
+ZSTD_URL=https://github.com/facebook/zstd/releases/download/v$ZSTD_VER/zstd-$ZSTD_VER.tar.gz
 QEMU_VER=10.1.0
 QEMU_SHA=e0517349b50ca73ebec2fa85b06050d5c463ca65c738833bd8fc1f15f180be51
 QEMU_URL=https://download.qemu.org/qemu-$QEMU_VER.tar.xz
@@ -72,16 +78,16 @@ if [ ! -f "$PREFIX/lib/libglib-2.0.a" ]; then
   fetch "$GLIB_URL" "glib-$GLIB_VER.tar.xz" "$GLIB_SHA"
   echo "==> zlib"
   rm -rf "$SRC/zlib" && mkdir -p "$SRC/zlib" && tar -xzf "$DL/zlib-$ZLIB_VER.tar.gz" -C "$SRC/zlib" --strip-components=1
-  ( cd "$SRC/zlib" && CHOST=aarch64-linux-ohos CC="$CC" CFLAGS=-fPIC AR="$AR" RANLIB="$RANLIB" \
+  ( cd "$SRC/zlib" && CHOST=aarch64-linux-ohos CC="$CC" CFLAGS="-O3 -fPIC" AR="$AR" RANLIB="$RANLIB" \
       ./configure --prefix="$PREFIX" --static && make -j"$JOBS" && make install )
   echo "==> pcre2"
   rm -rf "$SRC/pcre2" && mkdir -p "$SRC/pcre2" && tar -xzf "$DL/pcre2-$PCRE2_VER.tar.gz" -C "$SRC/pcre2" --strip-components=1
-  ( cd "$SRC/pcre2" && CC="$CC" CFLAGS=-fPIC AR="$AR" RANLIB="$RANLIB" \
+  ( cd "$SRC/pcre2" && CC="$CC" CFLAGS="-O3 -fPIC" AR="$AR" RANLIB="$RANLIB" \
       ./configure --host=aarch64-linux-gnu --prefix="$PREFIX" --disable-shared --enable-static \
         --disable-pcre2grep --disable-pcre2test && make -j"$JOBS" && make install )
   echo "==> libffi"
   rm -rf "$SRC/libffi" && mkdir -p "$SRC/libffi" && tar -xzf "$DL/libffi-$LIBFFI_VER.tar.gz" -C "$SRC/libffi" --strip-components=1
-  ( cd "$SRC/libffi" && CC="$CC" CFLAGS=-fPIC AR="$AR" RANLIB="$RANLIB" \
+  ( cd "$SRC/libffi" && CC="$CC" CFLAGS="-O3 -fPIC" AR="$AR" RANLIB="$RANLIB" \
       ./configure --host=aarch64-linux-gnu --prefix="$PREFIX" --disable-shared --enable-static \
       && make -j"$JOBS" && make install )
   echo "==> glib"
@@ -113,6 +119,22 @@ EOF
   cp -a "$WORK/glib-dest$PREFIX/." "$PREFIX/"
   rm -rf "$WORK/glib-dest"
 fi
+if [ ! -f "$PREFIX/lib/liblzma.a" ]; then
+  fetch "$XZ_URL" "xz-$XZ_VER.tar.gz" "$XZ_SHA"
+  echo "==> xz (liblzma)"
+  rm -rf "$SRC/xz" && mkdir -p "$SRC/xz" && tar -xzf "$DL/xz-$XZ_VER.tar.gz" -C "$SRC/xz" --strip-components=1
+  ( cd "$SRC/xz" && CC="$CC" CFLAGS="-O3 -fPIC" AR="$AR" RANLIB="$RANLIB" \
+      ./configure --host=aarch64-linux-gnu --prefix="$PREFIX" --disable-shared --enable-static \
+        --disable-xz --disable-xzdec --disable-lzmadec --disable-lzmainfo --disable-scripts --disable-doc --disable-nls \
+      && make -j"$JOBS" && make install )
+fi
+if [ ! -f "$PREFIX/lib/libzstd.a" ]; then
+  fetch "$ZSTD_URL" "zstd-$ZSTD_VER.tar.gz" "$ZSTD_SHA"
+  echo "==> zstd (libzstd)"
+  rm -rf "$SRC/zstd" && mkdir -p "$SRC/zstd" && tar -xzf "$DL/zstd-$ZSTD_VER.tar.gz" -C "$SRC/zstd" --strip-components=1
+  ( cd "$SRC/zstd/lib" && make -j"$JOBS" CC="$CC" CFLAGS="-O3 -fPIC" AR="$AR" RANLIB="$RANLIB" libzstd.a \
+      && make install-static install-includes PREFIX="$PREFIX" )
+fi
 
 # ---- QEMU linux-user as a dlopen()able shared library ----
 fetch "$QEMU_URL" "qemu-$QEMU_VER.tar.xz" "$QEMU_SHA"
@@ -132,7 +154,8 @@ export PATH="$NDK/llvm/bin:$PATH"
 rm -rf "$WORK/obj" && mkdir -p "$WORK/obj"
 ( cd "$WORK/obj" && \
   "$SRC/qemu/configure" --target-list=aarch64-linux-user --cross-prefix= --host-cc=cc \
-    --extra-cflags='-D__user= -D_LINUX_SYSINFO_H' \
+    --extra-cflags="-O3 -flto=thin -fomit-frame-pointer -fzero-call-used-regs=skip -march=armv8.2-a -I$PREFIX/include -D__user= -D_LINUX_SYSINFO_H" \
+    --extra-ldflags="-flto=thin -L$PREFIX/lib -llzma -lzstd" \
     --disable-system --disable-tools --disable-docs --disable-guest-agent --disable-plugins \
     --disable-brlapi --disable-curl --disable-gcrypt --disable-gnutls --disable-nettle \
     --disable-opengl --disable-seccomp --disable-vnc --disable-curses --disable-gtk \
