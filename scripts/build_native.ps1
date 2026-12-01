@@ -71,10 +71,13 @@ New-Item -ItemType Directory -Force $glibcRawDir | Out-Null
 $glibcShim = Join-Path $glibcRawDir 'libfs_shim_glibc.so'
 $zigArgs = @('cc', '-target', $cfg.ZigGlibc, '-shared', '-fPIC', '-O2', '-std=gnu11',
     '-DSTARSHELL_GLIBC_EXEC', '-Wno-pointer-bool-conversion',
+    '-fno-vectorize', '-fno-slp-vectorize', '-fno-builtin',
     '-I', '../elfloader', '-I', '../procmgr',
     'fs_shim.c', 'fs_shim_path.c', 'fs_shim_exec.c', 'fs_shim_tty.c',
     '../elfloader/elfloader.c', '../elfloader/qemu_dispatch.c',
     '../elfloader/guest_switch.S',
+    '../elfloader/static_gate.c', '../elfloader/static_gate_entry.S',
+    '../elfloader/static_rewrite.c',
     '-o', $glibcShim)
 Push-Location $shimDir
 try {
@@ -89,20 +92,27 @@ $procBuild = Join-Path $procDir "build\$Arch"
 New-Item -ItemType Directory -Force $procBuild | Out-Null
 Push-Location $procDir
 try {
-    foreach ($unit in @(@('procmgr.c', 'procmgr.o'), @('caps.c', 'caps.o'))) {
+    foreach ($unit in @(@('procmgr.c', 'procmgr.o'), @('caps.c', 'caps.o'), @('selftest.c', 'selftest.o'))) {
         & $clang @clangBase ('-I', '.', '-c', $unit[0], '-o', (Join-Path $procBuild $unit[1]))
         if ($LASTEXITCODE -ne 0) { throw "compile failed: $($unit[0])" }
     }
-    & $clang @clangBase ('-I', '.', '-c', '../elfloader/elfloader.c', '-o', (Join-Path $procBuild 'elfloader.o'))
+    $freestandingFlags = if ($Arch -eq 'arm64-v8a') { @('-mgeneral-regs-only', '-fno-builtin') } else { @('-fno-builtin') }
+    & $clang @clangBase @freestandingFlags ('-I', '.', '-c', '../elfloader/elfloader.c', '-o', (Join-Path $procBuild 'elfloader.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: elfloader.c' }
     & $clang @clangBase ('-I', '.', '-c', '../elfloader/qemu_dispatch.c', '-o', (Join-Path $procBuild 'qemu_dispatch.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: qemu_dispatch.c' }
     & $clang @clangBase ('-c', '../elfloader/guest_switch.S', '-o', (Join-Path $procBuild 'guest_switch.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: guest_switch.S' }
+    & $clang @clangBase @freestandingFlags ('-c', '../elfloader/static_gate.c', '-o', (Join-Path $procBuild 'static_gate.o'))
+    if ($LASTEXITCODE -ne 0) { throw 'compile failed: static_gate.c' }
+    & $clang @clangBase ('-c', '../elfloader/static_gate_entry.S', '-o', (Join-Path $procBuild 'static_gate_entry.o'))
+    if ($LASTEXITCODE -ne 0) { throw 'compile failed: static_gate_entry.S' }
+    & $clang @clangBase @freestandingFlags ('-c', '../elfloader/static_rewrite.c', '-o', (Join-Path $procBuild 'static_rewrite.o'))
+    if ($LASTEXITCODE -ne 0) { throw 'compile failed: static_rewrite.c' }
 } finally { Pop-Location }
 $archive = Join-Path $procBuild 'libprocmgr.a'
 Remove-Item -Force $archive -ErrorAction SilentlyContinue
-& $llvmAr rcs $archive (Join-Path $procBuild 'procmgr.o') (Join-Path $procBuild 'caps.o') (Join-Path $procBuild 'elfloader.o') (Join-Path $procBuild 'qemu_dispatch.o') (Join-Path $procBuild 'guest_switch.o')
+& $llvmAr rcs $archive (Join-Path $procBuild 'procmgr.o') (Join-Path $procBuild 'caps.o') (Join-Path $procBuild 'selftest.o') (Join-Path $procBuild 'elfloader.o') (Join-Path $procBuild 'qemu_dispatch.o') (Join-Path $procBuild 'guest_switch.o') (Join-Path $procBuild 'static_gate.o') (Join-Path $procBuild 'static_gate_entry.o') (Join-Path $procBuild 'static_rewrite.o')
 if ($LASTEXITCODE -ne 0) { throw 'archive failed' }
 Show-Hash $archive
 

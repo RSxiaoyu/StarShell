@@ -527,6 +527,10 @@ struct starshell_gate_hooks {
   long (*tty_open_hook)(const char *guest_path, int flags, mode_t mode, int *handled);
   long (*ioctl_hook)(int fd, unsigned long req, void *arg, int *handled);
   void (*close_hook)(int fd);
+  /* Invoked guest spelling of the execve() path, reported right before
+     execve_hook: the shim runs shebang scripts through the interpreter and
+     must pass the *invoked* name (addgroup -> adduser dispatch). */
+  void (*exec_name_hook)(const char *guest_path);
 };
 
 #if !IS_IN (rtld)
@@ -1808,6 +1812,19 @@ sg_fake_link_forget (const char *dst)
     }
 }
 
+/* Remember the invoked spelling and, for the shim, report it so a shebang
+   script keeps its own name instead of the resolved symlink target. */
+#if !IS_IN (rtld)
+static void
+sg_report_exec_name (const char *guest_path)
+{
+  if (__atomic_load_n (&g_hooks_set, __ATOMIC_ACQUIRE) && g_hooks.exec_name_hook
+      && guest_path)
+    g_hooks.exec_name_hook (guest_path);
+  sg_note_exec_guest_path (guest_path);
+}
+#endif
+
 
 long
 __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, long a5)
@@ -2976,7 +2993,7 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
                 return nrc;
               if (sg_is_passthrough (normalized))
                 {
-                  sg_note_exec_guest_path (normalized);
+                  sg_report_exec_name (normalized);
                   return g_hooks.execve_hook (normalized, (char *const *)a1,
                                               (char *const *)a2);
                 }
@@ -2985,11 +3002,11 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
                                          sizeof (host));
               if (rrc != 0)
                 return rrc;
-              sg_note_exec_guest_path (normalized);
+              sg_report_exec_name (normalized);
               return g_hooks.execve_hook (host, (char *const *)a1,
                                           (char *const *)a2);
             }
-          sg_note_exec_guest_path (pathname);
+          sg_report_exec_name (pathname);
           return g_hooks.execve_hook (pathname, (char *const *)a1,
                                       (char *const *)a2);
         }
@@ -3017,7 +3034,7 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
           int rrc = sg_resolve_path ((int)a0, pathname, 1, host, sizeof (host));
           if (rrc != 0)
             return rrc;
-          sg_note_exec_guest_path (pathname);
+          sg_report_exec_name (pathname);
           return g_hooks.execve_hook (host, (char *const *)a2,
                                       (char *const *)a3);
         }

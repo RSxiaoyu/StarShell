@@ -15,7 +15,24 @@ typedef struct {
     uint16_t phnum;
     uintptr_t interp_base;
     uintptr_t load_bias;
+    unsigned svc_sites; /* static-ELF svc #0 sites rewritten through the gate */
+    unsigned is_go_static; /* static ELF contains .gopclntab or .note.go.buildid */
 } starshell_elf_info_t;
+
+/** Cleans D-cache and invalidates I-cache for [start, start+len). */
+void starshell_flush_icache(uintptr_t start, size_t len);
+
+/**
+ * Emulates the kernel's execve() signal reset (handlers -> default except
+ * SIG_IGN, mask cleared, alternate stack disabled).  Raw rt_sigaction with the
+ * kernel struct layout: libc's sigaction()/signal() wrappers take glibc's
+ * abort rwlock for SIGABRT, and a posix_spawn child inherits that lock
+ * read-locked from its suspended parent, so the public wrapper would deadlock
+ * the child before it can run the guest.
+ */
+void starshell_reset_signal_state_for_exec(void);
+
+/** Assembly trampoline in guest_switch.S: sets sp = stack_top and branches to entry. */
 
 /**
  * Loads an AArch64 ELF64 binary (and optional PT_INTERP dynamic linker)
@@ -28,16 +45,6 @@ int starshell_elf_load_and_exec(const char *elf_path,
                                 int argc,
                                 char *const argv[],
                                 char *const envp[]);
-
-/**
- * Emulates the kernel's execve() signal reset (handlers -> default except
- * SIG_IGN, mask cleared, alternate stack disabled).  Uses the raw
- * rt_sigaction syscall with the kernel struct layout: libc's sigaction()/
- * signal() wrappers take glibc's abort rwlock for SIGABRT, which a
- * posix_spawn child inherits read-locked from its suspended parent, so the
- * public wrapper would deadlock the child before it can run the guest.
- */
-void starshell_reset_signal_state_for_exec(void);
 
 /** Assembly trampoline in guest_switch.S: sets sp = stack_top and branches to entry. */
 _Noreturn void starshell_guest_switch(uintptr_t entry, uintptr_t stack_top);

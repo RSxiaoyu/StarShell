@@ -102,6 +102,27 @@ static int is_elf_file(const char *path, char *resolved_out, size_t cap) {
     return (n == 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F');
 }
 
+/* Invoked guest spelling of the execve() path, reported by the syscall gate
+   right before the execve hook.  The gate resolves .starshell_sym sidecars, so
+   without this the shim would only see the resolved target; a shebang script
+   hands the interpreter this spelling, which is how tools dispatch on their own
+   name (Debian's /usr/sbin/addgroup is a symlink to adduser). */
+static char g_exec_name[PATH_MAX];
+static int g_exec_name_valid;
+
+void starshell_exec_name_hook(const char *guest_path) {
+    if (!guest_path || guest_path[0] != '/') {
+        g_exec_name_valid = 0;
+        return;
+    }
+    snprintf(g_exec_name, sizeof(g_exec_name), "%s", guest_path);
+    g_exec_name_valid = 1;
+}
+
+const char *starshell_exec_name_get(void) {
+    return g_exec_name_valid ? g_exec_name : NULL;
+}
+
 static int exec_script(const char *host_path, int argc, char *const argv[], char *const envp[]) {
     int fd = (int)syscall(SYS_openat, AT_FDCWD, host_path, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) return -errno;
@@ -131,40 +152,39 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
         }
     }
     if (!interp[0]) return -ENOEXEC;
-    char host_interp[PATH_MAX];
-    const char *mapped = starshell_remap_sys_path(interp, host_interp, sizeof(host_interp));
-    if (syscall(SYS_faccessat, AT_FDCWD, mapped, R_OK, 0) != 0) {
-        const char *slash = strrchr(interp, '/');
-        snprintf(host_interp, sizeof(host_interp), "%s/usr/bin/%s", starshell_guest_root(),
-                 slash ? slash + 1 : interp);
-        mapped = host_interp;
-        if (syscall(SYS_faccessat, AT_FDCWD, mapped, R_OK, 0) != 0) return -ENOENT;
-    }
     int new_argc = 0;
     char **new_argv = (char **)malloc(sizeof(char *) * (size_t)(argc + 4));
     if (!new_argv) return -ENOMEM;
-    new_argv[new_argc++] = (char *)mapped;
+    /* Hand the *guest* interpreter path back to execve: the syscall gate
+       resolves .starshell_sym sidecars (e.g. /bin/sh -> dash) and only then
+       gives the loader the real host file.  Mapping the interpreter to a
+       literal host path here would defeat that (/usr/bin/sh is a sidecar, so
+       the loader would fail with ENOENT for every "#!/bin/sh" script). */
+    new_argv[new_argc++] = (char *)interp;
     if (interp_arg[0]) new_argv[new_argc++] = interp_arg;
     char script_guest[PATH_MAX];
-    snprintf(script_guest, sizeof(script_guest), "%s", host_path);
-    starshell_strip_guest_root(script_guest);
-    /* POSIX passes the shebang interpreter the *invoked* name, and tools
-       dispatch on it: Debian's /usr/sbin/addgroup is a symlink to adduser and
-       only behaves as addgroup while that spelling survives the sidecar
-       resolution done by the syscall gate.  argv[0] carries it for shell PATH
-       lookups, so prefer it when it names the same guest target. */
-    if (argv && argv[0] && argv[0][0] == '/') {
-        char argv_host[PATH_MAX];
-        const char *mapped_argv = starshell_remap_sys_path(argv[0], argv_host, sizeof(argv_host));
-        if (strcmp(argv[0], script_guest) != 0 &&
-            syscall(SYS_faccessat, AT_FDCWD, mapped_argv, R_OK, 0) == 0) {
-            snprintf(script_guest, sizeof(script_guest), "%s", argv[0]);
+    const char *invoked = starshell_exec_name_get();
+    if (invoked) {
+        snprintf(script_guest, sizeof(script_guest), "%s", invoked);
+    } else {
+        snprintf(script_guest, sizeof(script_guest), "%s", host_path);
+        starshell_strip_guest_root(script_guest);
+        if (argv && argv[0] && argv[0][0] == '/') {
+            char argv_host[PATH_MAX];
+            const char *mapped_argv = starshell_remap_sys_path(argv[0], argv_host, sizeof(argv_host));
+            if (strcmp(argv[0], script_guest) != 0 &&
+                syscall(SYS_faccessat, AT_FDCWD, mapped_argv, R_OK, 0) == 0) {
+                snprintf(script_guest, sizeof(script_guest), "%s", argv[0]);
+            }
         }
     }
     new_argv[new_argc++] = script_guest;
     for (int i = 1; i < argc; i++) new_argv[new_argc++] = argv[i];
     new_argv[new_argc] = NULL;
-    int rc = starshell_elf_load_and_exec(mapped, new_argc, new_argv, envp);
+    /* Re-enter through execve(2) so the gate performs path virtualisation.  A
+       successful exec never returns; a failure is reported like the kernel. */
+    syscall(SYS_execve, interp, new_argv, envp);
+    int rc = -errno;
     free(new_argv);
     return rc;
 }

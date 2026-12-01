@@ -20,7 +20,7 @@ import { RuntimeShellState } from '../state/AppShellState';
 const DOMAIN = 0x0000;
 const TAG = 'testTag';
 
-export const GLIBC_BUILD_TAG: string = 'ohos-2.43-r7';
+export const GLIBC_BUILD_TAG: string = 'ohos-2.43-r9';
 export const ROOTFS_VERSION: string = 'ubuntu-26.04-r3';
 const ABI_ARM64: string = 'arm64-v8a';
 const ABI_X86_64: string = 'x86_64';
@@ -142,6 +142,14 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
     await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);
     await installRaw('scripts/e2e_journey.sh', `${sysroot}/usr/local/bin/e2e_journey.sh`, true);
     await installRaw('scripts/vt_visual_check.sh', `${sysroot}/usr/local/bin/vt_visual_check.sh`, true);
+    // Static svc-gate regression assets (experiment builds only).
+    try {
+      await installRaw('tests/static-gate/starcheck.sh', `${sysroot}/usr/local/bin/starcheck.sh`, true);
+      await installRaw('tests/static-gate/staticgate-go', `${sysroot}/usr/local/bin/staticgate-go`, true);
+      await installRaw('tests/static-gate/staticgate-asm', `${sysroot}/usr/local/bin/staticgate-asm`, true);
+    } catch (_err) {
+      hilog.info(DOMAIN, TAG, 'static-gate assets absent from rawfile');
+    }
     if (isX86(abi)) {
       // The emulator runs the stock Ubuntu glibc; only the libc-level fs shim
       // is needed (path relocation + sidecars), not a patched libc.
@@ -244,6 +252,18 @@ export async function initRuntimeAsync(ctx: common.UIAbilityContext, abi: string
   }
   await stageRuntimeAsync(ctx, abi);
   await ensureRootfsAsync(ctx, abi);
+  maybeRunStaticSelftest(ctx);
+}
+
+/** Regression scaffolding: run the staged guest self-check once (experiment assets only). */
+function maybeRunStaticSelftest(ctx: common.UIAbilityContext): void {
+  try {
+    const filesDir = ctx.filesDir;
+    termBridge.runStaticSelftest(filesDir, `${filesDir}/sysroot`);
+    hilog.info(DOMAIN, TAG, 'static selftest launched');
+  } catch (err) {
+    hilog.warn(DOMAIN, TAG, 'runStaticSelftest threw: %{public}s', JSON.stringify(err));
+  }
 }
 
 /** Copies/extracts the bundled Ubuntu base when it is not staged yet. */

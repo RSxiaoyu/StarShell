@@ -71,6 +71,14 @@ int starshell_session_reap(starshell_session_t *sess);
 /** Closes SoftPTY master fd, terminates the child (SIGTERM -> bounded wait -> SIGKILL), reaps, and frees. */
 void starshell_session_close(starshell_session_t *sess);
 
+/**
+ * Regression scaffolding: runs the staged guest bash on
+ * sysroot/usr/local/bin/starcheck.sh in a detached child, streams its output
+ * to hilog (tag StarShellSelfTest) and to files_dir/static-selftest.log, and
+ * reports the guest exit code.  Blocking; call off the UI thread.
+ */
+int starshell_selftest_run(const char *files_dir, const char *sysroot);
+
 #ifdef __cplusplus
 }
 #endif

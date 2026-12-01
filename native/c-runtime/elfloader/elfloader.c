@@ -1,20 +1,19 @@
 #define _GNU_SOURCE
 #include "elfloader.h"
+#include "static_gate.h"
+#include "static_rewrite.h"
+#include "freestanding.h"
 #include "qemu_host.h"
 
-#include <dirent.h>
-#include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <ucontext.h>
 
 #ifndef SYS_getdents64
 #if defined(__x86_64__)
@@ -23,33 +22,33 @@
 #define SYS_getdents64 61 /* aarch64 __NR_getdents64 */
 #endif
 #endif
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <ucontext.h>
-#include <unistd.h>
 
 #ifndef PR_SET_JIT
 #define PR_SET_JIT 0x6a6974L /* ASCII 'jit' */
+#endif
+#ifndef AT_CLKTCK
+#define AT_CLKTCK 17
+#endif
+#ifndef AT_HWCAP
+#define AT_HWCAP 16
+#endif
+#ifndef AT_HWCAP2
+#define AT_HWCAP2 26
 #endif
 
 #define PAGE_SZ 4096UL
 #define PAGE_DOWN(x) ((x) & ~(PAGE_SZ - 1))
 #define PAGE_UP(x)   (((x) + PAGE_SZ - 1) & ~(PAGE_SZ - 1))
 
-/* MAP_FIXED_NOREPLACE keeps ET_EXEC from silently clobbering a live host
-   mapping at its link-time address. Fall back to the value from <linux/mman.h>
-   on toolchains that predate the wrapper header. */
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
 
-/* Limits for untrusted ELF images: a malformed header must fail closed
-   (-ENOEXEC) before a single byte is mapped. */
 #define ELF_MAX_PHDRS      1024u
 #define ELF_MAX_LOAD_SEGS  64u
 #define ELF_MAX_LOAD_SPAN  (1024UL * 1024UL * 1024UL) /* 1 GiB of virtual span */
 
-static void flush_icache_range(uintptr_t start, size_t len) {
+void starshell_flush_icache(uintptr_t start, size_t len) {
 #if defined(__aarch64__)
     uintptr_t end = start + len;
     uintptr_t p;
@@ -72,17 +71,128 @@ extern char **starshell_env_merge(char *const envp[]) __attribute__((weak));
 
 static const char *env_lookup(char *const envp[], const char *key) {
     if (!envp) return NULL;
-    size_t key_len = strlen(key);
+    size_t key_len = ss_strlen(key);
     for (int i = 0; envp[i]; i++) {
-        if (strncmp(envp[i], key, key_len) == 0) return envp[i] + key_len;
+        if (ss_strncmp(envp[i], key, key_len) == 0) return envp[i] + key_len;
     }
     return NULL;
 }
 
-/* Defined with the exec-time snapshot helpers; declared here because the ELF
-   header buffer must already live outside the ET_EXEC clobber range. */
-static void *xmap(size_t bytes);
-static void xunmap(void *p, size_t bytes);
+static void el_log_str_rc(const char *prefix, const char *s, long rc) {
+    char b[512];
+    size_t p = 0;
+    ss_buf_append(b, sizeof(b), &p, prefix);
+    if (s) ss_buf_append(b, sizeof(b), &p, s);
+    ss_buf_append(b, sizeof(b), &p, " rc=");
+    ss_buf_append_dec(b, sizeof(b), &p, rc);
+    ss_buf_append(b, sizeof(b), &p, "\n");
+    ss_write_fd(2, b, p);
+}
+
+static void *xmap(size_t bytes) {
+    long r = ss_syscall6(SYS_mmap, 0, (long)bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return ss_sys_err(r) ? MAP_FAILED : (void *)r;
+}
+
+static void xunmap(void *p, size_t bytes) {
+    if (p && p != MAP_FAILED) (void)ss_syscall2(SYS_munmap, (long)p, (long)bytes);
+}
+
+static long el_mmap_raw(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    return ss_syscall6(SYS_mmap, (long)addr, (long)len, (long)prot,
+                       (long)flags, (long)fd, (long)off);
+}
+
+static int el_mprotect(void *addr, size_t len, int prot) {
+    return (int)ss_syscall3(SYS_mprotect, (long)addr, (long)len, (long)prot);
+}
+
+static long el_pread(int fd, void *buf, size_t len, off_t off) {
+    return ss_syscall4(SYS_pread64, (long)fd, (long)buf, (long)len, (long)off);
+}
+
+static void el_close(int fd) {
+    (void)ss_syscall1(SYS_close, (long)fd);
+}
+
+/* Resolve a guest-absolute path (like /lib/ld-linux-aarch64.so.1) inside
+ * sysroot, following .starshell_sym sidecars component-by-component. */
+static int el_resolve_guest_path(const char *sysroot, const char *guest_path,
+                                 char *out, size_t out_cap) {
+    if (!sysroot || !*sysroot || !guest_path || guest_path[0] != '/') return -EINVAL;
+    char cur[PATH_MAX];
+    size_t slen = ss_strlen(sysroot);
+    if (slen >= sizeof(cur)) return -ENAMETOOLONG;
+    ss_memcpy(cur, sysroot, slen);
+    cur[slen] = '\0';
+
+    char rel[PATH_MAX];
+    size_t rlen = ss_strlen(guest_path);
+    if (rlen >= sizeof(rel)) return -ENAMETOOLONG;
+    ss_memcpy(rel, guest_path, rlen + 1);
+
+    int depth = 0;
+    const char *p = rel;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        size_t seglen = (size_t)(p - seg);
+        if (seglen == 1 && seg[0] == '.') continue;
+        if (seglen == 2 && seg[0] == '.' && seg[1] == '.') {
+            while (slen > ss_strlen(sysroot) && cur[slen - 1] != '/') slen--;
+            if (slen > ss_strlen(sysroot) && cur[slen - 1] == '/') slen--;
+            cur[slen] = '\0';
+            continue;
+        }
+        if (slen + 1 + seglen >= sizeof(cur)) return -ENAMETOOLONG;
+        cur[slen++] = '/';
+        ss_memcpy(cur + slen, seg, seglen);
+        slen += seglen;
+        cur[slen] = '\0';
+
+        if (ss_syscall4(SYS_faccessat, AT_FDCWD, (long)cur, 0 /* F_OK */, 0) == 0) {
+            continue;
+        }
+        char sym[PATH_MAX];
+        if (slen + 14 >= sizeof(sym)) return -ENAMETOOLONG;
+        ss_memcpy(sym, cur, slen);
+        ss_memcpy(sym + slen, ".starshell_sym", 15);
+        long sfd = ss_syscall4(SYS_openat, AT_FDCWD, (long)sym, O_RDONLY | O_CLOEXEC, 0);
+        if (sfd < 0) continue;
+        char target[PATH_MAX];
+        long n = ss_syscall3(SYS_read, sfd, (long)target, (long)(sizeof(target) - 1));
+        el_close((int)sfd);
+        if (n <= 14 || ss_strncmp(target, "STARSHELL_SYM:", 14) != 0) continue;
+        while (n > 14 && (target[n - 1] == '\n' || target[n - 1] == '\r' || target[n - 1] == '\0')) n--;
+        target[n] = '\0';
+        const char *t = target + 14;
+        if (++depth > 16) return -ELOOP;
+
+        char next_rel[PATH_MAX];
+        size_t np = 0;
+        if (t[0] == '/') {
+            ss_buf_append(next_rel, sizeof(next_rel), &np, t);
+            slen = ss_strlen(sysroot);
+            ss_memcpy(cur, sysroot, slen);
+            cur[slen] = '\0';
+        } else {
+            while (slen > ss_strlen(sysroot) && cur[slen - 1] != '/') slen--;
+            if (slen > ss_strlen(sysroot) && cur[slen - 1] == '/') slen--;
+            cur[slen] = '\0';
+            ss_buf_append(next_rel, sizeof(next_rel), &np, t);
+        }
+        if (*p) ss_buf_append(next_rel, sizeof(next_rel), &np, p);
+        if (np + 1 >= sizeof(rel)) return -ENAMETOOLONG;
+        ss_memcpy(rel, next_rel, np + 1);
+        p = rel;
+    }
+    if (slen + 1 > out_cap) return -ENAMETOOLONG;
+    ss_memcpy(out, cur, slen + 1);
+    return 0;
+}
 
 static int elf_prot_to_mmap(uint32_t p_flags) {
     int prot = 0;
@@ -92,13 +202,10 @@ static int elf_prot_to_mmap(uint32_t p_flags) {
     return prot;
 }
 
-/* `off`/`len` come straight from the file; subtract instead of adding so the
-   containment check itself can never wrap. */
 static int elf_range_ok(uint64_t off, uint64_t len, uint64_t limit) {
     return off <= limit && len <= limit - off;
 }
 
-/* Header geometry that every later pread/mmap depends on. */
 static int validate_elf_ehdr(const Elf64_Ehdr *ehdr, uint64_t file_size) {
     if (ehdr->e_type != ET_EXEC && ehdr->e_type != ET_DYN) {
         return -ENOEXEC;
@@ -116,10 +223,6 @@ static int validate_elf_ehdr(const Elf64_Ehdr *ehdr, uint64_t file_size) {
     return 0;
 }
 
-/* Cross-checks the program headers against the real file size: PT_LOAD bounds,
-   p_filesz/p_memsz monotonicity, vaddr arithmetic and the PT_INTERP string.
-   On success it reports the PT_LOAD virtual span and the interpreter path
-   (empty when the image is static). Nothing is mapped when this fails. */
 static int validate_elf_image(int fd, const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
                               uint64_t file_size, uintptr_t *out_min_vaddr,
                               uintptr_t *out_max_vaddr, char *interp_path, size_t interp_cap) {
@@ -132,52 +235,72 @@ static int validate_elf_image(int fd, const Elf64_Ehdr *ehdr, const Elf64_Phdr *
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
         const Elf64_Phdr *ph = &phdrs[i];
         if (ph->p_type == PT_LOAD) {
-            if (ph->p_memsz == 0) {
-                continue; /* nothing to map or protect */
-            }
-            if (ph->p_filesz > ph->p_memsz) {
-                return -ENOEXEC;
-            }
-            if (!elf_range_ok(ph->p_offset, ph->p_filesz, file_size)) {
-                return -ENOEXEC;
-            }
-            if (ph->p_vaddr > (uint64_t)UINTPTR_MAX - ph->p_memsz) {
-                return -ENOEXEC; /* p_vaddr + p_memsz would wrap */
-            }
-            if (++load_segs > ELF_MAX_LOAD_SEGS) {
-                return -ENOEXEC;
-            }
-            if ((uintptr_t)ph->p_vaddr < min_vaddr) {
-                min_vaddr = (uintptr_t)ph->p_vaddr;
-            }
+            if (ph->p_memsz == 0) continue;
+            if (ph->p_filesz > ph->p_memsz) return -ENOEXEC;
+            if (!elf_range_ok(ph->p_offset, ph->p_filesz, file_size)) return -ENOEXEC;
+            if (ph->p_vaddr > (uint64_t)UINTPTR_MAX - ph->p_memsz) return -ENOEXEC;
+            if (++load_segs > ELF_MAX_LOAD_SEGS) return -ENOEXEC;
+            if ((uintptr_t)ph->p_vaddr < min_vaddr) min_vaddr = (uintptr_t)ph->p_vaddr;
             uintptr_t seg_end = (uintptr_t)(ph->p_vaddr + ph->p_memsz);
-            if (seg_end > max_vaddr) {
-                max_vaddr = seg_end;
-            }
+            if (seg_end > max_vaddr) max_vaddr = seg_end;
         } else if (ph->p_type == PT_INTERP && interp_path && interp_cap > 0) {
             if (ph->p_filesz == 0 || !elf_range_ok(ph->p_offset, ph->p_filesz, file_size)) {
                 return -ENOEXEC;
             }
             size_t len = ph->p_filesz < interp_cap ? (size_t)ph->p_filesz : interp_cap - 1;
-            if (pread(fd, interp_path, len, (off_t)ph->p_offset) != (ssize_t)len) {
+            if (el_pread(fd, interp_path, len, (off_t)ph->p_offset) != (long)len) {
                 return -ENOEXEC;
             }
             interp_path[len] = '\0';
         }
     }
-    if (load_segs == 0 || min_vaddr >= max_vaddr) {
-        return -ENOEXEC;
-    }
-    /* PAGE_UP(max_vaddr) and the resulting span must not wrap. */
-    if (max_vaddr > UINTPTR_MAX - (PAGE_SZ - 1)) {
-        return -ENOEXEC;
-    }
-    if (PAGE_UP(max_vaddr) - PAGE_DOWN(min_vaddr) > (uintptr_t)ELF_MAX_LOAD_SPAN) {
-        return -ENOEXEC;
-    }
+    if (load_segs == 0 || min_vaddr >= max_vaddr) return -ENOEXEC;
+    if (max_vaddr > UINTPTR_MAX - (PAGE_SZ - 1)) return -ENOEXEC;
+    if (PAGE_UP(max_vaddr) - PAGE_DOWN(min_vaddr) > (uintptr_t)ELF_MAX_LOAD_SPAN) return -ENOEXEC;
     *out_min_vaddr = min_vaddr;
     *out_max_vaddr = max_vaddr;
     return 0;
+}
+
+static unsigned detect_go_static(int fd, const Elf64_Ehdr *ehdr, uint64_t file_size) {
+    if (ehdr->e_shentsize != sizeof(Elf64_Shdr) || ehdr->e_shnum == 0 ||
+        ehdr->e_shnum > 4096 || ehdr->e_shoff == 0 ||
+        ehdr->e_shstrndx >= ehdr->e_shnum) {
+        return 0;
+    }
+    uint64_t sh_bytes = (uint64_t)ehdr->e_shnum * sizeof(Elf64_Shdr);
+    if (ehdr->e_shoff > file_size || sh_bytes > file_size - ehdr->e_shoff) return 0;
+    Elf64_Shdr *shdrs = (Elf64_Shdr *)xmap((size_t)sh_bytes);
+    if (shdrs == MAP_FAILED) return 0;
+    unsigned found = 0;
+    if (el_pread(fd, shdrs, (size_t)sh_bytes, (off_t)ehdr->e_shoff) == (long)sh_bytes) {
+        const Elf64_Shdr *strsh = &shdrs[ehdr->e_shstrndx];
+        if (strsh->sh_size > 0 && strsh->sh_size <= 1024 * 1024 &&
+            strsh->sh_offset <= file_size &&
+            strsh->sh_size <= file_size - strsh->sh_offset) {
+            char *strtab = (char *)xmap((size_t)strsh->sh_size);
+            if (strtab != MAP_FAILED) {
+                if (el_pread(fd, strtab, (size_t)strsh->sh_size, (off_t)strsh->sh_offset) ==
+                    (long)strsh->sh_size) {
+                    for (uint16_t i = 0; i < ehdr->e_shnum; i++) {
+                        uint32_t off = shdrs[i].sh_name;
+                        if (off >= strsh->sh_size) continue;
+                        size_t max_len = (size_t)(strsh->sh_size - off);
+                        const char *name = strtab + off;
+                        if (ss_strnlen(name, max_len) == max_len) continue;
+                        if (ss_strcmp(name, ".gopclntab") == 0 ||
+                            ss_strcmp(name, ".note.go.buildid") == 0) {
+                            found = 1;
+                            break;
+                        }
+                    }
+                }
+                xunmap(strtab, (size_t)strsh->sh_size);
+            }
+        }
+    }
+    xunmap(shdrs, (size_t)sh_bytes);
+    return found;
 }
 
 static int load_elf_image(const char *path,
@@ -185,17 +308,18 @@ static int load_elf_image(const char *path,
                           char *interp_path,
                           size_t interp_cap,
                           void **mapped_base,
-                          size_t *mapped_span) {
-    int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) {
-        int err = errno;
-        dprintf(STDERR_FILENO, "[elfloader] open %s failed errno=%d\n", path, err);
-        return -err;
+                          size_t *mapped_span,
+                          int force_rewrite) {
+    long fd_raw = ss_syscall4(SYS_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd_raw < 0) {
+        el_log_str_rc("[elfloader] open failed: ", path, fd_raw);
+        return (int)fd_raw;
     }
+    int fd = (int)fd_raw;
 
     Elf64_Ehdr ehdr;
-    if (pread(fd, &ehdr, sizeof(ehdr), 0) != (ssize_t)sizeof(ehdr)) {
-        close(fd);
+    if (el_pread(fd, &ehdr, sizeof(ehdr), 0) != (long)sizeof(ehdr)) {
+        el_close(fd);
         return -ENOEXEC;
     }
 #if defined(__aarch64__)
@@ -205,38 +329,39 @@ static int load_elf_image(const char *path,
 #else
 #error "elfloader: unsupported architecture"
 #endif
-    if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+    if (ss_memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
         ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT ||
         ehdr.e_machine != expected_machine) {
-        close(fd);
+        el_close(fd);
         return -ENOEXEC;
     }
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        close(fd);
+    if (ss_syscall2(SYS_fstat, (long)fd, (long)&st) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        el_close(fd);
         return -ENOEXEC;
     }
     uint64_t file_size = (uint64_t)st.st_size;
 
     int rc = validate_elf_ehdr(&ehdr, file_size);
     if (rc != 0) {
-        close(fd);
+        el_close(fd);
         return rc;
     }
 
     size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
     Elf64_Phdr *phdrs = xmap(ph_bytes);
     if (phdrs == MAP_FAILED) {
-        close(fd);
+        el_close(fd);
         return -ENOMEM;
     }
-    if (pread(fd, phdrs, ph_bytes, (off_t)ehdr.e_phoff) != (ssize_t)ph_bytes) {
-        munmap(phdrs, ph_bytes);
-        close(fd);
+    if (el_pread(fd, phdrs, ph_bytes, (off_t)ehdr.e_phoff) != (long)ph_bytes) {
+        xunmap(phdrs, ph_bytes);
+        el_close(fd);
         return -ENOEXEC;
     }
 
@@ -245,43 +370,29 @@ static int load_elf_image(const char *path,
     rc = validate_elf_image(fd, &ehdr, phdrs, file_size, &min_vaddr, &max_vaddr,
                             interp_path, interp_cap);
     if (rc != 0) {
-        munmap(phdrs, ph_bytes);
-        close(fd);
+        xunmap(phdrs, ph_bytes);
+        el_close(fd);
         return rc;
     }
 
     size_t total_span = PAGE_UP(max_vaddr) - PAGE_DOWN(min_vaddr);
-
-    /* ET_EXEC must land on its link-time addresses. Prefer
-       MAP_FIXED_NOREPLACE so a colliding host mapping fails with EEXIST
-       instead of being silently replaced; pre-4.17 kernels return EINVAL for
-       the unknown flag, so fall back to MAP_FIXED exactly once. */
     void *hint = (ehdr.e_type == ET_DYN) ? NULL : (void *)PAGE_DOWN(min_vaddr);
     int map_flags = MAP_PRIVATE | MAP_ANONYMOUS;
-    if (ehdr.e_type == ET_EXEC) {
-        map_flags |= MAP_FIXED_NOREPLACE;
-    }
-    void *base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
-    if (base == MAP_FAILED && ehdr.e_type == ET_EXEC && errno == EINVAL) {
+    if (ehdr.e_type == ET_EXEC) map_flags |= MAP_FIXED_NOREPLACE;
+
+    long base_raw = el_mmap_raw(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+    if (ss_sys_err(base_raw) && ehdr.e_type == ET_EXEC &&
+        (base_raw == -EINVAL || base_raw == -EEXIST)) {
         map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
-        base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+        base_raw = el_mmap_raw(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
     }
-    if (base == MAP_FAILED && ehdr.e_type == ET_EXEC && errno == EEXIST) {
-        /* The exec child inherits the app address space, and on HarmonyOS the
-           app image itself can occupy the low link-time base of non-PIE guest
-           binaries (python3.14 / gcc-15 / cc1 at 0x400000). Replace the
-           overlapping inherited range atomically with MAP_FIXED: a separate
-           munmap() would leave a window where the range is unmapped, and a
-           posix_spawn child executing cc1 faulted inside that window. */
-        map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
-        base = mmap(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+    if (ss_sys_err(base_raw)) {
+        el_log_str_rc("[elfloader] image mmap failed: ", path, base_raw);
+        xunmap(phdrs, ph_bytes);
+        el_close(fd);
+        return (int)base_raw;
     }
-    if (base == MAP_FAILED) {
-        int err = errno;
-        munmap(phdrs, ph_bytes);
-        close(fd);
-        return -err;
-    }
+    void *base = (void *)base_raw;
 
     uintptr_t load_bias = (ehdr.e_type == ET_DYN)
                               ? ((uintptr_t)base - PAGE_DOWN(min_vaddr))
@@ -291,46 +402,68 @@ static int load_elf_image(const char *path,
         if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
         uintptr_t seg_start = load_bias + phdrs[i].p_vaddr;
         if (phdrs[i].p_filesz > 0) {
-            ssize_t got = pread(fd, (void *)seg_start, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset);
-            if (got != (ssize_t)phdrs[i].p_filesz) {
-                munmap(base, total_span);
-                munmap(phdrs, ph_bytes);
-                close(fd);
+            long got = el_pread(fd, (void *)seg_start, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset);
+            if (got != (long)phdrs[i].p_filesz) {
+                xunmap(base, total_span);
+                xunmap(phdrs, ph_bytes);
+                el_close(fd);
                 return -EIO;
             }
         }
+    }
+
+    unsigned gated_sites = 0;
+    unsigned is_go_static = 0;
+    int is_pure_static = (interp_path && interp_cap > 0 && interp_path[0] == '\0');
+    if ((force_rewrite || is_pure_static) && starshell_static_gate_init() == 0) {
+        int gsites = starshell_static_rewrite(fd, &ehdr, phdrs, load_bias,
+                                              min_vaddr, max_vaddr, base,
+                                              total_span);
+        if (gsites < 0) {
+            el_log_str_rc("[elfloader] static gate rewrite failed: ", path, gsites);
+            xunmap(base, total_span);
+            xunmap(phdrs, ph_bytes);
+            el_close(fd);
+            return gsites;
+        }
+        gated_sites = (unsigned)gsites;
+        if (is_pure_static && gated_sites > 0) {
+            is_go_static = detect_go_static(fd, &ehdr, (uint64_t)st.st_size);
+        }
+    }
+
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+        uintptr_t seg_start = load_bias + phdrs[i].p_vaddr;
         int prot = elf_prot_to_mmap(phdrs[i].p_flags);
         uintptr_t page_start = PAGE_DOWN(seg_start);
         uintptr_t page_end = PAGE_UP(seg_start + phdrs[i].p_memsz);
         if (prot & PROT_EXEC) {
-            flush_icache_range(page_start, page_end - page_start);
-            prctl(PR_SET_JIT, 0, 0, 0, 0);
-            int mrc = mprotect((void *)page_start, page_end - page_start, prot);
-            int merr = errno;
+            starshell_flush_icache(page_start, page_end - page_start);
+            (void)ss_syscall5(SYS_prctl, PR_SET_JIT, 0, 0, 0, 0);
+            int mrc = el_mprotect((void *)page_start, page_end - page_start, prot);
             if (mrc != 0 && (prot & PROT_WRITE)) {
-                mrc = mprotect((void *)page_start, page_end - page_start, prot & ~PROT_WRITE);
-                merr = errno;
+                mrc = el_mprotect((void *)page_start, page_end - page_start, prot & ~PROT_WRITE);
             }
             if (mrc != 0) {
-                munmap(base, total_span);
-                munmap(phdrs, ph_bytes);
-                close(fd);
-                return -merr;
+                el_log_str_rc("[elfloader] exec mprotect failed: ", path, mrc);
+                xunmap(base, total_span);
+                xunmap(phdrs, ph_bytes);
+                el_close(fd);
+                return mrc;
             }
-        } else if (mprotect((void *)page_start, page_end - page_start, prot) != 0) {
-            int err = errno;
-            munmap(base, total_span);
-            munmap(phdrs, ph_bytes);
-            close(fd);
-            return -err;
+        } else {
+            int mrc = el_mprotect((void *)page_start, page_end - page_start, prot);
+            if (mrc != 0) {
+                el_log_str_rc("[elfloader] data mprotect failed: ", path, mrc);
+                xunmap(base, total_span);
+                xunmap(phdrs, ph_bytes);
+                el_close(fd);
+                return mrc;
+            }
         }
     }
 
-    /* e_phoff is a file offset. Translate it to the virtual address of the
-       program headers through the PT_LOAD segment that contains them; for
-       ET_DYN the first segment usually maps offset 0 at vaddr 0, but ET_EXEC
-       binaries (e.g. Ubuntu's python3.12) map it at 0x400000, where a raw
-       e_phoff would point into unmapped memory and crash the guest ld.so. */
     uintptr_t phdr_vaddr = ehdr.e_phoff;
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
         if (phdrs[i].p_type != PT_LOAD) continue;
@@ -346,15 +479,16 @@ static int load_elf_image(const char *path,
     out->phent = ehdr.e_phentsize;
     out->phnum = ehdr.e_phnum;
     out->load_bias = load_bias;
+    out->svc_sites = gated_sites;
+    out->is_go_static = is_go_static;
     if (mapped_base) *mapped_base = base;
     if (mapped_span) *mapped_span = total_span;
 
-    munmap(phdrs, ph_bytes);
-    close(fd);
+    xunmap(phdrs, ph_bytes);
+    el_close(fd);
     return 0;
 }
 
-/* Kernel-side sigaction layout (asm-generic): handler, flags, restorer, mask. */
 struct starshell_kernel_sigaction {
     void (*handler)(int);
     unsigned long flags;
@@ -365,35 +499,8 @@ struct starshell_kernel_sigaction {
 static int starshell_raw_rt_sigaction(int sig,
                                       const struct starshell_kernel_sigaction *act,
                                       struct starshell_kernel_sigaction *oact) {
-    return (int)syscall(SYS_rt_sigaction, sig, act, oact, sizeof(unsigned long));
-}
-
-/* Emulate the kernel's execve() signal reset: handlers other than SIG_IGN go
-   back to SIG_DFL, the mask is cleared and the alternate stack is dropped.
-   The kernel layout is used on purpose: libc's sigaction()/signal() wrappers
-   take glibc's abort rwlock for SIGABRT, and a posix_spawn child inherits that
-   lock read-locked from the suspended parent (__spawni holds it across clone),
-   so the public wrapper deadlocks the spawned child before it can run. */
-void starshell_reset_signal_state_for_exec(void) {
-    for (int sig = 1; sig <= 64; sig++) {
-        if (sig == SIGKILL || sig == SIGSTOP) continue;
-        struct starshell_kernel_sigaction cur;
-        memset(&cur, 0, sizeof(cur));
-        if (starshell_raw_rt_sigaction(sig, NULL, &cur) != 0) continue;
-        if (cur.handler != SIG_DFL && cur.handler != SIG_IGN) {
-            struct starshell_kernel_sigaction dfl;
-            memset(&dfl, 0, sizeof(dfl));
-            dfl.handler = SIG_DFL;
-            starshell_raw_rt_sigaction(sig, &dfl, NULL);
-        }
-    }
-    sigset_t empty_mask;
-    sigemptyset(&empty_mask);
-    sigprocmask(SIG_SETMASK, &empty_mask, NULL);
-    stack_t dis_ss;
-    memset(&dis_ss, 0, sizeof(dis_ss));
-    dis_ss.ss_flags = SS_DISABLE;
-    sigaltstack(&dis_ss, NULL);
+    return (int)ss_syscall4(SYS_rt_sigaction, sig, (long)act, (long)oact,
+                            (long)sizeof(unsigned long));
 }
 
 static void crash_dbg_handler(int sig, siginfo_t *info, void *uctx) {
@@ -404,60 +511,35 @@ static void crash_dbg_handler(int sig, siginfo_t *info, void *uctx) {
 #endif
     uint32_t insn = 0;
     if (pc >= 4096) insn = *(volatile uint32_t *)pc;
-    dprintf(STDERR_FILENO, "[STARSHELL_CRASH_DBG] pid=%d sig=%d addr=%p pc=%p insn=0x%08x\n",
-            (int)getpid(), sig, info ? info->si_addr : NULL, (void *)pc, insn);
-    int mfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (mfd >= 0) {
-        char mbuf[4096];
-        ssize_t n = read(mfd, mbuf, sizeof(mbuf) - 1);
-        if (n > 0) {
-            mbuf[n] = '\0';
-            char *line = mbuf;
-            while (line && *line) {
-                char *nl = strchr(line, '\n');
-                if (nl) *nl = '\0';
-                unsigned long lo = 0, hi = 0;
-                if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && pc >= lo && pc < hi) {
-                    dprintf(STDERR_FILENO, "[STARSHELL_CRASH_DBG] map: %s (off=0x%lx)\n",
-                            line, (unsigned long)(pc - lo));
-                    break;
-                }
-                line = nl ? nl + 1 : NULL;
-            }
-        }
-        close(mfd);
-    }
-    {
-        struct starshell_kernel_sigaction dfl;
-        memset(&dfl, 0, sizeof(dfl));
-        dfl.handler = SIG_DFL;
-        starshell_raw_rt_sigaction(sig, &dfl, NULL);
-    }
-}
+    char b[256];
+    size_t p = 0;
+    ss_buf_append(b, sizeof(b), &p, "[STARSHELL_CRASH_DBG] pid=");
+    ss_buf_append_dec(b, sizeof(b), &p, ss_syscall0(SYS_getpid));
+    ss_buf_append(b, sizeof(b), &p, " sig=");
+    ss_buf_append_dec(b, sizeof(b), &p, sig);
+    ss_buf_append(b, sizeof(b), &p, " addr=0x");
+    ss_buf_append_hex(b, sizeof(b), &p, (unsigned long)(info ? (uintptr_t)info->si_addr : 0));
+    ss_buf_append(b, sizeof(b), &p, " pc=0x");
+    ss_buf_append_hex(b, sizeof(b), &p, (unsigned long)pc);
+    ss_buf_append(b, sizeof(b), &p, " insn=0x");
+    ss_buf_append_hex(b, sizeof(b), &p, (unsigned long)insn);
+    ss_buf_append(b, sizeof(b), &p, "\n");
+    ss_write_fd(2, b, p);
 
-/* The ET_EXEC collision fallback below clears the inherited low image (e.g.
-   appspawn + the host libc brk heap around 0x400000) so a non-PIE guest can
-   land on its link-time base. Any loader state that must survive that mapping
-   is therefore allocated with mmap(NULL), which the kernel places high, never
-   with malloc/strdup. This keeps argv/envp/elf_path/ProgramHeaders valid even
-   though the low heap may be unmapped (cc1 is ~47 MB and does clobber it). */
-static void *xmap(size_t bytes) {
-    return mmap(NULL, bytes, PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-}
-
-static void xunmap(void *p, size_t bytes) {
-    if (p && p != MAP_FAILED) munmap(p, bytes);
+    struct starshell_kernel_sigaction dfl;
+    ss_memset(&dfl, 0, sizeof(dfl));
+    dfl.handler = SIG_DFL;
+    starshell_raw_rt_sigaction(sig, &dfl, NULL);
 }
 
 static void free_str_mmap(char *s) {
-    if (s && s != MAP_FAILED) xunmap(s, strlen(s) + 1);
+    if (s && s != MAP_FAILED) xunmap(s, ss_strlen(s) + 1);
 }
 
 static char *dup_str_mmap(const char *s) {
-    size_t len = strlen(s) + 1;
+    size_t len = ss_strlen(s) + 1;
     char *copy = xmap(len);
-    if (copy != MAP_FAILED) memcpy(copy, s, len);
+    if (copy != MAP_FAILED) ss_memcpy(copy, s, len);
     return copy;
 }
 
@@ -465,7 +547,7 @@ static void free_strv(char **v) {
     if (!v) return;
     size_t n = 0;
     for (; v[n]; n++) {
-        if (v[n] != MAP_FAILED) xunmap(v[n], strlen(v[n]) + 1);
+        if (v[n] != MAP_FAILED) xunmap(v[n], ss_strlen(v[n]) + 1);
     }
     xunmap(v, (n + 1) * sizeof(char *));
 }
@@ -479,7 +561,7 @@ static char **dup_strv(char *const src[], int *count) {
         return NULL;
     }
     for (int i = 0; i < n; i++) {
-        size_t len = strlen(src[i]) + 1;
+        size_t len = ss_strlen(src[i]) + 1;
         copy[i] = xmap(len);
         if (copy[i] == MAP_FAILED) {
             copy[i] = NULL;
@@ -487,150 +569,119 @@ static char **dup_strv(char *const src[], int *count) {
             *count = -1;
             return NULL;
         }
-        memcpy(copy[i], src[i], len);
+        ss_memcpy(copy[i], src[i], len);
     }
     copy[n] = NULL;
     *count = n;
     return copy;
 }
 
-/* ---- Pure static ELF dispatch (no PT_INTERP) ------------------------------
- *
- * Static binaries bypass glibc/ld.so and issue raw svc #0, so they cannot run
- * in-process on the sandbox.  Instead the already-forked guest child loads the
- * optional user-mode emulator (libqemu_aarch64.so) and hands the guest image to
- * it.  The host parent process must never dlopen this library. */
-
-/* Classify an ELF from its header + program headers without mapping the image:
-   a pure static ELF (no PT_INTERP) is dispatched to the emulator, which maps and
-   reads the file itself.  Returns 1 static, 0 dynamic, or a negative errno. */
-static int elf_detect_static(const char *path) {
-    int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) {
-        int err = errno;
-        dprintf(STDERR_FILENO, "[elfloader] open %s failed errno=%d\n", path, err);
-        return -err;
-    }
-
-    Elf64_Ehdr ehdr;
-    if (pread(fd, &ehdr, sizeof(ehdr), 0) != (ssize_t)sizeof(ehdr)) {
-        close(fd);
-        return -ENOEXEC;
-    }
-#if defined(__aarch64__)
-    const uint16_t expected_machine = EM_AARCH64;
-#elif defined(__x86_64__)
-    const uint16_t expected_machine = EM_X86_64;
-#else
-#error "elfloader: unsupported architecture"
-#endif
-    if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
-        ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
-        ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
-        ehdr.e_version != EV_CURRENT ||
-        ehdr.e_machine != expected_machine) {
-        close(fd);
-        return -ENOEXEC;
-    }
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        close(fd);
-        return -ENOEXEC;
-    }
-    int rc = validate_elf_ehdr(&ehdr, (uint64_t)st.st_size);
-    if (rc != 0) {
-        close(fd);
-        return rc;
-    }
-
-    size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
-    Elf64_Phdr *phdrs = xmap(ph_bytes);
-    if (phdrs == MAP_FAILED) {
-        close(fd);
-        return -ENOMEM;
-    }
-    if (pread(fd, phdrs, ph_bytes, (off_t)ehdr.e_phoff) != (ssize_t)ph_bytes) {
-        munmap(phdrs, ph_bytes);
-        close(fd);
-        return -ENOEXEC;
-    }
-
-    int dynamic = 0;
-    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        if (phdrs[i].p_type == PT_INTERP) {
-            dynamic = 1;
-            break;
-        }
-    }
-    munmap(phdrs, ph_bytes);
-    close(fd);
-    return dynamic ? 0 : 1;
-}
-
-/* Hand a pure static image to the in-process user-mode emulator.  A clean
-   guest exit never returns (the emulator exits the process); a negative errno
-   means the emulator could not be started. */
-static int dispatch_static_emulator(const char *elf_path, int argc,
-                                    char *const argv[], char *const envp[]) {
-    const char *qemu_dbg = env_lookup(envp, "STARSHELL_QEMU_DBG=");
-    int qemu_rc;
-#ifdef STARSHELL_GLIBC_EXEC
-    /* Guest (glibc) process: the OHOS-built emulator library cannot be loaded
-     * by the guest loader, so hand off through the musl runtime published in
-     * STARSHELL_HOST_OPS. */
-    if (qemu_dbg && *qemu_dbg && qemu_dbg[0] != '0') {
-        dprintf(STDERR_FILENO,
-                "[elfloader] qemu static (guest bridge): %s (%u args)\n",
-                elf_path, (unsigned)argc);
-    }
-    qemu_rc = starshell_qemu_guest_dispatch(elf_path, argc, argv, envp);
-#else
-    if (qemu_dbg && *qemu_dbg && qemu_dbg[0] != '0') {
-        dprintf(STDERR_FILENO,
-                "[elfloader] qemu static: %s (%u args) via %s\n",
-                elf_path, (unsigned)argc, STARSHELL_QEMU_LIB);
-    }
-    qemu_rc = starshell_qemu_host_dispatch(elf_path, argc, argv, envp);
-#endif
-    /* The emulator normally hands the guest to exit_group() and never returns;
-     * a non-negative return is only a defensive fallback meaning the guest
-     * process is done. */
-    if (qemu_rc >= 0) _exit(qemu_rc);
-    dprintf(STDERR_FILENO, "[elfloader] static ELF %s: emulator failed rc=%d\n",
-            elf_path, qemu_rc);
-    return qemu_rc;
-}
-
 /* Release every mapping created before the guest stack layout was rejected. */
 static int stack_layout_fail(char *path_copy, char **argv_copy, char **envp_copy,
                              void *main_base, size_t main_span, void *ld_base,
-                             size_t ld_span, void *stack_mem, size_t stack_sz,
-                             void *guest_vec, size_t guest_vec_sz) {
-    if (guest_vec && guest_vec != MAP_FAILED) xunmap(guest_vec, guest_vec_sz);
-    if (stack_mem && stack_mem != MAP_FAILED) munmap(stack_mem, stack_sz);
-    if (ld_base && ld_span) munmap(ld_base, ld_span);
-    if (main_base && main_span) munmap(main_base, main_span);
+                             size_t ld_span, void *stack_mem, size_t stack_sz) {
+    xunmap(stack_mem, stack_sz);
+    if (ld_base && ld_span) xunmap(ld_base, ld_span);
+    if (main_base && main_span) xunmap(main_base, main_span);
     free_str_mmap(path_copy);
     free_strv(argv_copy);
     free_strv(envp_copy);
     return -E2BIG;
 }
 
+/* Emulate the kernel's execve() signal reset.  Kept exported because the QEMU
+   child bridge reuses it before handing an image to the emulator. */
+void starshell_reset_signal_state_for_exec(void) {
+    for (int sig = 1; sig <= 64; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP) continue;
+        struct starshell_kernel_sigaction cur;
+        ss_memset(&cur, 0, sizeof(cur));
+        if (starshell_raw_rt_sigaction(sig, NULL, &cur) != 0) continue;
+        if (cur.handler != SIG_DFL && cur.handler != SIG_IGN) {
+            struct starshell_kernel_sigaction dfl;
+            ss_memset(&dfl, 0, sizeof(dfl));
+            dfl.handler = SIG_DFL;
+            starshell_raw_rt_sigaction(sig, &dfl, NULL);
+        }
+    }
+    {
+        unsigned long empty_mask = 0;
+        (void)ss_syscall4(SYS_rt_sigprocmask, SIG_SETMASK, (long)&empty_mask, 0,
+                          (long)sizeof(unsigned long));
+    }
+    {
+        stack_t dis_ss;
+        ss_memset(&dis_ss, 0, sizeof(dis_ss));
+        dis_ss.ss_flags = SS_DISABLE;
+        (void)ss_syscall2(SYS_sigaltstack, (long)&dis_ss, 0);
+    }
+}
+
+/* Classify an ELF from its header/program headers without mapping it: 1 for a
+   pure static image (no PT_INTERP), 0 for a dynamic one, or a negative errno.
+   Only the svc-gate-unavailable fallback needs this pre-probe. */
+static int elf_probe_pure_static(const char *path) {
+    long fd = ss_syscall4(SYS_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return (int)fd;
+    Elf64_Ehdr ehdr;
+    if (el_pread((int)fd, &ehdr, sizeof(ehdr), 0) != (long)sizeof(ehdr) ||
+        ss_memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 || ehdr.e_phnum == 0 ||
+        ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+        (uint64_t)ehdr.e_phnum * sizeof(Elf64_Phdr) > 65536) {
+        el_close((int)fd);
+        return -ENOEXEC;
+    }
+    size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
+    Elf64_Phdr *phdrs = (Elf64_Phdr *)xmap(ph_bytes);
+    if (phdrs == MAP_FAILED) {
+        el_close((int)fd);
+        return -ENOMEM;
+    }
+    int pure = 1;
+    if (el_pread((int)fd, phdrs, ph_bytes, (off_t)ehdr.e_phoff) != (long)ph_bytes) {
+        pure = -ENOEXEC;
+    } else {
+        for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+            if (phdrs[i].p_type == PT_INTERP) {
+                pure = 0;
+                break;
+            }
+        }
+    }
+    xunmap(phdrs, ph_bytes);
+    el_close((int)fd);
+    return pure;
+}
+
+/* Hand a pure static image to the optional user-mode emulator.  A clean guest
+   exit never returns (the emulator exits the process); a negative errno means
+   the emulator could not be started.  Only used when the svc gate cannot be
+   installed (e.g. no ARMv8.1 LSE atomics), so the fast gate path stays primary. */
+static int dispatch_static_emulator(const char *elf_path, int argc,
+                                    char *const argv[], char *const envp[]) {
+    const char *qemu_dbg = env_lookup(envp, "STARSHELL_QEMU_DBG=");
+    int qemu_rc;
+    if (qemu_dbg && *qemu_dbg && qemu_dbg[0] != '0')
+        el_log_str_rc("[elfloader] qemu static: ", elf_path, 0);
+#ifdef STARSHELL_GLIBC_EXEC
+    qemu_rc = starshell_qemu_guest_dispatch(elf_path, argc, argv, envp);
+#else
+    qemu_rc = starshell_qemu_host_dispatch(elf_path, argc, argv, envp);
+#endif
+    if (qemu_rc >= 0) (void)ss_syscall1(SYS_exit_group, (long)qemu_rc);
+    el_log_str_rc("[elfloader] static ELF emulator failed: ", elf_path, qemu_rc);
+    return qemu_rc;
+}
+
 int starshell_elf_load_and_exec(const char *elf_path,
                                 int argc,
                                 char *const argv[],
                                 char *const envp[]) {
-    /* Defense in depth: even if a caller bypassed the shim's exec wrappers
-       (clearenv, hand-built envp, direct loader use), restore the runtime
-       baseline before resolving the interpreter and building the guest env. */
-    if (starshell_env_merge) {
-        char **merged = starshell_env_merge(envp ? envp : environ);
+    const char *pre_full = env_lookup(envp, "STARSHELL_FULL_SVC_REWRITE=");
+    if ((!pre_full || pre_full[0] != '1') && starshell_env_merge) {
+        char **merged = starshell_env_merge(envp);
         if (merged) envp = (char *const *)merged;
     }
-    /* Snapshot the caller's argv/envp/path before load_elf_image() may clear an
-       inherited ET_EXEC image at the guest base (see dup_strv). */
     char *path_copy = dup_str_mmap(elf_path ? elf_path : "");
     int argc_copy = 0;
     int envc_copy = 0;
@@ -647,31 +698,32 @@ int starshell_elf_load_and_exec(const char *elf_path,
     argc = argc_copy;
     envp = (char *const *)envp_copy;
 
-    /* Classify before mapping anything: a pure static ELF is handed to the
-       emulator, which maps the image itself, so the loader must not map (and
-       then throw away) a full copy first.  Besides saving the image I/O this
-       keeps a static ET_EXEC from temporarily replacing the inherited low
-       address range before the emulator takes over. */
-    int static_only = elf_detect_static(elf_path);
-    if (static_only < 0) {
-        free_str_mmap(path_copy);
-        free_strv(argv_copy);
-        free_strv(envp_copy);
-        return static_only;
-    }
-    if (static_only > 0) {
-        int qemu_rc = dispatch_static_emulator(elf_path, argc, argv, envp);
-        free_str_mmap(path_copy);
-        free_strv(argv_copy);
-        free_strv(envp_copy);
-        return qemu_rc;
+    const char *full_env = env_lookup(envp, "STARSHELL_FULL_SVC_REWRITE=");
+    const int full_svc_rewrite = (full_env && full_env[0] == '1') ? 1 : 0;
+
+    /* Pure static images normally run through the svc gate (rewritten in
+       load_elf_image).  Only when the gate cannot be installed fall back to the
+       optional user-mode emulator, which maps the image itself; mapping it
+       first would put a static ET_EXEC at its fixed address for nothing. */
+    {
+        int pure_static = elf_probe_pure_static(elf_path);
+        if (pure_static > 0 && starshell_static_gate_init() != 0) {
+            int qrc = dispatch_static_emulator(elf_path, argc, argv, envp);
+            free_str_mmap(path_copy);
+            free_strv(argv_copy);
+            free_strv(envp_copy);
+            return qrc;
+        }
     }
 
-    starshell_elf_info_t main_info = {0};
-    char interp[PATH_MAX] = {0};
+    starshell_elf_info_t main_info;
+    ss_memset(&main_info, 0, sizeof(main_info));
+    char interp[PATH_MAX];
+    interp[0] = '\0';
     void *main_base = NULL;
     size_t main_span = 0;
-    int rc = load_elf_image(elf_path, &main_info, interp, sizeof(interp), &main_base, &main_span);
+    int rc = load_elf_image(elf_path, &main_info, interp, sizeof(interp),
+                            &main_base, &main_span, full_svc_rewrite);
     if (rc != 0) {
         free_str_mmap(path_copy);
         free_strv(argv_copy);
@@ -683,57 +735,49 @@ int starshell_elf_load_and_exec(const char *elf_path,
     uintptr_t interp_base = 0;
     void *ld_base = NULL;
     size_t ld_span = 0;
-    if (interp[0] == '\0') {
-        /* Defensive fallback: elf_detect_static() already routed pure static
-           images, but the file could have been replaced between the probe and
-           the full load.  Drop the validation mapping so the emulator can map
-           the image itself. */
-        if (main_base && main_span) munmap(main_base, main_span);
-        main_base = NULL;
-        main_span = 0;
-        int qemu_rc = dispatch_static_emulator(elf_path, argc, argv, envp);
-        free_str_mmap(path_copy);
-        free_strv(argv_copy);
-        free_strv(envp_copy);
-        return qemu_rc;
-    } else {
-        char resolved_interp[PATH_MAX] = {0};
+    const int is_static_elf = (interp[0] == '\0');
+    if (!is_static_elf) {
+        char resolved_interp[PATH_MAX];
+        resolved_interp[0] = '\0';
         const char *interp_to_load = interp;
-        const char *base = strrchr(interp, '/');
+        const char *base = ss_strrchr(interp, '/');
         base = base ? base + 1 : interp;
         const char *glibc_dir = env_lookup(envp, "STARSHELL_GLIBC_DIR=");
-        if (!glibc_dir || !*glibc_dir) glibc_dir = getenv("STARSHELL_GLIBC_DIR");
-        if (strcmp(base, "ld-linux-aarch64.so.1") == 0 && glibc_dir && *glibc_dir) {
-            snprintf(resolved_interp, sizeof(resolved_interp), "%s/ld-linux-aarch64.so.1", glibc_dir);
-            if (syscall(SYS_faccessat, AT_FDCWD, resolved_interp, R_OK, 0) == 0) {
+        if (!full_svc_rewrite && ss_strcmp(base, "ld-linux-aarch64.so.1") == 0 &&
+            glibc_dir && *glibc_dir) {
+            size_t rp = 0;
+            ss_buf_append(resolved_interp, sizeof(resolved_interp), &rp, glibc_dir);
+            ss_buf_append(resolved_interp, sizeof(resolved_interp), &rp, "/ld-linux-aarch64.so.1");
+            if (ss_syscall4(SYS_faccessat, AT_FDCWD, (long)resolved_interp, R_OK, 0) == 0) {
                 interp_to_load = resolved_interp;
             }
         }
-        /* Use the raw syscall: the guest shim interposes access()/stat() and would otherwise
-           report the sysroot-rebased path as accessible, skipping the prefix below. */
         if (interp_to_load == interp && interp[0] == '/' &&
-            syscall(SYS_faccessat, AT_FDCWD, interp, R_OK, 0) != 0) {
+            ss_syscall4(SYS_faccessat, AT_FDCWD, (long)interp, R_OK, 0) != 0) {
             const char *sysroot = env_lookup(envp, "STARSHELL_SYSROOT=");
-            if (!sysroot) sysroot = getenv("STARSHELL_SYSROOT");
             if (!sysroot || !*sysroot) {
-                dprintf(STDERR_FILENO,
-                        "[elfloader] interp %s missing and STARSHELL_SYSROOT unset for %s\n",
-                        interp, elf_path);
-                if (main_base && main_span) munmap(main_base, main_span);
+                el_log_str_rc("[elfloader] interp missing and STARSHELL_SYSROOT unset: ", interp, -ENOENT);
+                if (main_base && main_span) xunmap(main_base, main_span);
                 free_str_mmap(path_copy);
                 free_strv(argv_copy);
                 free_strv(envp_copy);
                 return -ENOENT;
             }
-            snprintf(resolved_interp, sizeof(resolved_interp), "%s%s", sysroot, interp);
+            if (el_resolve_guest_path(sysroot, interp, resolved_interp, sizeof(resolved_interp)) != 0 ||
+                ss_syscall4(SYS_faccessat, AT_FDCWD, (long)resolved_interp, R_OK, 0) != 0) {
+                size_t rp = 0;
+                ss_buf_append(resolved_interp, sizeof(resolved_interp), &rp, sysroot);
+                ss_buf_append(resolved_interp, sizeof(resolved_interp), &rp, interp);
+            }
             interp_to_load = resolved_interp;
         }
-        starshell_elf_info_t interp_info = {0};
-        rc = load_elf_image(interp_to_load, &interp_info, NULL, 0, &ld_base, &ld_span);
+        starshell_elf_info_t interp_info;
+        ss_memset(&interp_info, 0, sizeof(interp_info));
+        rc = load_elf_image(interp_to_load, &interp_info, NULL, 0,
+                            &ld_base, &ld_span, full_svc_rewrite);
         if (rc != 0) {
-            dprintf(STDERR_FILENO, "[elfloader] interp load %s rc=%d errno=%d\n",
-                    interp_to_load, rc, errno);
-            if (main_base && main_span) munmap(main_base, main_span);
+            el_log_str_rc("[elfloader] interp load failed: ", interp_to_load, rc);
+            if (main_base && main_span) xunmap(main_base, main_span);
             free_str_mmap(path_copy);
             free_strv(argv_copy);
             free_strv(envp_copy);
@@ -743,26 +787,26 @@ int starshell_elf_load_and_exec(const char *elf_path,
         interp_base = interp_info.load_bias;
     }
 
-    /* Runtimes such as Node/V8 assume the kernel default (8 MB) main stack. */
     size_t stack_sz = 8 * 1024 * 1024;
-    void *stack_mem = mmap(NULL, stack_sz, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
-    if (stack_mem == MAP_FAILED) {
-        int err = errno;
-        if (ld_base && ld_span) munmap(ld_base, ld_span);
-        if (main_base && main_span) munmap(main_base, main_span);
+    long stack_raw = el_mmap_raw(NULL, stack_sz, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    if (ss_sys_err(stack_raw)) {
+        if (ld_base && ld_span) xunmap(ld_base, ld_span);
+        if (main_base && main_span) xunmap(main_base, main_span);
         free_str_mmap(path_copy);
         free_strv(argv_copy);
         free_strv(envp_copy);
-        return -err;
+        return (int)stack_raw;
     }
+    void *stack_mem = (void *)stack_raw;
 
     uintptr_t sp = ((uintptr_t)stack_mem + stack_sz) & ~15UL;
-    uint8_t random_bytes[16] = {0};
-    ssize_t rnd_got = syscall(SYS_getrandom, random_bytes, sizeof(random_bytes), 0);
-    if (rnd_got != (ssize_t)sizeof(random_bytes)) {
-        /* Fallback entropy if SYS_getrandom is unavailable/interrupted */
-        uint64_t seed = ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)stack_mem ^ 0x9e3779b97f4a7c15ULL;
+    uint8_t random_bytes[16];
+    ss_memset(random_bytes, 0, sizeof(random_bytes));
+    long rnd_got = ss_syscall3(SYS_getrandom, (long)random_bytes, (long)sizeof(random_bytes), 0);
+    if (rnd_got != (long)sizeof(random_bytes)) {
+        uint64_t seed = ((uint64_t)ss_syscall0(SYS_getpid) << 32) ^
+                        (uint64_t)(uintptr_t)stack_mem ^ 0x9e3779b97f4a7c15ULL;
         for (size_t i = 0; i < sizeof(random_bytes); i++) {
             seed ^= seed >> 12;
             seed ^= seed << 25;
@@ -772,7 +816,7 @@ int starshell_elf_load_and_exec(const char *elf_path,
     }
     sp -= sizeof(random_bytes);
     uintptr_t random_ptr = sp;
-    memcpy((void *)random_ptr, random_bytes, sizeof(random_bytes));
+    ss_memcpy((void *)random_ptr, random_bytes, sizeof(random_bytes));
 
     int envc = 0;
     if (envp) {
@@ -783,43 +827,131 @@ int starshell_elf_load_and_exec(const char *elf_path,
     const char *guest_execfn = elf_path;
     {
         const char *sysroot = env_lookup(envp, "STARSHELL_SYSROOT=");
-        if (!sysroot || !*sysroot) sysroot = getenv("STARSHELL_SYSROOT");
         if (sysroot && *sysroot) {
-            size_t slen = strlen(sysroot);
-            if (strncmp(elf_path, sysroot, slen) == 0 && elf_path[slen] == '/') {
+            size_t slen = ss_strlen(sysroot);
+            if (ss_strncmp(elf_path, sysroot, slen) == 0 && elf_path[slen] == '/') {
                 guest_execfn = elf_path + slen;
             }
         }
         const char *execfn_env = env_lookup(envp, "STARSHELL_EXECFN=");
         if (execfn_env && *execfn_env) guest_execfn = execfn_env;
-        snprintf(self_exe_env, sizeof(self_exe_env), "STARSHELL_SELF_EXE=%s", guest_execfn);
+        size_t sep = 0;
+        ss_buf_append(self_exe_env, sizeof(self_exe_env), &sep, "STARSHELL_SELF_EXE=");
+        ss_buf_append(self_exe_env, sizeof(self_exe_env), &sep, guest_execfn);
     }
+
     int has_self_exe = 0;
+    int godebug_idx = -1;
+    int tunables_idx = -1;
+    int ldpath_idx = -1;
+    const char *glibc_dir_env = env_lookup(envp, "STARSHELL_GLIBC_DIR=");
     for (int i = 0; i < envc; i++) {
-        if (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) {
+        if (ss_strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) {
             has_self_exe = 1;
-            break;
+        } else if (ss_strncmp(envp[i], "GODEBUG=", 8) == 0) {
+            godebug_idx = i;
+        } else if (ss_strncmp(envp[i], "GLIBC_TUNABLES=", 15) == 0) {
+            tunables_idx = i;
+        } else if (ss_strncmp(envp[i], "LD_LIBRARY_PATH=", 16) == 0) {
+            ldpath_idx = i;
         }
     }
-    int out_envc = envc + (has_self_exe ? 0 : 1);
 
-    /* Like the kernel's execve(), copy the argv/env/execfn strings onto the guest stack
-       in ascending contiguous order: some runtimes (libuv's uv_setup_args, the
-       classic process-title trick) assume argv[0]..argv[n-1] occupy one writable
-       span, which is not true when the pointers refer to the parent process. */
-    size_t str_area = strlen(guest_execfn) + 1;
+    char ldpath_env[PATH_MAX * 4];
+    int replace_ldpath = 0;
+    if (full_svc_rewrite && ldpath_idx >= 0 && glibc_dir_env && *glibc_dir_env) {
+        const char *cur = envp[ldpath_idx] + 16;
+        size_t glen = ss_strlen(glibc_dir_env);
+        if (ss_strncmp(cur, glibc_dir_env, glen) == 0 &&
+            (cur[glen] == ':' || cur[glen] == '\0')) {
+            const char *rest = cur + glen;
+            if (*rest == ':') rest++;
+            size_t lp = 0;
+            ss_buf_append(ldpath_env, sizeof(ldpath_env), &lp, "LD_LIBRARY_PATH=");
+            ss_buf_append(ldpath_env, sizeof(ldpath_env), &lp, rest);
+            replace_ldpath = 1;
+        }
+    }
+
+    char godebug_env[512];
+    int inject_godebug_new = 0;
+    int replace_godebug = 0;
+    if (main_info.is_go_static && main_info.svc_sites > 0) {
+        size_t gp = 0;
+        if (godebug_idx < 0) {
+            ss_buf_append(godebug_env, sizeof(godebug_env), &gp, "GODEBUG=asyncpreemptoff=1");
+            inject_godebug_new = 1;
+        } else {
+            const char *cur = envp[godebug_idx] + 8;
+            if (ss_strstr(cur, "asyncpreemptoff=") == NULL) {
+                ss_buf_append(godebug_env, sizeof(godebug_env), &gp, "GODEBUG=");
+                if (*cur) {
+                    ss_buf_append(godebug_env, sizeof(godebug_env), &gp, cur);
+                    ss_buf_append(godebug_env, sizeof(godebug_env), &gp, ",");
+                }
+                ss_buf_append(godebug_env, sizeof(godebug_env), &gp, "asyncpreemptoff=1");
+                replace_godebug = 1;
+            }
+        }
+    }
+
+    char tunables_env[512];
+    int inject_tunables_new = 0;
+    int replace_tunables = 0;
+    if (full_svc_rewrite) {
+        size_t tp = 0;
+        if (tunables_idx < 0) {
+            ss_buf_append(tunables_env, sizeof(tunables_env), &tp,
+                          "GLIBC_TUNABLES=glibc.rtld.seal=0:glibc.pthread.rseq=0");
+            inject_tunables_new = 1;
+        } else {
+            const char *cur = envp[tunables_idx] + 15;
+            if (ss_strstr(cur, "glibc.rtld.seal=") == NULL) {
+                ss_buf_append(tunables_env, sizeof(tunables_env), &tp, "GLIBC_TUNABLES=");
+                if (*cur) {
+                    ss_buf_append(tunables_env, sizeof(tunables_env), &tp, cur);
+                    ss_buf_append(tunables_env, sizeof(tunables_env), &tp, ":");
+                }
+                ss_buf_append(tunables_env, sizeof(tunables_env), &tp, "glibc.rtld.seal=0");
+                replace_tunables = 1;
+            }
+        }
+    }
+
+    /* Count output env entries (dropping patched-glibc LD_PRELOAD in full_svc_rewrite). */
+    int kept_envc = 0;
+    size_t str_area = ss_strlen(guest_execfn) + 1;
     int str_overflow = 0;
     for (int i = 0; i < argc; i++) {
-        size_t len = strlen(argv[i]) + 1;
+        size_t len = ss_strlen(argv[i]) + 1;
         if (__builtin_add_overflow(str_area, len, &str_area)) str_overflow = 1;
     }
     for (int i = 0; i < envc; i++) {
-        const char *e = (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env : envp[i];
-        size_t len = strlen(e) + 1;
+        if (full_svc_rewrite && ss_strncmp(envp[i], "LD_PRELOAD=", 11) == 0 &&
+            ss_strstr(envp[i], "libfs_shim_glibc.so") != NULL) {
+            continue;
+        }
+        const char *e = (ss_strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env
+                      : (replace_godebug && i == godebug_idx) ? godebug_env
+                      : (replace_tunables && i == tunables_idx) ? tunables_env
+                      : (replace_ldpath && i == ldpath_idx) ? ldpath_env
+                      : envp[i];
+        size_t len = ss_strlen(e) + 1;
+        if (__builtin_add_overflow(str_area, len, &str_area)) str_overflow = 1;
+        kept_envc++;
+    }
+    int out_envc = kept_envc + (has_self_exe ? 0 : 1) +
+                   (inject_godebug_new ? 1 : 0) + (inject_tunables_new ? 1 : 0);
+    if (!has_self_exe) {
+        size_t len = ss_strlen(self_exe_env) + 1;
         if (__builtin_add_overflow(str_area, len, &str_area)) str_overflow = 1;
     }
-    if (!has_self_exe) {
-        size_t len = strlen(self_exe_env) + 1;
+    if (inject_godebug_new) {
+        size_t len = ss_strlen(godebug_env) + 1;
+        if (__builtin_add_overflow(str_area, len, &str_area)) str_overflow = 1;
+    }
+    if (inject_tunables_new) {
+        size_t len = ss_strlen(tunables_env) + 1;
         if (__builtin_add_overflow(str_area, len, &str_area)) str_overflow = 1;
     }
 
@@ -836,73 +968,95 @@ int starshell_elf_load_and_exec(const char *elf_path,
          __builtin_add_overflow(stack_need, sizeof(uintptr_t) * 34, &stack_need) ||
          __builtin_add_overflow(stack_need, str_area, &stack_need) ||
          __builtin_add_overflow(stack_need, sizeof(random_bytes), &stack_need)))
-      need_overflow = 1;
+        need_overflow = 1;
     {
         size_t stack_left = (size_t)((uintptr_t)sp - (uintptr_t)stack_mem);
         if (need_overflow || stack_need > stack_left ||
             stack_left - stack_need < 65536) {
             return stack_layout_fail(path_copy, argv_copy, envp_copy,
                                      main_base, main_span, ld_base, ld_span,
-                                     stack_mem, stack_sz, NULL, 0);
+                                     stack_mem, stack_sz);
         }
     }
+
     sp -= str_area;
     char *str_cursor = (char *)sp;
-    uintptr_t *guest_argv = (uintptr_t *)xmap(sizeof(uintptr_t) * (size_t)ptr_slots);
+    uintptr_t *guest_argv = (uintptr_t *)xmap(sizeof(uintptr_t) * ptr_slots);
     if (guest_argv == MAP_FAILED) {
-        (void)stack_layout_fail(path_copy, argv_copy, envp_copy,
-                                main_base, main_span, ld_base, ld_span,
-                                stack_mem, stack_sz, NULL, 0);
-        return -ENOMEM;
+        return stack_layout_fail(path_copy, argv_copy, envp_copy,
+                                 main_base, main_span, ld_base, ld_span,
+                                 stack_mem, stack_sz);
     }
     for (int i = 0; i < argc; i++) {
-        size_t len = strlen(argv[i]) + 1;
-        memcpy(str_cursor, argv[i], len);
+        size_t len = ss_strlen(argv[i]) + 1;
+        ss_memcpy(str_cursor, argv[i], len);
         guest_argv[i] = (uintptr_t)str_cursor;
         str_cursor += len;
     }
     uintptr_t *guest_envp = guest_argv + argc;
+    int env_out_i = 0;
     for (int i = 0; i < envc; i++) {
-        const char *e = (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env : envp[i];
-        size_t len = strlen(e) + 1;
-        memcpy(str_cursor, e, len);
-        guest_envp[i] = (uintptr_t)str_cursor;
+        if (full_svc_rewrite && ss_strncmp(envp[i], "LD_PRELOAD=", 11) == 0 &&
+            ss_strstr(envp[i], "libfs_shim_glibc.so") != NULL) {
+            continue;
+        }
+        const char *e = (ss_strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env
+                      : (replace_godebug && i == godebug_idx) ? godebug_env
+                      : (replace_tunables && i == tunables_idx) ? tunables_env
+                      : (replace_ldpath && i == ldpath_idx) ? ldpath_env
+                      : envp[i];
+        size_t len = ss_strlen(e) + 1;
+        ss_memcpy(str_cursor, e, len);
+        guest_envp[env_out_i++] = (uintptr_t)str_cursor;
         str_cursor += len;
     }
     if (!has_self_exe) {
-        size_t len = strlen(self_exe_env) + 1;
-        memcpy(str_cursor, self_exe_env, len);
-        guest_envp[envc] = (uintptr_t)str_cursor;
+        size_t len = ss_strlen(self_exe_env) + 1;
+        ss_memcpy(str_cursor, self_exe_env, len);
+        guest_envp[env_out_i++] = (uintptr_t)str_cursor;
         str_cursor += len;
     }
-    size_t execfn_len = strlen(guest_execfn) + 1;
-    memcpy(str_cursor, guest_execfn, execfn_len);
+    if (inject_godebug_new) {
+        size_t len = ss_strlen(godebug_env) + 1;
+        ss_memcpy(str_cursor, godebug_env, len);
+        guest_envp[env_out_i++] = (uintptr_t)str_cursor;
+        str_cursor += len;
+    }
+    if (inject_tunables_new) {
+        size_t len = ss_strlen(tunables_env) + 1;
+        ss_memcpy(str_cursor, tunables_env, len);
+        guest_envp[env_out_i++] = (uintptr_t)str_cursor;
+        str_cursor += len;
+    }
+    size_t execfn_len = ss_strlen(guest_execfn) + 1;
+    ss_memcpy(str_cursor, guest_execfn, execfn_len);
     uintptr_t guest_execfn_ptr = (uintptr_t)str_cursor;
     str_cursor += execfn_len;
     envc = out_envc;
 
-    /* Push auxv, envp, argv, argc onto guest stack */
+    unsigned long clktck = ss_getauxval(AT_CLKTCK);
+    if (clktck == 0) clktck = 100;
     uintptr_t auxv[] = {
         AT_PHDR,   main_info.phdr,
         AT_PHENT,  main_info.phent,
         AT_PHNUM,  main_info.phnum,
         AT_PAGESZ, PAGE_SZ,
-        AT_CLKTCK, (uintptr_t)sysconf(_SC_CLK_TCK),
-        AT_HWCAP,  (uintptr_t)getauxval(AT_HWCAP),
-        AT_HWCAP2, (uintptr_t)getauxval(AT_HWCAP2),
+        AT_CLKTCK, (uintptr_t)clktck,
+        AT_HWCAP,  (uintptr_t)ss_getauxval(AT_HWCAP),
+        AT_HWCAP2, (uintptr_t)ss_getauxval(AT_HWCAP2),
         AT_BASE,   interp_base,
         AT_ENTRY,  main_info.entry,
         AT_RANDOM, random_ptr,
         AT_EXECFN, guest_execfn_ptr,
-        AT_UID,    (uintptr_t)getuid(),
-        AT_EUID,   (uintptr_t)geteuid(),
-        AT_GID,    (uintptr_t)getgid(),
-        AT_EGID,   (uintptr_t)getegid(),
+        AT_UID,    (uintptr_t)ss_syscall0(SYS_getuid),
+        AT_EUID,   (uintptr_t)ss_syscall0(SYS_geteuid),
+        AT_GID,    (uintptr_t)ss_syscall0(SYS_getgid),
+        AT_EGID,   (uintptr_t)ss_syscall0(SYS_getegid),
         AT_SECURE, 0,
         AT_NULL,   0,
     };
 
-    /* The validation above reserved sizeof(uintptr_t) * 34 for this table. */
+    /* ptr_slots was computed and validated together with the stack footprint. */
     _Static_assert(sizeof(auxv) == sizeof(uintptr_t) * 34, "auxv size changed");
     sp = (sp - ptr_slots * sizeof(uintptr_t) - sizeof(auxv)) & ~15UL;
 
@@ -916,44 +1070,43 @@ int starshell_elf_load_and_exec(const char *elf_path,
         *slot++ = guest_envp[i];
     }
     *slot++ = 0;
-    memcpy((void *)slot, auxv, sizeof(auxv));
-    /* The guest stack now owns every pointer; drop the temporary vector.
-       Without this each successful exec leaked one anonymous page. */
-    xunmap(guest_argv, sizeof(uintptr_t) * (size_t)ptr_slots);
-    for (int i = 0; envp && envp[i]; i++) {
-        if (strncmp(envp[i], "STARSHELL_CRASH_DBG=", 20) == 0 && envp[i][20] != '0') {
-            struct sigaction sa;
-            memset(&sa, 0, sizeof(sa));
-            sa.sa_sigaction = crash_dbg_handler;
-            sa.sa_flags = SA_SIGINFO;
-            sigaction(SIGILL, &sa, NULL);
-            sigaction(SIGSEGV, &sa, NULL);
-            sigaction(SIGBUS, &sa, NULL);
-        }
-        if (strncmp(envp[i], "STARSHELL_ELF_DBG=", 18) == 0) {
-            dprintf(STDERR_FILENO, "[elfloader] %s sp=%p argc=%d envc=%d last_env=%s uid=%d/%d\n",
-                    elf_path, (void *)sp, argc, envc, envc > 0 ? envp[envc - 1] : "(none)",
-                    (int)getuid(), (int)geteuid());
-            break;
+    ss_memcpy((void *)slot, auxv, sizeof(auxv));
+
+    if (is_static_elf || full_svc_rewrite) {
+        uintptr_t *env_on_stack =
+            (uintptr_t *)(sp + (1 + (size_t)argc + 1) * sizeof(uintptr_t));
+        starshell_static_gate_set_env((char *const *)env_on_stack);
+    }
+
+    xunmap(guest_argv, sizeof(uintptr_t) * ptr_slots);
+    {
+        const char *crash_dbg = env_lookup(envp, "STARSHELL_CRASH_DBG=");
+        if (crash_dbg && *crash_dbg && *crash_dbg != '0') {
+            struct starshell_kernel_sigaction sa;
+            ss_memset(&sa, 0, sizeof(sa));
+            sa.handler = (void (*)(int))crash_dbg_handler;
+            sa.flags = SA_SIGINFO | SA_ONSTACK;
+            starshell_raw_rt_sigaction(SIGILL, &sa, NULL);
+            starshell_raw_rt_sigaction(SIGSEGV, &sa, NULL);
+            starshell_raw_rt_sigaction(SIGBUS, &sa, NULL);
         }
     }
 
-    /* The guest stack now owns its argv/env strings; drop the snapshots. */
     free_str_mmap(path_copy);
     free_strv(argv_copy);
     free_strv(envp_copy);
 
-    /* Emulate kernel execve() FD_CLOEXEC cleanup so parent pipes (e.g. git start_command) see EOF.
-       Raw getdents64 instead of opendir/readdir: opendir() mallocs, and the ET_EXEC collision
-       above may have unmapped the low host heap, so no libc allocator calls are allowed here. */
+    /* Emulate kernel execve() FD_CLOEXEC cleanup using raw getdents64. */
     {
-        int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dfd >= 0) {
+        long dfd_raw = ss_syscall4(SYS_openat, AT_FDCWD, (long)"/proc/self/fd",
+                                   O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if (dfd_raw >= 0) {
+            int dfd = (int)dfd_raw;
             int to_close[1024];
             int nclose = 0;
             char dbuf[4096];
             long nread;
-            while ((nread = syscall(SYS_getdents64, dfd, dbuf, sizeof(dbuf))) > 0) {
+            while ((nread = ss_syscall3(SYS_getdents64, (long)dfd, (long)dbuf, (long)sizeof(dbuf))) > 0) {
                 long off = 0;
                 while (off < nread) {
                     struct starshell_dirent64 {
@@ -966,32 +1119,26 @@ int starshell_elf_load_and_exec(const char *elf_path,
                     struct starshell_dirent64 *de = (struct starshell_dirent64 *)(dbuf + off);
                     if (de->d_reclen < 1 || off + (long)de->d_reclen > nread) break;
                     if (de->d_name[0] >= '0' && de->d_name[0] <= '9') {
-                        int fd = atoi(de->d_name);
+                        int fd = ss_atoi(de->d_name);
                         if (fd >= 3 && fd != dfd && nclose < 1024) {
-                            int fl = fcntl(fd, F_GETFD);
+                            long fl = ss_syscall3(SYS_fcntl, (long)fd, F_GETFD, 0);
                             if (fl >= 0 && (fl & FD_CLOEXEC)) to_close[nclose++] = fd;
                         }
                     }
                     off += (long)de->d_reclen;
                 }
             }
-            close(dfd);
-            for (int i = 0; i < nclose; i++) close(to_close[i]);
+            el_close(dfd);
+            for (int i = 0; i < nclose; i++) el_close(to_close[i]);
         } else {
             for (int fd = 3; fd < 1024; fd++) {
-                int fl = fcntl(fd, F_GETFD);
-                if (fl >= 0 && (fl & FD_CLOEXEC)) close(fd);
+                long fl = ss_syscall3(SYS_fcntl, (long)fd, F_GETFD, 0);
+                if (fl >= 0 && (fl & FD_CLOEXEC)) el_close(fd);
             }
         }
     }
 
-    /* Emulate the kernel execve() signal reset so host/parent handlers don't
-       run under guest TLS.  See starshell_reset_signal_state_for_exec(): the
-       raw rt_sigaction path is required inside a posix_spawn child. */
     starshell_reset_signal_state_for_exec();
-
-    /* Open the sandbox JIT toggle once before entering guest code and keep it on;
-       toggling it off breaks concurrent JIT threads (e.g. V8 BaselineBatchCompiler). */
-    prctl(PR_SET_JIT, 0, 0, 0, 0);
+    (void)ss_syscall5(SYS_prctl, PR_SET_JIT, 0, 0, 0, 0);
     starshell_guest_switch(jump_entry, sp);
 }

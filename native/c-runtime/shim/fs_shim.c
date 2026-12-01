@@ -78,6 +78,7 @@ static void starshell_guest_env_init(void) {
             .tty_open_hook = starshell_tty_open_hook,
             .ioctl_hook = starshell_tty_ioctl_hook,
             .close_hook = starshell_tty_close_hook,
+            .exec_name_hook = starshell_exec_name_hook,
         };
         reg(&hooks);
     }

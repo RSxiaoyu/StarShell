@@ -31,7 +31,11 @@ struct starshell_gate_hooks {
     long (*tty_open_hook)(const char *guest_path, int flags, mode_t mode, int *handled);
     long (*ioctl_hook)(int fd, unsigned long req, void *arg, int *handled);
     void (*close_hook)(int fd);
+    void (*exec_name_hook)(const char *guest_path);
 };
+
+void starshell_exec_name_hook(const char *guest_path);
+const char *starshell_exec_name_get(void);
 
 void starshell_rt_env_snapshot(void);
 char **starshell_env_merge(char *const envp[]);
