@@ -148,6 +148,19 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
     char script_guest[PATH_MAX];
     snprintf(script_guest, sizeof(script_guest), "%s", host_path);
     starshell_strip_guest_root(script_guest);
+    /* POSIX passes the shebang interpreter the *invoked* name, and tools
+       dispatch on it: Debian's /usr/sbin/addgroup is a symlink to adduser and
+       only behaves as addgroup while that spelling survives the sidecar
+       resolution done by the syscall gate.  argv[0] carries it for shell PATH
+       lookups, so prefer it when it names the same guest target. */
+    if (argv && argv[0] && argv[0][0] == '/') {
+        char argv_host[PATH_MAX];
+        const char *mapped_argv = starshell_remap_sys_path(argv[0], argv_host, sizeof(argv_host));
+        if (strcmp(argv[0], script_guest) != 0 &&
+            syscall(SYS_faccessat, AT_FDCWD, mapped_argv, R_OK, 0) == 0) {
+            snprintf(script_guest, sizeof(script_guest), "%s", argv[0]);
+        }
+    }
     new_argv[new_argc++] = script_guest;
     for (int i = 1; i < argc; i++) new_argv[new_argc++] = argv[i];
     new_argv[new_argc] = NULL;

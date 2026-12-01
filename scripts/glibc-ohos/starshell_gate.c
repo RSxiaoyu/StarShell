@@ -252,6 +252,18 @@
 #ifndef __NR_execveat
 #define __NR_execveat 281
 #endif
+#ifndef __NR_socket
+#define __NR_socket 198
+#endif
+#ifndef __NR_socketpair
+#define __NR_socketpair 199
+#endif
+#ifndef AF_NETLINK
+#define AF_NETLINK 16
+#endif
+#ifndef NETLINK_AUDIT
+#define NETLINK_AUDIT 9
+#endif
 #ifndef __NR_statx
 #define __NR_statx 291
 #endif
@@ -689,6 +701,27 @@ sg_normalize_path (const char *in, char *out, size_t cap)
       out[o] = '\0';
     }
   return 0;
+}
+
+/* Guest spelling of the path handed to the execve()/execveat() currently being
+   dispatched.  POSIX runs a shebang script through its interpreter and passes
+   the *invoked* name, which tools dispatch on: Debian's /usr/sbin/addgroup is a
+   symlink to adduser and only behaves as addgroup while that name survives.
+   Path virtualisation resolves the symlink sidecar before the loader sees the
+   path, so remember the spelling here for the script runner. */
+static char sg_exec_guest_path[PATH_MAX];
+static int sg_exec_guest_path_valid;
+
+static void
+sg_note_exec_guest_path (const char *pathname)
+{
+  if (!pathname || pathname[0] != '/')
+    {
+      sg_exec_guest_path_valid = 0;
+      return;
+    }
+  sg_copy_str (sg_exec_guest_path, sizeof (sg_exec_guest_path), pathname);
+  sg_exec_guest_path_valid = 1;
 }
 
 static const char *
@@ -1405,6 +1438,129 @@ sg_write_sidecar (const char *target, const char *host_link)
   return w == (long)ppos ? 0 : -EIO;
 }
 
+/* OHOS_PATCHED: the app sandbox denies link(2)/linkat(2) with EPERM on every
+   filesystem, so the gate has to fall back to a byte copy.  POSIX lock
+   protocols only observe st_nlink -- shadow's do_lock_file() links its PID
+   file to /etc/passwd.lock and then requires nlink == 2 -- so remember the
+   emulated pair in-process and fold it into the stat return paths.  The table
+   is intentionally tiny: maintainer scripts create a handful of links and
+   unlink them again within the same process, and a full table just evicts the
+   oldest slot.  A link whose destination is gone stops counting. */
+#define SG_MAX_FAKE_LINKS 16
+struct sg_fake_link {
+  dev_t dev;
+  ino_t ino;
+  char dst[PATH_MAX];
+};
+static struct sg_fake_link sg_fake_links[SG_MAX_FAKE_LINKS];
+static unsigned sg_fake_link_next;
+
+/* Record DST as an emulated hard link of SRC: the copy fallback preserves no
+   inode, so the kernel identity of SRC is the key for both names. */
+static void
+sg_fake_link_record (const char *src, const char *dst)
+{
+  struct stat st;
+  if (RAW_SVC4 (__NR_newfstatat, AT_FDCWD, (long)src, (long)&st, 0) != 0)
+    return;
+  struct sg_fake_link *slot = NULL;
+  for (unsigned i = 0; i < SG_MAX_FAKE_LINKS; i++)
+    if (sg_fake_links[i].dev == 0 && sg_fake_links[i].ino == 0)
+      {
+        slot = &sg_fake_links[i];
+        break;
+      }
+  if (!slot)
+    {
+      slot = &sg_fake_links[sg_fake_link_next];
+      sg_fake_link_next = (sg_fake_link_next + 1) % SG_MAX_FAKE_LINKS;
+    }
+  slot->dev = st.st_dev;
+  slot->ino = st.st_ino;
+  sg_copy_str (slot->dst, sizeof (slot->dst), dst);
+}
+
+/* Fold an emulated link into STAT when its identity matches and the emulated
+   destination still exists; drop the slot once the destination is gone. */
+static void
+sg_fake_link_fix (struct stat *st)
+{
+  if (!st || st->st_nlink >= 2)
+    return;
+  for (unsigned i = 0; i < SG_MAX_FAKE_LINKS; i++)
+    {
+      if (sg_fake_links[i].dev == 0 && sg_fake_links[i].ino == 0)
+        continue;
+      if (sg_fake_links[i].dev != st->st_dev || sg_fake_links[i].ino != st->st_ino)
+        continue;
+      if (!sg_host_exists (sg_fake_links[i].dst))
+        {
+          sg_fake_links[i].dev = 0;
+          sg_fake_links[i].ino = 0;
+          continue;
+        }
+      st->st_nlink = 2;
+      return;
+    }
+}
+
+/* The app is an unprivileged HarmonyOS process: no CAP_AUDIT_WRITE and no
+   audit netlink family, so shadow's mandatory audit_open() aborts every
+   account tool ("Cannot open audit interface - aborting.") and with it
+   adduser/addgroup, i.e. the openssh-client postinst.  Hand back a harmless
+   AF_UNIX socket instead: audit records are advisory, never an authentication
+   decision, and the tools ignore a failing audit_log_user_message(). */
+static long
+sg_virtual_audit_socket (int type)
+{
+  int sv[2] = { -1, -1 };
+  int sflags = SOCK_STREAM;
+  if ((type & SOCK_CLOEXEC) != 0)
+    sflags |= SOCK_CLOEXEC;
+  long rc = RAW_SVC4 (__NR_socketpair, AF_UNIX, sflags, 0, (long)sv);
+  if (rc != 0)
+    return rc;
+  RAW_SVC1 (__NR_close, sv[1]);
+  return sv[0];
+}
+
+/* Does INO name the source half of a live emulated link?  statx only exposes
+   the inode number, which is enough for the in-process table. */
+static int
+sg_fake_link_ino (uint64_t ino)
+{
+  for (unsigned i = 0; i < SG_MAX_FAKE_LINKS; i++)
+    {
+      if (sg_fake_links[i].ino != (ino_t)ino || sg_fake_links[i].dst[0] == '\0')
+        continue;
+      if (!sg_host_exists (sg_fake_links[i].dst))
+        {
+          sg_fake_links[i].dev = 0;
+          sg_fake_links[i].ino = 0;
+          continue;
+        }
+      return 1;
+    }
+  return 0;
+}
+
+/* Retire the slot whose emulated destination was just unlinked. */
+static void
+sg_fake_link_forget (const char *dst)
+{
+  for (unsigned i = 0; i < SG_MAX_FAKE_LINKS; i++)
+    {
+      if (sg_fake_links[i].dst[0] == '\0')
+        continue;
+      if (sg_strcmp (sg_fake_links[i].dst, dst) == 0)
+        {
+          sg_fake_links[i].dev = 0;
+          sg_fake_links[i].ino = 0;
+          sg_fake_links[i].dst[0] = '\0';
+        }
+    }
+}
+
 static int
 sg_copy_file_host (const char *src, const char *dst)
 {
@@ -1972,7 +2128,10 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
               {
                 long rc = RAW_SVC4 (__NR_newfstatat, AT_FDCWD, (long)host, (long)st, flags);
                 if (rc == 0)
-                  sg_fake_stat_owner (st);
+                  {
+                    sg_fake_link_fix (st);
+                    sg_fake_stat_owner (st);
+                  }
                 return rc;
               }
             int follow = !(flags & AT_SYMLINK_NOFOLLOW);
@@ -1996,13 +2155,19 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
             {
               long rc = RAW_SVC4 (__NR_newfstatat, AT_FDCWD, (long)host, (long)st, flags);
               if (rc == 0)
-                sg_fake_stat_owner (st);
+                {
+                  sg_fake_link_fix (st);
+                  sg_fake_stat_owner (st);
+                }
               return rc;
             }
           }
         long rc = RAW_SVC4 (__NR_newfstatat, dirfd, (long)pathname, (long)st, flags);
         if (rc == 0)
-          sg_fake_stat_owner (st);
+          {
+            sg_fake_link_fix (st);
+            sg_fake_stat_owner (st);
+          }
         return rc;
       }
 
@@ -2010,7 +2175,10 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
       {
         long rc = RAW_SVC2 (__NR_fstat, a0, a1);
         if (rc == 0)
-          sg_fake_stat_owner ((struct stat *)a1);
+          {
+            sg_fake_link_fix ((struct stat *)a1);
+            sg_fake_stat_owner ((struct stat *)a1);
+          }
         return rc;
       }
 
@@ -2071,6 +2239,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
                 sx->stx_uid = 0;
                 sx->stx_gid = 0;
               }
+            if (sx && sx->stx_nlink < 2 && sg_fake_link_ino ((uint64_t)sx->stx_ino))
+              sx->stx_nlink = 2;
             return 0;
           }
         if (rc != -ENOSYS)
@@ -2082,6 +2252,7 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         rc = RAW_SVC4 (__NR_newfstatat, cdir, (long)cpath, (long)&st, fflags);
         if (rc < 0)
           return rc;
+        sg_fake_link_fix (&st);
         sg_memset (sx, 0, sizeof (*sx));
         sx->stx_mask = 0x7ff;
         sx->stx_blksize = (uint32_t)st.st_blksize;
@@ -2567,8 +2738,13 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
           return 0;
         if (rc == -EACCES || rc == -EPERM || rc == -EXDEV || rc == -EOPNOTSUPP || rc == -EMLINK)
           {
+            if (sg_host_exists (dst) || sg_host_is_sidecar (dst))
+              return -EEXIST;
             if (sg_copy_file_host (src, dst) == 0)
-              return 0;
+              {
+                sg_fake_link_record (src, dst);
+                return 0;
+              }
           }
         return rc;
       }
@@ -2592,10 +2768,16 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
                 RAW_SVC3 (__NR_unlinkat, AT_FDCWD, (long)side, 0) == 0)
               {
                 RAW_SVC3 (__NR_unlinkat, AT_FDCWD, (long)host, 0);
+                sg_fake_link_forget (host);
                 return 0;
               }
           }
-        return RAW_SVC3 (__NR_unlinkat, AT_FDCWD, (long)host, flags);
+        {
+          long rc = RAW_SVC3 (__NR_unlinkat, AT_FDCWD, (long)host, flags);
+          if (rc == 0)
+            sg_fake_link_forget (host);
+          return rc;
+        }
       }
 
     case __NR_renameat:
@@ -2681,6 +2863,11 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
           }
         return RAW_SVC4 (__NR_renameat, AT_FDCWD, (long)old_host, AT_FDCWD, (long)new_host);
       }
+
+    case __NR_socket:
+      if ((int) a0 == AF_NETLINK && (int) a2 == NETLINK_AUDIT)
+        return sg_virtual_audit_socket ((int) a1);
+      break;
 
     case __NR_bind:
     case __NR_connect:
@@ -2777,16 +2964,21 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
               if (nrc != 0)
                 return nrc;
               if (sg_is_passthrough (normalized))
-                return g_hooks.execve_hook (normalized, (char *const *)a1,
-                                            (char *const *)a2);
+                {
+                  sg_note_exec_guest_path (normalized);
+                  return g_hooks.execve_hook (normalized, (char *const *)a1,
+                                              (char *const *)a2);
+                }
               char host[PATH_MAX];
               int rrc = sg_resolve_path (AT_FDCWD, normalized, 1, host,
                                          sizeof (host));
               if (rrc != 0)
                 return rrc;
+              sg_note_exec_guest_path (normalized);
               return g_hooks.execve_hook (host, (char *const *)a1,
                                           (char *const *)a2);
             }
+          sg_note_exec_guest_path (pathname);
           return g_hooks.execve_hook (pathname, (char *const *)a1,
                                       (char *const *)a2);
         }
@@ -2814,6 +3006,7 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
           int rrc = sg_resolve_path ((int)a0, pathname, 1, host, sizeof (host));
           if (rrc != 0)
             return rrc;
+          sg_note_exec_guest_path (pathname);
           return g_hooks.execve_hook (host, (char *const *)a2,
                                       (char *const *)a3);
         }
@@ -2839,4 +3032,3 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
 #if IS_IN (libc)
 hidden_def (__starshell_syscall_gate)
 #endif
-
