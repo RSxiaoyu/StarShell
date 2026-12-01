@@ -121,16 +121,24 @@ static void starshell_tty_state_store(const struct starshell_tty_state *st)
    normal qemu ioctl path (which answers ENOTTY on the socket). */
 static int starshell_tty_is_vpty(int fd)
 {
-    const char *identity = getenv("STARSHELL_TTY_INODE");
+    static int cached_state = -1;
+    static unsigned long long cached_dev;
+    static unsigned long long cached_ino;
     struct stat st;
-    unsigned long long dev;
-    unsigned long long ino;
 
-    if (!identity || !*identity) return 0;
-    if (sscanf(identity, "%llu:%llu", &dev, &ino) != 2) return 0;
+    if (cached_state < 0) {
+        const char *identity = getenv("STARSHELL_TTY_INODE");
+        if (identity && *identity &&
+            sscanf(identity, "%llu:%llu", &cached_dev, &cached_ino) == 2) {
+            cached_state = 1;
+        } else {
+            cached_state = 0;
+        }
+    }
+    if (cached_state == 0) return 0;
     if (fstat(fd, &st) != 0) return 0;
-    return (unsigned long long)st.st_dev == dev &&
-           (unsigned long long)st.st_ino == ino;
+    return (unsigned long long)st.st_dev == cached_dev &&
+           (unsigned long long)st.st_ino == cached_ino;
 }
 
 static int starshell_tty_ioctl(int fd, unsigned long request, void *arg)

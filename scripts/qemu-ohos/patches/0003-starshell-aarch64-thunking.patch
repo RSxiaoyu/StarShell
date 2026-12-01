@@ -1,0 +1,985 @@
+--- a/b/linux-user/meson.build	2026-12-01 21:29:37.550556464 +0800
++++ b/linux-user/meson.build	2026-12-01 21:29:37.550600903 +0800
+@@ -17,6 +17,7 @@
+   'signal.c',
+   'strace.c',
+   'syscall.c',
++  'starshell_thunk.c',
+   'execve.c',
+   'thunk.c',
+   'uaccess.c',
+--- a/b/linux-user/mmap.c	2026-12-01 21:29:37.550929048 +0800
++++ b/linux-user/mmap.c	2026-12-01 21:29:37.551174563 +0800
+@@ -28,6 +28,7 @@
+ #include "user/page-protection.h"
+ #include "user-internals.h"
+ #include "user-mmap.h"
++#include "starshell_thunk.h"
+ #include "target_mman.h"
+ #include "qemu/interval-tree.h"
+ 
+@@ -1033,6 +1034,10 @@
+ 
+     mmap_unlock();
+ 
++    if (ret >= 0 && (target_prot & PROT_EXEC) && fd >= 0) {
++        starshell_thunk_on_mmap(fd, offset, len, (abi_ulong)ret);
++    }
++
+     /*
+      * If we're mapping shared memory, ensure we generate code for parallel
+      * execution and flush old translations.  This will work up to the level
+--- a/b/linux-user/syscall.c	2026-12-01 21:29:37.552285776 +0800
++++ b/linux-user/syscall.c	2026-12-01 21:29:37.552297268 +0800
+@@ -139,6 +139,7 @@
+ #include "loader.h"
+ #include "strace.h"
+ #include "starshell_host.h"
++#include "starshell_thunk.h"
+ 
+ /* The host-ops descriptor is provided by starshell_entry.c inside the
+  * dlopen()able emulator library; the standalone executable has no native
+@@ -9360,6 +9361,7 @@
+     exec_path = g_strdup(host_path);
+     target_set_brk(info->brk);
+     starshell_signal_reset_after_exec();
++    starshell_thunk_reset();
+     tb_flush(thread_cpu);
+     target_cpu_copy_regs(cpu_env(thread_cpu), &regs);
+     siglongjmp(starshell_exec_jmp, 1);
+--- a/b/target/arm/tcg/helper-a64.h	2026-12-01 21:29:37.556318477 +0800
++++ b/target/arm/tcg/helper-a64.h	2026-12-01 21:29:37.556373667 +0800
+@@ -145,3 +145,7 @@
+ DEF_HELPER_FLAGS_5(gvec_fmulx_idx_h, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
+ DEF_HELPER_FLAGS_5(gvec_fmulx_idx_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
+ DEF_HELPER_FLAGS_5(gvec_fmulx_idx_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
++
++#ifdef CONFIG_USER_ONLY
++DEF_HELPER_2(starshell_thunk, void, env, i32)
++#endif
+--- a/b/target/arm/tcg/translate-a64.c	2026-12-01 21:29:37.557337496 +0800
++++ b/target/arm/tcg/translate-a64.c	2026-12-01 21:29:37.557756742 +0800
+@@ -2858,6 +2858,14 @@
+      * it is required for halting debug disabled: it will UNDEF.
+      * Secondly, "HLT 0xf000" is the A64 semihosting syscall instruction.
+      */
++#ifdef CONFIG_USER_ONLY
++    if (a->imm >= 0x5300 && a->imm < 0x5500) {
++        gen_helper_starshell_thunk(tcg_env, tcg_constant_i32(a->imm));
++        tcg_gen_mov_i64(cpu_pc, cpu_X[30]);
++        s->base.is_jmp = DISAS_JUMP;
++        return true;
++    }
++#endif
+     if (semihosting_enabled(s->current_el == 0) && a->imm == 0xf000) {
+         gen_exception_internal_insn(s, EXCP_SEMIHOST);
+     } else {
+--- /dev/null	2026-12-01 21:29:36.705921437 +0800
++++ b/linux-user/starshell_thunk.h	2026-12-01 21:29:37.550358018 +0800
+@@ -0,0 +1,10 @@
++#ifndef STARSHELL_THUNK_H
++#define STARSHELL_THUNK_H
++
++#include "qemu/osdep.h"
++
++void starshell_thunk_on_mmap(int fd, off_t offset, abi_ulong len,
++                             abi_ulong mapped_va);
++void starshell_thunk_reset(void);
++
++#endif
+--- /dev/null	2026-12-01 22:25:33.409616352 +0800
++++ b/linux-user/starshell_thunk.c	2026-12-01 22:25:34.676316338 +0800
+@@ -0,0 +1,893 @@
++#include "qemu/osdep.h"
++#include "qemu.h"
++#include "user-internals.h"
++#include "exec/translation-block.h"
++#include "exec/helper-proto.h"
++#include "starshell_thunk.h"
++#include "starshell_host.h"
++#include "user-mmap.h"
++#include "qemu/path.h"
++
++#include <elf.h>
++#include <lzma.h>
++#include <math.h>
++#include <pthread.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <zlib.h>
++#include <zstd.h>
++
++#define THUNK_MAGIC_CALL_BASE   0x5300u
++#define THUNK_MAGIC_IFUNC_BASE  0x5400u
++#define A64_INSN_RET            0xd65f03c0u
++#define A64_HLT(imm16)          (0xd4400000u | (((uint32_t)(imm16) & 0xffffu) << 5))
++
++enum {
++    THUNK_NONE = 0,
++    /* Batch 1: libc.so.6 pure memory/string */
++    THUNK_MEMCPY,
++    THUNK_MEMMOVE,
++    THUNK_MEMSET,
++    THUNK_MEMCMP,
++    THUNK_MEMCHR,
++    THUNK_STRLEN,
++    THUNK_STRNLEN,
++    THUNK_STRCMP,
++    THUNK_STRNCMP,
++    THUNK_STRCHR,
++    THUNK_STRSTR,
++    THUNK_MEMMEM,
++    THUNK_STRRCHR,
++    THUNK_MEMRCHR,
++    THUNK_RAWMEMCHR,
++    THUNK_STRSPN,
++    THUNK_STRCSPN,
++    THUNK_STRCPY,
++    THUNK_STRNCPY,
++    THUNK_STPCPY,
++    THUNK_BCMP,
++    /* Batch 1b: libm.so.6 pure scalar math */
++    THUNK_M_SIN,
++    THUNK_M_COS,
++    THUNK_M_TAN,
++    THUNK_M_ASIN,
++    THUNK_M_ACOS,
++    THUNK_M_ATAN,
++    THUNK_M_ATAN2,
++    THUNK_M_EXP,
++    THUNK_M_EXP2,
++    THUNK_M_LOG,
++    THUNK_M_LOG2,
++    THUNK_M_LOG10,
++    THUNK_M_POW,
++    THUNK_M_HYPOT,
++    THUNK_M_FMOD,
++    THUNK_M_FLOOR,
++    THUNK_M_CEIL,
++    THUNK_M_TRUNC,
++    THUNK_M_ROUND,
++    /* Batch 2: libz.so.1 */
++    THUNK_Z_CRC32,
++    THUNK_Z_CRC32_Z,
++    THUNK_Z_ADLER32,
++    THUNK_Z_ADLER32_Z,
++    THUNK_Z_UNCOMPRESS,
++    THUNK_Z_COMPRESS,
++    THUNK_Z_COMPRESS2,
++    THUNK_Z_INFLATE_INIT,
++    THUNK_Z_INFLATE_INIT2,
++    THUNK_Z_INFLATE,
++    THUNK_Z_INFLATE_END,
++    THUNK_Z_INFLATE_RESET,
++    THUNK_Z_INFLATE_RESET2,
++    THUNK_Z_DEFLATE_INIT,
++    THUNK_Z_DEFLATE_INIT2,
++    THUNK_Z_DEFLATE,
++    THUNK_Z_DEFLATE_END,
++    THUNK_Z_DEFLATE_RESET,
++    /* Batch 2b: liblzma.so.5 */
++    THUNK_L_BUF_DECODE,
++    THUNK_L_EASY_BUF_ENCODE,
++    THUNK_L_STREAM_DECODER,
++    THUNK_L_AUTO_DECODER,
++    THUNK_L_ALONE_DECODER,
++    THUNK_L_CODE,
++    THUNK_L_END,
++    /* Batch 2c: libzstd.so.1 */
++    THUNK_ZS_COMPRESS,
++    THUNK_ZS_DECOMPRESS,
++    THUNK_ZS_CREATE_DCTX,
++    THUNK_ZS_FREE_DCTX,
++    THUNK_ZS_DECOMPRESS_DCTX,
++    THUNK_ZS_CREATE_DSTREAM,
++    THUNK_ZS_FREE_DSTREAM,
++    THUNK_ZS_INIT_DSTREAM,
++    THUNK_ZS_DECOMPRESS_STREAM,
++    THUNK_ZS_DCTX_RESET,
++    THUNK_COUNT
++};
++
++typedef struct {
++    const char *name;
++    uint16_t id;
++} thunk_sym_t;
++
++static const thunk_sym_t libc_syms[] = {
++    { "memcpy",    THUNK_MEMCPY },
++    { "memmove",   THUNK_MEMMOVE },
++    { "memset",    THUNK_MEMSET },
++    { "memcmp",    THUNK_MEMCMP },
++    { "memchr",    THUNK_MEMCHR },
++    { "strlen",    THUNK_STRLEN },
++    { "strnlen",   THUNK_STRNLEN },
++    { "strcmp",    THUNK_STRCMP },
++    { "strncmp",   THUNK_STRNCMP },
++    { "strchr",    THUNK_STRCHR },
++    { "strstr",    THUNK_STRSTR },
++    { "memmem",    THUNK_MEMMEM },
++    { "strrchr",   THUNK_STRRCHR },
++    { "memrchr",   THUNK_MEMRCHR },
++    { "rawmemchr", THUNK_RAWMEMCHR },
++    { "strspn",    THUNK_STRSPN },
++    { "strcspn",   THUNK_STRCSPN },
++    { "strcpy",    THUNK_STRCPY },
++    { "strncpy",   THUNK_STRNCPY },
++    { "stpcpy",    THUNK_STPCPY },
++    { "bcmp",      THUNK_BCMP },
++    { NULL, 0 }
++};
++
++static const thunk_sym_t libm_syms[] = {
++    { "sin",   THUNK_M_SIN },
++    { "cos",   THUNK_M_COS },
++    { "tan",   THUNK_M_TAN },
++    { "asin",  THUNK_M_ASIN },
++    { "acos",  THUNK_M_ACOS },
++    { "atan",  THUNK_M_ATAN },
++    { "atan2", THUNK_M_ATAN2 },
++    { "exp",   THUNK_M_EXP },
++    { "exp2",  THUNK_M_EXP2 },
++    { "log",   THUNK_M_LOG },
++    { "log2",  THUNK_M_LOG2 },
++    { "log10", THUNK_M_LOG10 },
++    { "pow",   THUNK_M_POW },
++    { "hypot", THUNK_M_HYPOT },
++    { "fmod",  THUNK_M_FMOD },
++    { "floor", THUNK_M_FLOOR },
++    { "ceil",  THUNK_M_CEIL },
++    { "trunc", THUNK_M_TRUNC },
++    { "round", THUNK_M_ROUND },
++    { NULL, 0 }
++};
++
++static const thunk_sym_t libz_syms[] = {
++    { "crc32",         THUNK_Z_CRC32 },
++    { "crc32_z",       THUNK_Z_CRC32_Z },
++    { "adler32",       THUNK_Z_ADLER32 },
++    { "adler32_z",     THUNK_Z_ADLER32_Z },
++    { "uncompress",    THUNK_Z_UNCOMPRESS },
++    { "compress",      THUNK_Z_COMPRESS },
++    { "compress2",     THUNK_Z_COMPRESS2 },
++    { "inflateInit_",  THUNK_Z_INFLATE_INIT },
++    { "inflateInit2_", THUNK_Z_INFLATE_INIT2 },
++    { "inflate",       THUNK_Z_INFLATE },
++    { "inflateEnd",    THUNK_Z_INFLATE_END },
++    { "inflateReset",  THUNK_Z_INFLATE_RESET },
++    { "inflateReset2", THUNK_Z_INFLATE_RESET2 },
++    { "deflateInit_",  THUNK_Z_DEFLATE_INIT },
++    { "deflateInit2_", THUNK_Z_DEFLATE_INIT2 },
++    { "deflate",       THUNK_Z_DEFLATE },
++    { "deflateEnd",    THUNK_Z_DEFLATE_END },
++    { "deflateReset",  THUNK_Z_DEFLATE_RESET },
++    { NULL, 0 }
++};
++
++static const thunk_sym_t liblzma_syms[] = {
++    { "lzma_stream_buffer_decode", THUNK_L_BUF_DECODE },
++    { "lzma_easy_buffer_encode",   THUNK_L_EASY_BUF_ENCODE },
++    { "lzma_stream_decoder",       THUNK_L_STREAM_DECODER },
++    { "lzma_auto_decoder",         THUNK_L_AUTO_DECODER },
++    { "lzma_alone_decoder",        THUNK_L_ALONE_DECODER },
++    { "lzma_code",                 THUNK_L_CODE },
++    { "lzma_end",                  THUNK_L_END },
++    { NULL, 0 }
++};
++
++static const thunk_sym_t libzstd_syms[] = {
++    { "ZSTD_compress",         THUNK_ZS_COMPRESS },
++    { "ZSTD_decompress",       THUNK_ZS_DECOMPRESS },
++    { "ZSTD_createDCtx",       THUNK_ZS_CREATE_DCTX },
++    { "ZSTD_freeDCtx",         THUNK_ZS_FREE_DCTX },
++    { "ZSTD_decompressDCtx",   THUNK_ZS_DECOMPRESS_DCTX },
++    { "ZSTD_createDStream",    THUNK_ZS_CREATE_DSTREAM },
++    { "ZSTD_freeDStream",      THUNK_ZS_FREE_DSTREAM },
++    { "ZSTD_initDStream",      THUNK_ZS_INIT_DSTREAM },
++    { "ZSTD_decompressStream", THUNK_ZS_DECOMPRESS_STREAM },
++    { "ZSTD_DCtx_reset",       THUNK_ZS_DCTX_RESET },
++    { NULL, 0 }
++};
++
++static pthread_mutex_t g_thunk_lock = PTHREAD_MUTEX_INITIALIZER;
++static abi_ulong g_stub_page;
++
++#define ZSTD_HANDLE_TAG   0xdead53000000ULL
++#define ZSTD_HANDLE_MASK  0xfffffffff000ULL
++#define ZSTD_MAX_HANDLES  64
++static ZSTD_DCtx *g_zstd_dctx[ZSTD_MAX_HANDLES];
++
++static uint64_t zstd_alloc_handle(ZSTD_DCtx *ctx)
++{
++    if (!ctx) {
++        return 0;
++    }
++    pthread_mutex_lock(&g_thunk_lock);
++    for (int i = 0; i < ZSTD_MAX_HANDLES; i++) {
++        if (!g_zstd_dctx[i]) {
++            g_zstd_dctx[i] = ctx;
++            pthread_mutex_unlock(&g_thunk_lock);
++            return ZSTD_HANDLE_TAG + (uint64_t)(i * 8);
++        }
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    ZSTD_freeDCtx(ctx);
++    return 0;
++}
++
++static ZSTD_DCtx *zstd_lookup_handle(uint64_t h)
++{
++    if ((h & ZSTD_HANDLE_MASK) != ZSTD_HANDLE_TAG) {
++        return NULL;
++    }
++    uint64_t idx = (h - ZSTD_HANDLE_TAG) / 8;
++    if (idx >= ZSTD_MAX_HANDLES) {
++        return NULL;
++    }
++    return g_zstd_dctx[idx];
++}
++
++static ZSTD_DCtx *zstd_take_handle(uint64_t h)
++{
++    if ((h & ZSTD_HANDLE_MASK) != ZSTD_HANDLE_TAG) {
++        return NULL;
++    }
++    uint64_t idx = (h - ZSTD_HANDLE_TAG) / 8;
++    if (idx >= ZSTD_MAX_HANDLES) {
++        return NULL;
++    }
++    pthread_mutex_lock(&g_thunk_lock);
++    ZSTD_DCtx *ctx = g_zstd_dctx[idx];
++    g_zstd_dctx[idx] = NULL;
++    pthread_mutex_unlock(&g_thunk_lock);
++    return ctx;
++}
++
++void starshell_thunk_reset(void)
++{
++    pthread_mutex_lock(&g_thunk_lock);
++    g_stub_page = 0;
++    for (int i = 0; i < ZSTD_MAX_HANDLES; i++) {
++        if (g_zstd_dctx[i]) {
++            ZSTD_freeDCtx(g_zstd_dctx[i]);
++            g_zstd_dctx[i] = NULL;
++        }
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++}
++
++static abi_ulong ensure_stub_page_locked(void)
++{
++    if (g_stub_page != 0) {
++        return g_stub_page;
++    }
++    abi_long addr = target_mmap(0, TARGET_PAGE_SIZE, PROT_READ | PROT_EXEC,
++                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (addr < 0) {
++        return 0;
++    }
++    uint8_t *h = (uint8_t *)g2h_untagged((abi_ulong)addr);
++    uintptr_t psize = qemu_real_host_page_size();
++    uintptr_t pstart = (uintptr_t)h & ~(psize - 1);
++    uintptr_t pend = ((uintptr_t)h + TARGET_PAGE_SIZE + psize - 1) & ~(psize - 1);
++    if (mprotect((void *)pstart, pend - pstart, PROT_READ | PROT_WRITE) == 0) {
++        uint32_t *code = (uint32_t *)h;
++        for (uint16_t id = 0; id < THUNK_COUNT; id++) {
++            code[id * 2 + 0] = A64_HLT(THUNK_MAGIC_CALL_BASE + id);
++            code[id * 2 + 1] = A64_INSN_RET;
++        }
++        mprotect((void *)pstart, pend - pstart, PROT_READ);
++        g_stub_page = (abi_ulong)addr;
++    }
++    return g_stub_page;
++}
++
++static void patch_guest_entry(abi_ulong guest_va, uint32_t insn0, uint32_t insn1)
++{
++    CPUState *cs = thread_cpu;
++    if (!cs) {
++        return;
++    }
++    uint8_t *h = (uint8_t *)g2h_untagged(guest_va);
++    uintptr_t psize = qemu_real_host_page_size();
++    uintptr_t pstart = (uintptr_t)h & ~(psize - 1);
++    uintptr_t pend = ((uintptr_t)h + 8 + psize - 1) & ~(psize - 1);
++    if (mprotect((void *)pstart, pend - pstart, PROT_READ | PROT_WRITE) == 0) {
++        uint32_t *code = (uint32_t *)h;
++        code[0] = insn0;
++        code[1] = insn1;
++        mprotect((void *)pstart, pend - pstart, PROT_READ);
++        tb_invalidate_phys_range(cs, guest_va, guest_va + 7);
++    }
++}
++
++void starshell_thunk_on_mmap(int fd, off_t offset, abi_ulong len,
++                             abi_ulong mapped_va)
++{
++    char fd_path[64];
++    char host_path[PATH_MAX];
++    ssize_t plen;
++    const char *base;
++    const thunk_sym_t *table = NULL;
++
++    if (!starshell_active() || fd < 0 || len < 8) {
++        return;
++    }
++    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
++    plen = readlink(fd_path, host_path, sizeof(host_path) - 1);
++    if (plen <= 0) {
++        return;
++    }
++    host_path[plen] = '\0';
++    base = strrchr(host_path, '/');
++    base = base ? base + 1 : host_path;
++
++    if (strcmp(base, "libc.so.6") == 0 || strncmp(base, "libc-2.", 7) == 0) {
++        table = libc_syms;
++    } else if (strcmp(base, "libm.so.6") == 0 || strncmp(base, "libm-2.", 7) == 0) {
++        table = libm_syms;
++    } else if (strcmp(base, "libz.so.1") == 0 || strncmp(base, "libz.so.1.", 10) == 0) {
++        table = libz_syms;
++    } else if (strcmp(base, "liblzma.so.5") == 0 || strncmp(base, "liblzma.so.5.", 13) == 0) {
++        table = liblzma_syms;
++    } else if (strcmp(base, "libzstd.so.1") == 0 || strncmp(base, "libzstd.so.1.", 13) == 0) {
++        table = libzstd_syms;
++    } else {
++        return;
++    }
++
++    Elf64_Ehdr ehdr;
++    if (pread(fd, &ehdr, sizeof(ehdr), 0) != sizeof(ehdr)) {
++        return;
++    }
++    if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
++        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
++        ehdr.e_machine != EM_AARCH64 ||
++        ehdr.e_type != ET_DYN ||
++        ehdr.e_phnum == 0 || ehdr.e_phnum > 128 ||
++        ehdr.e_shnum == 0 || ehdr.e_shnum > 512) {
++        return;
++    }
++
++    Elf64_Phdr *phdrs = g_new0(Elf64_Phdr, ehdr.e_phnum);
++    if (pread(fd, phdrs, ehdr.e_phnum * sizeof(Elf64_Phdr), ehdr.e_phoff) !=
++        (ssize_t)(ehdr.e_phnum * sizeof(Elf64_Phdr))) {
++        g_free(phdrs);
++        return;
++    }
++
++    bool found_seg = false;
++    uint64_t seg_vaddr_at_off = 0;
++    for (int i = 0; i < ehdr.e_phnum; i++) {
++        if (phdrs[i].p_type == PT_LOAD &&
++            (uint64_t)offset >= phdrs[i].p_offset &&
++            (uint64_t)offset < phdrs[i].p_offset + phdrs[i].p_filesz) {
++            seg_vaddr_at_off = phdrs[i].p_vaddr + ((uint64_t)offset - phdrs[i].p_offset);
++            found_seg = true;
++            break;
++        }
++    }
++    g_free(phdrs);
++    if (!found_seg) {
++        return;
++    }
++    uint64_t load_bias = (uint64_t)mapped_va - seg_vaddr_at_off;
++
++    Elf64_Shdr *shdrs = g_new0(Elf64_Shdr, ehdr.e_shnum);
++    if (pread(fd, shdrs, ehdr.e_shnum * sizeof(Elf64_Shdr), ehdr.e_shoff) !=
++        (ssize_t)(ehdr.e_shnum * sizeof(Elf64_Shdr))) {
++        g_free(shdrs);
++        return;
++    }
++
++    const Elf64_Shdr *dynsym_sh = NULL;
++    const Elf64_Shdr *dynstr_sh = NULL;
++    for (int i = 0; i < ehdr.e_shnum; i++) {
++        if (shdrs[i].sh_type == SHT_DYNSYM && shdrs[i].sh_link < ehdr.e_shnum) {
++            dynsym_sh = &shdrs[i];
++            dynstr_sh = &shdrs[shdrs[i].sh_link];
++            break;
++        }
++    }
++    if (!dynsym_sh || !dynstr_sh || dynsym_sh->sh_size == 0 ||
++        dynstr_sh->sh_size == 0 || dynstr_sh->sh_size > (8u << 20) ||
++        dynsym_sh->sh_size > (8u << 20)) {
++        g_free(shdrs);
++        return;
++    }
++
++    size_t nsyms = dynsym_sh->sh_size / sizeof(Elf64_Sym);
++    Elf64_Sym *syms = g_malloc(dynsym_sh->sh_size);
++    char *strtab = g_malloc(dynstr_sh->sh_size + 1);
++    if (pread(fd, syms, dynsym_sh->sh_size, dynsym_sh->sh_offset) !=
++            (ssize_t)dynsym_sh->sh_size ||
++        pread(fd, strtab, dynstr_sh->sh_size, dynstr_sh->sh_offset) !=
++            (ssize_t)dynstr_sh->sh_size) {
++        g_free(syms);
++        g_free(strtab);
++        g_free(shdrs);
++        return;
++    }
++    strtab[dynstr_sh->sh_size] = '\0';
++
++    pthread_mutex_lock(&g_thunk_lock);
++    abi_ulong stub_page = ensure_stub_page_locked();
++    pthread_mutex_unlock(&g_thunk_lock);
++    if (!stub_page) {
++        g_free(syms);
++        g_free(strtab);
++        g_free(shdrs);
++        return;
++    }
++
++    for (size_t i = 0; i < nsyms; i++) {
++        uint8_t st_type = ELF64_ST_TYPE(syms[i].st_info);
++        if (syms[i].st_shndx == SHN_UNDEF || syms[i].st_value == 0) {
++            continue;
++        }
++        if (st_type != STT_FUNC && st_type != STT_GNU_IFUNC) {
++            continue;
++        }
++        if (syms[i].st_name >= dynstr_sh->sh_size) {
++            continue;
++        }
++        const char *sname = strtab + syms[i].st_name;
++        uint16_t tid = 0;
++        for (const thunk_sym_t *e = table; e->name; e++) {
++            if (strcmp(sname, e->name) == 0) {
++                tid = e->id;
++                break;
++            }
++        }
++        if (!tid) {
++            continue;
++        }
++        uint64_t guest_va = load_bias + syms[i].st_value;
++        if (guest_va >= (uint64_t)mapped_va &&
++            guest_va + 8 <= (uint64_t)mapped_va + (uint64_t)len) {
++            uint16_t imm = (st_type == STT_GNU_IFUNC)
++                               ? (THUNK_MAGIC_IFUNC_BASE + tid)
++                               : (THUNK_MAGIC_CALL_BASE + tid);
++            patch_guest_entry((abi_ulong)guest_va, A64_HLT(imm), A64_INSN_RET);
++        }
++    }
++
++    g_free(syms);
++    g_free(strtab);
++    g_free(shdrs);
++}
++
++static inline void *tg2h(CPUState *cs, uint64_t addr)
++{
++    return addr ? g2h(cs, addr) : NULL;
++}
++
++static inline uint64_t th2g(const void *p)
++{
++    return p ? (uint64_t)h2g((void *)p) : 0;
++}
++
++static inline double td_get(CPUARMState *env, int idx)
++{
++    double d;
++    memcpy(&d, &env->vfp.zregs[idx].d[0], sizeof(d));
++    return d;
++}
++
++static inline void td_set(CPUARMState *env, double d)
++{
++    memset(&env->vfp.zregs[0], 0, sizeof(env->vfp.zregs[0]));
++    memcpy(&env->vfp.zregs[0].d[0], &d, sizeof(d));
++}
++
++void helper_starshell_thunk(CPUARMState *env, uint32_t imm)
++{
++    CPUState *cs = env_cpu(env);
++    uint64_t *x = env->xregs;
++
++    if (imm >= THUNK_MAGIC_IFUNC_BASE &&
++        imm < THUNK_MAGIC_IFUNC_BASE + THUNK_COUNT) {
++        uint32_t id = imm - THUNK_MAGIC_IFUNC_BASE;
++        x[0] = (uint64_t)(g_stub_page + (abi_ulong)(id * 8));
++        return;
++    }
++
++    uint32_t id = imm - THUNK_MAGIC_CALL_BASE;
++    switch (id) {
++    /* ---- Batch 1: libc.so.6 ---- */
++    case THUNK_MEMCPY:
++        if (x[2] != 0) {
++            memcpy(g2h(cs, x[0]), g2h(cs, x[1]), (size_t)x[2]);
++        }
++        break;
++    case THUNK_MEMMOVE:
++        if (x[2] != 0) {
++            memmove(g2h(cs, x[0]), g2h(cs, x[1]), (size_t)x[2]);
++        }
++        break;
++    case THUNK_MEMSET:
++        if (x[2] != 0) {
++            memset(g2h(cs, x[0]), (int)x[1], (size_t)x[2]);
++        }
++        break;
++    case THUNK_MEMCMP:
++    case THUNK_BCMP:
++        x[0] = (x[2] == 0) ? 0
++             : (uint64_t)(int64_t)memcmp(g2h(cs, x[0]), g2h(cs, x[1]), (size_t)x[2]);
++        break;
++    case THUNK_MEMCHR:
++        x[0] = (x[2] == 0) ? 0
++             : th2g(memchr(g2h(cs, x[0]), (int)x[1], (size_t)x[2]));
++        break;
++    case THUNK_STRLEN:
++        x[0] = (uint64_t)strlen((const char *)g2h(cs, x[0]));
++        break;
++    case THUNK_STRNLEN:
++        x[0] = (x[1] == 0) ? 0
++             : (uint64_t)strnlen((const char *)g2h(cs, x[0]), (size_t)x[1]);
++        break;
++    case THUNK_STRCMP:
++        x[0] = (uint64_t)(int64_t)strcmp((const char *)g2h(cs, x[0]),
++                                         (const char *)g2h(cs, x[1]));
++        break;
++    case THUNK_STRNCMP:
++        x[0] = (x[2] == 0) ? 0
++             : (uint64_t)(int64_t)strncmp((const char *)g2h(cs, x[0]),
++                                          (const char *)g2h(cs, x[1]),
++                                          (size_t)x[2]);
++        break;
++    case THUNK_STRCHR:
++        x[0] = th2g(strchr((const char *)g2h(cs, x[0]), (int)x[1]));
++        break;
++    case THUNK_STRSTR:
++        x[0] = th2g(strstr((const char *)g2h(cs, x[0]),
++                           (const char *)g2h(cs, x[1])));
++        break;
++    case THUNK_MEMMEM:
++        x[0] = (x[3] == 0) ? x[0]
++             : (x[1] < x[3] ? 0
++                            : th2g(memmem(g2h(cs, x[0]), (size_t)x[1],
++                                          g2h(cs, x[2]), (size_t)x[3])));
++        break;
++    case THUNK_STRRCHR:
++        x[0] = th2g(strrchr((const char *)g2h(cs, x[0]), (int)x[1]));
++        break;
++    case THUNK_MEMRCHR:
++        x[0] = (x[2] == 0) ? 0
++             : th2g(memrchr(g2h(cs, x[0]), (int)x[1], (size_t)x[2]));
++        break;
++    case THUNK_RAWMEMCHR: {
++        const char *s = (const char *)g2h(cs, x[0]);
++        if ((uint8_t)x[1] == 0) {
++            x[0] = x[0] + (uint64_t)strlen(s);
++        } else {
++            x[0] = th2g(memchr(s, (int)x[1], 0x7fffffffUL));
++        }
++        break;
++    }
++    case THUNK_STRSPN:
++        x[0] = (uint64_t)strspn((const char *)g2h(cs, x[0]),
++                                (const char *)g2h(cs, x[1]));
++        break;
++    case THUNK_STRCSPN:
++        x[0] = (uint64_t)strcspn((const char *)g2h(cs, x[0]),
++                                 (const char *)g2h(cs, x[1]));
++        break;
++    case THUNK_STRCPY:
++        strcpy((char *)g2h(cs, x[0]), (const char *)g2h(cs, x[1]));
++        break;
++    case THUNK_STRNCPY:
++        if (x[2] != 0) {
++            strncpy((char *)g2h(cs, x[0]), (const char *)g2h(cs, x[1]),
++                    (size_t)x[2]);
++        }
++        break;
++    case THUNK_STPCPY:
++        x[0] = th2g(stpcpy((char *)g2h(cs, x[0]),
++                           (const char *)g2h(cs, x[1])));
++        break;
++
++    /* ---- Batch 1b: libm.so.6 scalar math ---- */
++    case THUNK_M_SIN:   td_set(env, sin(td_get(env, 0))); break;
++    case THUNK_M_COS:   td_set(env, cos(td_get(env, 0))); break;
++    case THUNK_M_TAN:   td_set(env, tan(td_get(env, 0))); break;
++    case THUNK_M_ASIN:  td_set(env, asin(td_get(env, 0))); break;
++    case THUNK_M_ACOS:  td_set(env, acos(td_get(env, 0))); break;
++    case THUNK_M_ATAN:  td_set(env, atan(td_get(env, 0))); break;
++    case THUNK_M_ATAN2: td_set(env, atan2(td_get(env, 0), td_get(env, 1))); break;
++    case THUNK_M_EXP:   td_set(env, exp(td_get(env, 0))); break;
++    case THUNK_M_EXP2:  td_set(env, exp2(td_get(env, 0))); break;
++    case THUNK_M_LOG:   td_set(env, log(td_get(env, 0))); break;
++    case THUNK_M_LOG2:  td_set(env, log2(td_get(env, 0))); break;
++    case THUNK_M_LOG10: td_set(env, log10(td_get(env, 0))); break;
++    case THUNK_M_POW:   td_set(env, pow(td_get(env, 0), td_get(env, 1))); break;
++    case THUNK_M_HYPOT: td_set(env, hypot(td_get(env, 0), td_get(env, 1))); break;
++    case THUNK_M_FMOD:  td_set(env, fmod(td_get(env, 0), td_get(env, 1))); break;
++    case THUNK_M_FLOOR: td_set(env, floor(td_get(env, 0))); break;
++    case THUNK_M_CEIL:  td_set(env, ceil(td_get(env, 0))); break;
++    case THUNK_M_TRUNC: td_set(env, trunc(td_get(env, 0))); break;
++    case THUNK_M_ROUND: td_set(env, round(td_get(env, 0))); break;
++
++    /* ---- Batch 2: libz.so.1 ---- */
++    case THUNK_Z_CRC32:
++        x[0] = (uint64_t)crc32((uLong)x[0], (const Bytef *)tg2h(cs, x[1]), (uInt)x[2]);
++        break;
++    case THUNK_Z_CRC32_Z:
++        x[0] = (uint64_t)crc32_z((uLong)x[0], (const Bytef *)tg2h(cs, x[1]), (z_size_t)x[2]);
++        break;
++    case THUNK_Z_ADLER32:
++        x[0] = (uint64_t)adler32((uLong)x[0], (const Bytef *)tg2h(cs, x[1]), (uInt)x[2]);
++        break;
++    case THUNK_Z_ADLER32_Z:
++        x[0] = (uint64_t)adler32_z((uLong)x[0], (const Bytef *)tg2h(cs, x[1]), (z_size_t)x[2]);
++        break;
++    case THUNK_Z_UNCOMPRESS:
++        x[0] = (uint64_t)(int64_t)uncompress(
++            (Bytef *)tg2h(cs, x[0]), (uLongf *)tg2h(cs, x[1]),
++            (const Bytef *)tg2h(cs, x[2]), (uLong)x[3]);
++        break;
++    case THUNK_Z_COMPRESS:
++        x[0] = (uint64_t)(int64_t)compress(
++            (Bytef *)tg2h(cs, x[0]), (uLongf *)tg2h(cs, x[1]),
++            (const Bytef *)tg2h(cs, x[2]), (uLong)x[3]);
++        break;
++    case THUNK_Z_COMPRESS2:
++        x[0] = (uint64_t)(int64_t)compress2(
++            (Bytef *)tg2h(cs, x[0]), (uLongf *)tg2h(cs, x[1]),
++            (const Bytef *)tg2h(cs, x[2]), (uLong)x[3], (int)x[4]);
++        break;
++    case THUNK_Z_INFLATE_INIT: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        strm->zalloc = NULL;
++        strm->zfree = NULL;
++        strm->opaque = NULL;
++        x[0] = (uint64_t)(int64_t)inflateInit_(
++            strm, (const char *)tg2h(cs, x[1]), (int)x[2]);
++        strm->msg = NULL;
++        break;
++    }
++    case THUNK_Z_INFLATE_INIT2: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        strm->zalloc = NULL;
++        strm->zfree = NULL;
++        strm->opaque = NULL;
++        x[0] = (uint64_t)(int64_t)inflateInit2_(
++            strm, (int)x[1], (const char *)tg2h(cs, x[2]), (int)x[3]);
++        strm->msg = NULL;
++        break;
++    }
++    case THUNK_Z_INFLATE: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        Bytef *gin = strm->next_in;
++        Bytef *gout = strm->next_out;
++        strm->next_in = (Bytef *)tg2h(cs, (uint64_t)(uintptr_t)gin);
++        strm->next_out = (Bytef *)tg2h(cs, (uint64_t)(uintptr_t)gout);
++        int r = inflate(strm, (int)x[1]);
++        strm->next_in = (Bytef *)(uintptr_t)th2g(strm->next_in);
++        strm->next_out = (Bytef *)(uintptr_t)th2g(strm->next_out);
++        strm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
++        break;
++    }
++    case THUNK_Z_INFLATE_END: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        x[0] = (uint64_t)(int64_t)inflateEnd(strm);
++        strm->msg = NULL;
++        break;
++    }
++    case THUNK_Z_INFLATE_RESET: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        x[0] = (uint64_t)(int64_t)inflateReset(strm);
++        strm->msg = NULL;
++        break;
++    }
++    case THUNK_Z_INFLATE_RESET2: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        x[0] = (uint64_t)(int64_t)inflateReset2(strm, (int)x[1]);
++        strm->msg = NULL;
++        break;
++    }
++    case THUNK_Z_DEFLATE_INIT: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        strm->zalloc = NULL;
++        strm->zfree = NULL;
++        strm->opaque = NULL;
++        x[0] = (uint64_t)(int64_t)deflateInit_(
++            strm, (int)x[1], (const char *)tg2h(cs, x[2]), (int)x[3]);
++        strm->msg = NULL;
++        break;
++    }
++    case THUNK_Z_DEFLATE_INIT2: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        strm->zalloc = NULL;
++        strm->zfree = NULL;
++        strm->opaque = NULL;
++        x[0] = (uint64_t)(int64_t)deflateInit2_(
++            strm, (int)x[1], (int)x[2], (int)x[3], (int)x[4], (int)x[5],
++            (const char *)tg2h(cs, x[6]), (int)x[7]);
++        strm->msg = NULL;
++        break;
++    }
++    case THUNK_Z_DEFLATE: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        Bytef *gin = strm->next_in;
++        Bytef *gout = strm->next_out;
++        strm->next_in = (Bytef *)tg2h(cs, (uint64_t)(uintptr_t)gin);
++        strm->next_out = (Bytef *)tg2h(cs, (uint64_t)(uintptr_t)gout);
++        int r = deflate(strm, (int)x[1]);
++        strm->next_in = (Bytef *)(uintptr_t)th2g(strm->next_in);
++        strm->next_out = (Bytef *)(uintptr_t)th2g(strm->next_out);
++        strm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
++        break;
++    }
++    case THUNK_Z_DEFLATE_END: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        x[0] = (uint64_t)(int64_t)deflateEnd(strm);
++        strm->msg = NULL;
++        break;
++    }
++    case THUNK_Z_DEFLATE_RESET: {
++        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        x[0] = (uint64_t)(int64_t)deflateReset(strm);
++        strm->msg = NULL;
++        break;
++    }
++
++    /* ---- Batch 2b: liblzma.so.5 ---- */
++    case THUNK_L_BUF_DECODE:
++        if (x[2] != 0) {
++            x[0] = LZMA_OPTIONS_ERROR;
++        } else {
++            x[0] = (uint64_t)lzma_stream_buffer_decode(
++                (uint64_t *)tg2h(cs, x[0]), (uint32_t)x[1], NULL,
++                (const uint8_t *)tg2h(cs, x[3]), (size_t *)tg2h(cs, x[4]),
++                (size_t)x[5], (uint8_t *)tg2h(cs, x[6]),
++                (size_t *)tg2h(cs, x[7]), (size_t)(*(const uint64_t *)g2h(cs, x[31])));
++        }
++        break;
++    case THUNK_L_EASY_BUF_ENCODE:
++        if (x[2] != 0) {
++            x[0] = LZMA_OPTIONS_ERROR;
++        } else {
++            x[0] = (uint64_t)lzma_easy_buffer_encode(
++                (uint32_t)x[0], (lzma_check)x[1], NULL,
++                (const uint8_t *)tg2h(cs, x[3]), (size_t)x[4],
++                (uint8_t *)tg2h(cs, x[5]), (size_t *)tg2h(cs, x[6]),
++                (size_t)x[7]);
++        }
++        break;
++    case THUNK_L_STREAM_DECODER: {
++        lzma_stream *strm = (lzma_stream *)tg2h(cs, x[0]);
++        x[0] = (strm->allocator != NULL)
++             ? LZMA_OPTIONS_ERROR
++             : (uint64_t)lzma_stream_decoder(strm, (uint64_t)x[1], (uint32_t)x[2]);
++        break;
++    }
++    case THUNK_L_AUTO_DECODER: {
++        lzma_stream *strm = (lzma_stream *)tg2h(cs, x[0]);
++        x[0] = (strm->allocator != NULL)
++             ? LZMA_OPTIONS_ERROR
++             : (uint64_t)lzma_auto_decoder(strm, (uint64_t)x[1], (uint32_t)x[2]);
++        break;
++    }
++    case THUNK_L_ALONE_DECODER: {
++        lzma_stream *strm = (lzma_stream *)tg2h(cs, x[0]);
++        x[0] = (strm->allocator != NULL)
++             ? LZMA_OPTIONS_ERROR
++             : (uint64_t)lzma_alone_decoder(strm, (uint64_t)x[1]);
++        break;
++    }
++    case THUNK_L_CODE: {
++        lzma_stream *strm = (lzma_stream *)tg2h(cs, x[0]);
++        if (strm->allocator != NULL) {
++            x[0] = LZMA_OPTIONS_ERROR;
++            break;
++        }
++        const uint8_t *gin = strm->next_in;
++        uint8_t *gout = strm->next_out;
++        strm->next_in = (const uint8_t *)tg2h(cs, (uint64_t)(uintptr_t)gin);
++        strm->next_out = (uint8_t *)tg2h(cs, (uint64_t)(uintptr_t)gout);
++        lzma_ret r = lzma_code(strm, (lzma_action)x[1]);
++        strm->next_in = (const uint8_t *)(uintptr_t)th2g(strm->next_in);
++        strm->next_out = (uint8_t *)(uintptr_t)th2g(strm->next_out);
++        x[0] = (uint64_t)r;
++        break;
++    }
++    case THUNK_L_END: {
++        lzma_stream *strm = (lzma_stream *)tg2h(cs, x[0]);
++        if (strm->allocator == NULL) {
++            lzma_end(strm);
++        }
++        break;
++    }
++
++    /* ---- Batch 2c: libzstd.so.1 ---- */
++    case THUNK_ZS_COMPRESS:
++        x[0] = (uint64_t)ZSTD_compress(
++            tg2h(cs, x[0]), (size_t)x[1],
++            tg2h(cs, x[2]), (size_t)x[3], (int)x[4]);
++        break;
++    case THUNK_ZS_DECOMPRESS:
++        x[0] = (uint64_t)ZSTD_decompress(
++            tg2h(cs, x[0]), (size_t)x[1],
++            tg2h(cs, x[2]), (size_t)x[3]);
++        break;
++    case THUNK_ZS_CREATE_DCTX:
++        x[0] = zstd_alloc_handle(ZSTD_createDCtx());
++        break;
++    case THUNK_ZS_FREE_DCTX: {
++        ZSTD_DCtx *ctx = zstd_take_handle(x[0]);
++        x[0] = ctx ? (uint64_t)ZSTD_freeDCtx(ctx) : 0;
++        break;
++    }
++    case THUNK_ZS_DECOMPRESS_DCTX: {
++        ZSTD_DCtx *ctx = zstd_lookup_handle(x[0]);
++        x[0] = ctx ? (uint64_t)ZSTD_decompressDCtx(
++                         ctx, tg2h(cs, x[1]), (size_t)x[2],
++                         tg2h(cs, x[3]), (size_t)x[4])
++                   : (uint64_t)(-(int64_t)1);
++        break;
++    }
++    case THUNK_ZS_CREATE_DSTREAM:
++        x[0] = zstd_alloc_handle(ZSTD_createDStream());
++        break;
++    case THUNK_ZS_FREE_DSTREAM: {
++        ZSTD_DStream *zds = zstd_take_handle(x[0]);
++        x[0] = zds ? (uint64_t)ZSTD_freeDStream(zds) : 0;
++        break;
++    }
++    case THUNK_ZS_INIT_DSTREAM: {
++        ZSTD_DStream *zds = zstd_lookup_handle(x[0]);
++        x[0] = zds ? (uint64_t)ZSTD_initDStream(zds) : (uint64_t)(-(int64_t)1);
++        break;
++    }
++    case THUNK_ZS_DECOMPRESS_STREAM: {
++        ZSTD_DStream *zds = zstd_lookup_handle(x[0]);
++        ZSTD_outBuffer *gout = (ZSTD_outBuffer *)tg2h(cs, x[1]);
++        ZSTD_inBuffer *gin = (ZSTD_inBuffer *)tg2h(cs, x[2]);
++        if (!zds || !gout || !gin) {
++            x[0] = (uint64_t)(-(int64_t)1);
++            break;
++        }
++        ZSTD_outBuffer hout = {
++            tg2h(cs, (uint64_t)(uintptr_t)gout->dst), gout->size, gout->pos
++        };
++        ZSTD_inBuffer hin = {
++            tg2h(cs, (uint64_t)(uintptr_t)gin->src), gin->size, gin->pos
++        };
++        size_t r = ZSTD_decompressStream(zds, &hout, &hin);
++        gout->pos = hout.pos;
++        gin->pos = hin.pos;
++        x[0] = (uint64_t)r;
++        break;
++    }
++    case THUNK_ZS_DCTX_RESET: {
++        ZSTD_DCtx *ctx = zstd_lookup_handle(x[0]);
++        x[0] = ctx ? (uint64_t)ZSTD_DCtx_reset(ctx, (ZSTD_ResetDirective)x[1])
++                   : (uint64_t)(-(int64_t)1);
++        break;
++    }
++    default:
++        break;
++    }
++}
