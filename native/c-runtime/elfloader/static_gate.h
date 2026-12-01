@@ -30,7 +30,7 @@ STARSHELL_GATE_VIS void starshell_static_gate_entry(void);
 /* C half of the gate: the same dispatcher the patched glibc uses. */
 STARSHELL_GATE_VIS long starshell_static_gate_c(long nr, long a0, long a1,
                                                 long a2, long a3, long a4,
-                                                long a5);
+                                                long a5, uintptr_t frame);
 
 /* Gate-stack pool state consumed by static_gate_entry.S (LSE bitmap). */
 extern STARSHELL_GATE_VIS uint64_t starshell_static_gate_bitmap[];

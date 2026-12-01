@@ -180,6 +180,47 @@ static int validate_elf_image(int fd, const Elf64_Ehdr *ehdr, const Elf64_Phdr *
     return 0;
 }
 
+static unsigned detect_go_static(int fd, const Elf64_Ehdr *ehdr, uint64_t file_size) {
+    if (ehdr->e_shentsize != sizeof(Elf64_Shdr) || ehdr->e_shnum == 0 ||
+        ehdr->e_shnum > 4096 || ehdr->e_shoff == 0 ||
+        ehdr->e_shstrndx >= ehdr->e_shnum) {
+        return 0;
+    }
+    uint64_t sh_bytes = (uint64_t)ehdr->e_shnum * sizeof(Elf64_Shdr);
+    if (ehdr->e_shoff > file_size || sh_bytes > file_size - ehdr->e_shoff) return 0;
+    Elf64_Shdr *shdrs = (Elf64_Shdr *)xmap((size_t)sh_bytes);
+    if (shdrs == MAP_FAILED) return 0;
+    unsigned found = 0;
+    if (pread(fd, shdrs, (size_t)sh_bytes, (off_t)ehdr->e_shoff) == (ssize_t)sh_bytes) {
+        const Elf64_Shdr *strsh = &shdrs[ehdr->e_shstrndx];
+        if (strsh->sh_size > 0 && strsh->sh_size <= 1024 * 1024 &&
+            strsh->sh_offset <= file_size &&
+            strsh->sh_size <= file_size - strsh->sh_offset) {
+            char *strtab = (char *)xmap((size_t)strsh->sh_size);
+            if (strtab != MAP_FAILED) {
+                if (pread(fd, strtab, (size_t)strsh->sh_size, (off_t)strsh->sh_offset) ==
+                    (ssize_t)strsh->sh_size) {
+                    for (uint16_t i = 0; i < ehdr->e_shnum; i++) {
+                        uint32_t off = shdrs[i].sh_name;
+                        if (off >= strsh->sh_size) continue;
+                        size_t max_len = (size_t)(strsh->sh_size - off);
+                        const char *name = strtab + off;
+                        if (strnlen(name, max_len) == max_len) continue;
+                        if (strcmp(name, ".gopclntab") == 0 ||
+                            strcmp(name, ".note.go.buildid") == 0) {
+                            found = 1;
+                            break;
+                        }
+                    }
+                }
+                xunmap(strtab, (size_t)strsh->sh_size);
+            }
+        }
+    }
+    xunmap(shdrs, (size_t)sh_bytes);
+    return found;
+}
+
 static int load_elf_image(const char *path,
                           starshell_elf_info_t *out,
                           char *interp_path,
@@ -311,6 +352,7 @@ static int load_elf_image(const char *path,
        gate while the image is still writable.  All stubs are planned before
        the first patch, so a failure here aborts the exec cleanly. */
     unsigned gated_sites = 0;
+    unsigned is_go_static = 0;
     if (interp_path && interp_cap > 0 && interp_path[0] == '\0' &&
         starshell_static_gate_init() == 0) {
         int gsites = starshell_static_rewrite(fd, &ehdr, phdrs, load_bias,
@@ -324,6 +366,9 @@ static int load_elf_image(const char *path,
             return gsites;
         }
         gated_sites = (unsigned)gsites;
+        if (gated_sites > 0) {
+            is_go_static = detect_go_static(fd, &ehdr, (uint64_t)st.st_size);
+        }
     }
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
@@ -381,6 +426,7 @@ static int load_elf_image(const char *path,
     out->phnum = ehdr.e_phnum;
     out->load_bias = load_bias;
     out->svc_sites = gated_sites;
+    out->is_go_static = is_go_static;
     if (mapped_base) *mapped_base = base;
     if (mapped_span) *mapped_span = total_span;
 
@@ -650,13 +696,34 @@ int starshell_elf_load_and_exec(const char *elf_path,
         snprintf(self_exe_env, sizeof(self_exe_env), "STARSHELL_SELF_EXE=%s", guest_execfn);
     }
     int has_self_exe = 0;
+    int godebug_idx = -1;
     for (int i = 0; i < envc; i++) {
         if (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) {
             has_self_exe = 1;
-            break;
+        } else if (strncmp(envp[i], "GODEBUG=", 8) == 0) {
+            godebug_idx = i;
         }
     }
-    int out_envc = envc + (has_self_exe ? 0 : 1);
+    char godebug_env[512];
+    int inject_godebug_new = 0;
+    int replace_godebug = 0;
+    if (main_info.is_go_static && main_info.svc_sites > 0) {
+        if (godebug_idx < 0) {
+            snprintf(godebug_env, sizeof(godebug_env), "GODEBUG=asyncpreemptoff=1");
+            inject_godebug_new = 1;
+        } else {
+            const char *cur = envp[godebug_idx] + 8;
+            if (strstr(cur, "asyncpreemptoff=") == NULL) {
+                if (*cur) {
+                    snprintf(godebug_env, sizeof(godebug_env), "GODEBUG=%s,asyncpreemptoff=1", cur);
+                } else {
+                    snprintf(godebug_env, sizeof(godebug_env), "GODEBUG=asyncpreemptoff=1");
+                }
+                replace_godebug = 1;
+            }
+        }
+    }
+    int out_envc = envc + (has_self_exe ? 0 : 1) + (inject_godebug_new ? 1 : 0);
 
     /* Like the kernel's execve(), copy the argv/env/execfn strings onto the guest stack
        in ascending contiguous order: some runtimes (libuv's uv_setup_args, the
@@ -665,10 +732,13 @@ int starshell_elf_load_and_exec(const char *elf_path,
     size_t str_area = strlen(guest_execfn) + 1;
     for (int i = 0; i < argc; i++) str_area += strlen(argv[i]) + 1;
     for (int i = 0; i < envc; i++) {
-        const char *e = (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env : envp[i];
+        const char *e = (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env
+                      : (replace_godebug && i == godebug_idx) ? godebug_env
+                      : envp[i];
         str_area += strlen(e) + 1;
     }
     if (!has_self_exe) str_area += strlen(self_exe_env) + 1;
+    if (inject_godebug_new) str_area += strlen(godebug_env) + 1;
     sp -= str_area;
     char *str_cursor = (char *)sp;
     uintptr_t *guest_argv = (uintptr_t *)xmap(sizeof(uintptr_t) * (size_t)(argc + out_envc + 2));
@@ -686,16 +756,25 @@ int starshell_elf_load_and_exec(const char *elf_path,
     }
     uintptr_t *guest_envp = guest_argv + argc;
     for (int i = 0; i < envc; i++) {
-        const char *e = (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env : envp[i];
+        const char *e = (strncmp(envp[i], "STARSHELL_SELF_EXE=", 19) == 0) ? self_exe_env
+                      : (replace_godebug && i == godebug_idx) ? godebug_env
+                      : envp[i];
         size_t len = strlen(e) + 1;
         memcpy(str_cursor, e, len);
         guest_envp[i] = (uintptr_t)str_cursor;
         str_cursor += len;
     }
+    int env_out_i = envc;
     if (!has_self_exe) {
         size_t len = strlen(self_exe_env) + 1;
         memcpy(str_cursor, self_exe_env, len);
-        guest_envp[envc] = (uintptr_t)str_cursor;
+        guest_envp[env_out_i++] = (uintptr_t)str_cursor;
+        str_cursor += len;
+    }
+    if (inject_godebug_new) {
+        size_t len = strlen(godebug_env) + 1;
+        memcpy(str_cursor, godebug_env, len);
+        guest_envp[env_out_i++] = (uintptr_t)str_cursor;
         str_cursor += len;
     }
     size_t execfn_len = strlen(guest_execfn) + 1;
@@ -767,7 +846,7 @@ int starshell_elf_load_and_exec(const char *elf_path,
             struct sigaction sa;
             memset(&sa, 0, sizeof(sa));
             sa.sa_sigaction = crash_dbg_handler;
-            sa.sa_flags = SA_SIGINFO;
+            sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
             sigaction(SIGILL, &sa, NULL);
             sigaction(SIGSEGV, &sa, NULL);
             sigaction(SIGBUS, &sa, NULL);

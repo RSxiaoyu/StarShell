@@ -43,6 +43,13 @@
 
 #if !defined(__aarch64__)
 
+static int is_sigreturn_svc(uintptr_t site, uintptr_t range_start) {
+    if (site < range_start + 4) return 0;
+    uint32_t prev = *(volatile uint32_t *)(site - 4);
+    /* mov x8, #139 (0xd2801168) or mov w8, #139 (0x52801168). */
+    return prev == 0xd2801168u || prev == 0x52801168u;
+}
+
 int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
                              const Elf64_Phdr *phdrs, uintptr_t load_bias,
                              uintptr_t min_vaddr, uintptr_t max_vaddr,
@@ -56,11 +63,12 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
 
 #define SVC0_INSN       0xd4000001u
 #define STUB_SLOT       64u
-#define STUB_CHUNK      65536u
-#define STUBS_PER_CHUNK (STUB_CHUNK / STUB_SLOT)
-#define MAX_CHUNKS      64u
+#define STUB_CHUNK_HI   16384u
+#define STUB_CHUNK_LO   4096u
+#define MAX_CHUNKS      256u
 #define MAX_EXEC_RANGES 64u
 #define MAX_SVC_SITES   262144u
+#define MAX_MAPS_CACHE  8192u
 #define BR_LIMIT        ((int64_t)128 * 1024 * 1024 - 65536)
 #define CHUNK_NEAR_LIMIT ((int64_t)120 * 1024 * 1024)
 #ifndef MAP_NORESERVE
@@ -80,7 +88,21 @@ struct exec_range {
 
 struct stub_chunk {
     uintptr_t base;
+    size_t size;
+    unsigned cap;
     unsigned used;
+};
+
+struct maps_region {
+    uintptr_t lo;
+    uintptr_t hi;
+    int is_appspawn_resv;
+};
+
+struct maps_cache {
+    struct maps_region *regions;
+    unsigned count;
+    int loaded;
 };
 
 struct site_stub {
@@ -130,9 +152,8 @@ static int64_t abs64(int64_t v) { return v < 0 ? -v : v; }
 
 static void build_stub(uintptr_t stub, uintptr_t site, uintptr_t gate) {
     uint32_t *p = (uint32_t *)stub;
-    /* Spill 64 bytes below sp: the 32 bytes immediately below sp are a de-facto
-     * red zone that Go's clone wrapper deliberately uses ([stk-8..stk-32]);
-     * staying below it keeps the syscall invisible to that pattern. */
+    /* Spill 64 bytes below sp: Go's runtime.clone child path keeps
+     * [sp-8..sp-32] live across its post-clone gettid svc #0. */
     p[0] = enc_stp_pre64(16, 17, 31, -64);
     p[1] = enc_stp_off64(18, 30, 31, 16);
     p[2] = enc_adr(17, 48 - 8);
@@ -153,78 +174,223 @@ static void build_stub(uintptr_t stub, uintptr_t site, uintptr_t gate) {
     p[15] = enc_b((int64_t)(site + 4) - (int64_t)(stub + 60));
 }
 
-/* Diagnostics only: dump the head of /proc/self/maps with raw syscalls so the
- * loader can see which low-address mappings block a nearby stub chunk. */
-static void dump_maps_head(void) {
+static int chunk_overlaps_image(uintptr_t hint, size_t chunk_sz,
+                                uintptr_t image_lo, uintptr_t image_hi) {
+    return hint < image_hi && hint + chunk_sz > image_lo;
+}
+
+static int parse_maps_line_full(const char *line, uintptr_t *lo_out,
+                                uintptr_t *hi_out, int *is_prot_none_anon) {
+    uintptr_t lo = 0, hi = 0;
+    const char *p = line;
+    while (*p && *p != '-') {
+        unsigned d = (*p >= '0' && *p <= '9') ? (unsigned)(*p - '0')
+                   : (*p >= 'a' && *p <= 'f') ? (unsigned)(*p - 'a' + 10)
+                   : (*p >= 'A' && *p <= 'F') ? (unsigned)(*p - 'A' + 10) : 16u;
+        if (d >= 16u) return 0;
+        lo = (lo << 4) | d;
+        p++;
+    }
+    if (*p != '-') return 0;
+    p++;
+    while (*p && *p != ' ') {
+        unsigned d = (*p >= '0' && *p <= '9') ? (unsigned)(*p - '0')
+                   : (*p >= 'a' && *p <= 'f') ? (unsigned)(*p - 'a' + 10)
+                   : (*p >= 'A' && *p <= 'F') ? (unsigned)(*p - 'A' + 10) : 16u;
+        if (d >= 16u) return 0;
+        hi = (hi << 4) | d;
+        p++;
+    }
+    if (hi <= lo || *p != ' ') return 0;
+    while (*p == ' ') p++;
+    /* perms: must be exact "---p" or "rw-p" */
+    int prot_ok = ((p[0] == '-' || p[0] == 'r') &&
+                   (p[1] == '-' || (p[0] == 'r' && p[1] == 'w')) &&
+                   p[2] == '-' && p[3] == 'p' && p[4] == ' ');
+    if (p[0] == '-' && p[1] == 'w') prot_ok = 0;
+    while (*p && *p != ' ') p++;
+    while (*p == ' ') p++;
+    /* skip offset */
+    while (*p && *p != ' ') p++;
+    while (*p == ' ') p++;
+    /* skip dev */
+    while (*p && *p != ' ') p++;
+    while (*p == ' ') p++;
+    /* parse inode */
+    unsigned long long inode = 0;
+    if (*p < '0' || *p > '9') prot_ok = 0;
+    while (*p >= '0' && *p <= '9') {
+        inode = inode * 10ULL + (unsigned long long)(*p - '0');
+        p++;
+    }
+    while (*p == ' ') p++;
+    /* must have no pathname/special name */
+    int no_path = (*p == '\0');
+    *lo_out = lo;
+    *hi_out = hi;
+    if (is_prot_none_anon) {
+        *is_prot_none_anon = (prot_ok && inode == 0 && no_path &&
+                              hi <= (uintptr_t)0x20040000 &&
+                              (hi - lo) >= (uintptr_t)(64ULL * 1024 * 1024));
+    }
+    return 1;
+}
+
+static void maps_cache_load(struct maps_cache *mc) {
+    if (mc->loaded) return;
+    mc->loaded = 1;
+    mc->count = 0;
+    mc->regions = (struct maps_region *)mmap(
+        NULL, (size_t)MAX_MAPS_CACHE * sizeof(struct maps_region),
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mc->regions == MAP_FAILED) {
+        mc->regions = NULL;
+        return;
+    }
     long fd = syscall(SYS_openat, -100 /* AT_FDCWD */, "/proc/self/maps",
                       0 /* O_RDONLY */, 0);
-    if (fd < 0) { dprintf(STDERR_FILENO, "[static_gate] maps open errno=%d\n", errno); return; }
+    if (fd < 0) return;
+
     char buf[4096];
-    long n = syscall(SYS_read, fd, buf, sizeof(buf) - 1);
+    size_t carry = 0;
+    for (;;) {
+        long n = syscall(SYS_read, fd, buf + carry,
+                         (long)(sizeof(buf) - 1 - carry));
+        if (n < 0) break;
+        size_t len = carry + (size_t)n;
+        buf[len] = '\0';
+        char *cur = buf;
+        char *nl;
+        while ((nl = strchr(cur, '\n')) != NULL) {
+            *nl = '\0';
+            uintptr_t lo = 0, hi = 0;
+            int is_resv = 0;
+            if (parse_maps_line_full(cur, &lo, &hi, &is_resv) &&
+                mc->count < MAX_MAPS_CACHE) {
+                mc->regions[mc->count].lo = lo;
+                mc->regions[mc->count].hi = hi;
+                mc->regions[mc->count].is_appspawn_resv = is_resv;
+                mc->count++;
+            }
+            cur = nl + 1;
+        }
+        if (n == 0 || mc->count >= MAX_MAPS_CACHE) break;
+        size_t rem = len - (size_t)(cur - buf);
+        if (rem >= sizeof(buf) - 1) rem = 0;
+        if (rem > 0) memmove(buf, cur, rem);
+        carry = rem;
+    }
     syscall(SYS_close, fd);
-    if (n > 0) { buf[n] = '\0'; dprintf(STDERR_FILENO, "[static_gate] maps:\n%s\n", buf); }
 }
 
-static int chunk_overlaps_image(uintptr_t hint, uintptr_t image_lo, uintptr_t image_hi) {
-    return hint < image_hi && hint + STUB_CHUNK > image_lo;
+static void maps_cache_free(struct maps_cache *mc) {
+    if (mc->regions) {
+        munmap(mc->regions, (size_t)MAX_MAPS_CACHE * sizeof(struct maps_region));
+        mc->regions = NULL;
+    }
 }
 
-/* Place a 64 KiB stub chunk within `b` range of `site`.  Three strategies,
- * in order of safety:
- *  1. honoured mmap hints  -- works for static-PIE images mapped high (near
- *     the sandbox mmap base, where hints are respected);
- *  2. MAP_FIXED_NOREPLACE over a 2 MiB grid -- guarantees no existing mapping
- *     is replaced; used when hints are ignored (e.g. HarmonyOS forces hints
- *     below its mmap base up to 0x20040000) but a hole exists;
- *  3. MAP_FIXED carve -- low-address ET_EXEC images (Go links at 0x10000) sit
- *     inside an app-spawn anonymous VMA that covers the whole low VA; after
- *     the loader has already replaced part of it with the guest image, the
- *     guest has no use for the remaining range, so a 64 KiB slot is carved
- *     out of it.  The image range is always excluded. */
-static void *alloc_chunk_near(uintptr_t site, uintptr_t image_lo, uintptr_t image_hi) {
+static int overlaps_chunks(uintptr_t cand, size_t chunk_sz,
+                           const struct stub_chunk *chunks, unsigned nchunks) {
+    for (unsigned k = 0; k < nchunks; k++) {
+        if (cand < chunks[k].base + chunks[k].size &&
+            cand + chunk_sz > chunks[k].base) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void *scan_maps_for_chunk(uintptr_t site, size_t chunk_sz,
+                                 uintptr_t image_lo, uintptr_t image_hi,
+                                 const struct stub_chunk *chunks, unsigned nchunks,
+                                 struct maps_cache *mc, int allow_resv_carve) {
+    maps_cache_load(mc);
+    if (!mc->regions || mc->count == 0) return MAP_FAILED;
+
+    int64_t win_lo = (int64_t)site - CHUNK_NEAR_LIMIT;
+    if (win_lo < 65536) win_lo = 65536;
+    uintptr_t uwin_lo = ((uintptr_t)win_lo + 4095u) & ~(uintptr_t)4095u;
+    uintptr_t uwin_hi = (uintptr_t)((int64_t)site + CHUNK_NEAR_LIMIT);
+
+    uintptr_t prev_end = 65536u;
+    for (unsigned i = 0; i < mc->count; i++) {
+        uintptr_t lo = mc->regions[i].lo;
+        uintptr_t hi = mc->regions[i].hi;
+        if (!allow_resv_carve) {
+            uintptr_t hole_lo = prev_end > uwin_lo ? prev_end : uwin_lo;
+            hole_lo = (hole_lo + 4095u) & ~(uintptr_t)4095u;
+            uintptr_t hole_hi = lo < uwin_hi ? lo : uwin_hi;
+            for (uintptr_t cand = hole_lo;
+                 cand + chunk_sz <= hole_hi && cand + chunk_sz > cand;
+                 cand += chunk_sz) {
+                if (chunk_overlaps_image(cand, chunk_sz, image_lo, image_hi)) continue;
+                if (overlaps_chunks(cand, chunk_sz, chunks, nchunks)) continue;
+                void *m = mmap((void *)cand, chunk_sz, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
+                               -1, 0);
+                if (m != MAP_FAILED) return m;
+                if (errno != EEXIST) break;
+            }
+        } else if (mc->regions[i].is_appspawn_resv) {
+            uintptr_t vma_lo = lo > uwin_lo ? lo : uwin_lo;
+            vma_lo = (vma_lo + 4095u) & ~(uintptr_t)4095u;
+            uintptr_t vma_hi = hi < uwin_hi ? hi : uwin_hi;
+            for (uintptr_t cand = vma_lo;
+                 cand + chunk_sz <= vma_hi && cand + chunk_sz > cand;
+                 cand += chunk_sz) {
+                if (chunk_overlaps_image(cand, chunk_sz, image_lo, image_hi)) continue;
+                if (overlaps_chunks(cand, chunk_sz, chunks, nchunks)) continue;
+                void *m = mmap((void *)cand, chunk_sz, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
+                               -1, 0);
+                if (m != MAP_FAILED) return m;
+            }
+        }
+        if (hi > prev_end) prev_end = hi;
+        if (prev_end >= uwin_hi) break;
+    }
+    return MAP_FAILED;
+}
+
+/* Three-stage safe stub chunk allocator:
+ *  - High-address PIE (>= 0x20000000): try 16 KiB (256 stubs) first, then 4 KiB;
+ *  - Low-address ET_EXEC: 4 KiB single-page allocation via /proc/self/maps
+ *    hole (MAP_FIXED_NOREPLACE) or fingerprinted appspawn low-VA reservation. */
+static void *alloc_chunk_near(uintptr_t site, uintptr_t image_lo, uintptr_t image_hi,
+                              const struct stub_chunk *chunks, unsigned nchunks,
+                              struct maps_cache *mc, size_t *out_size) {
     static const int deltas_mb[] = {
         8, -8, 16, -16, 24, -24, 32, -32, 48, -48,
         64, -64, 80, -80, 96, -96, 112, -112
     };
+    size_t pref = (site >= (uintptr_t)0x20000000) ? STUB_CHUNK_HI : STUB_CHUNK_LO;
     for (unsigned i = 0; i < sizeof(deltas_mb) / sizeof(deltas_mb[0]); i++) {
         int64_t want = (int64_t)site + (int64_t)deltas_mb[i] * 1024 * 1024;
         if (want < 65536) continue;
         uintptr_t hint = (uintptr_t)want & ~(uintptr_t)(2 * 1024 * 1024 - 1);
-        if (chunk_overlaps_image(hint, image_lo, image_hi)) continue;
-        void *m = mmap((void *)hint, STUB_CHUNK, PROT_READ | PROT_WRITE,
+        if (chunk_overlaps_image(hint, pref, image_lo, image_hi)) continue;
+        void *m = mmap((void *)hint, pref, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (m == MAP_FAILED) continue;
-        if (abs64((int64_t)(uintptr_t)m - (int64_t)site) <= CHUNK_NEAR_LIMIT) return m;
-        munmap(m, STUB_CHUNK);
-    }
-
-    const int64_t step = 2 * 1024 * 1024;
-    for (int pass = 0; pass < 2; pass++) {
-        int extra = (pass == 0) ? MAP_FIXED_NOREPLACE : MAP_FIXED;
-        for (int64_t d = step; d <= CHUNK_NEAR_LIMIT; d += step) {
-            for (int dir = 0; dir < 2; dir++) {
-                int64_t want = (int64_t)site + (dir ? -d : d);
-                if (want < 65536) continue;
-                uintptr_t hint = (uintptr_t)want & ~(uintptr_t)(step - 1);
-                if (chunk_overlaps_image(hint, image_lo, image_hi)) continue;
-                if (abs64((int64_t)hint - (int64_t)site) > CHUNK_NEAR_LIMIT) continue;
-                /* Never force-replace anything at or above the sandbox mmap base:
-                 * that is where the guest loader/libs live in a dynamic parent. */
-                if (pass == 1 && hint + STUB_CHUNK >= (uintptr_t)0x20000000) continue;
-                void *m = mmap((void *)hint, STUB_CHUNK, PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | extra,
-                               -1, 0);
-                if (m != MAP_FAILED) {
-                    dprintf(STDERR_FILENO,
-                            "[static_gate] stub chunk %s hint=%p -> %p\n",
-                            pass == 0 ? "noreplace" : "carve",
-                            (void *)hint, m);
-                    return m;
-                }
-            }
+        if (abs64((int64_t)(uintptr_t)m - (int64_t)site) <= CHUNK_NEAR_LIMIT) {
+            *out_size = pref;
+            return m;
         }
-
+        munmap(m, pref);
     }
+
+    if (pref == STUB_CHUNK_HI) {
+        void *m = scan_maps_for_chunk(site, STUB_CHUNK_HI, image_lo, image_hi,
+                                      chunks, nchunks, mc, 0);
+        if (m != MAP_FAILED) { *out_size = STUB_CHUNK_HI; return m; }
+    }
+    void *m = scan_maps_for_chunk(site, STUB_CHUNK_LO, image_lo, image_hi,
+                                  chunks, nchunks, mc, 0);
+    if (m != MAP_FAILED) { *out_size = STUB_CHUNK_LO; return m; }
+    m = scan_maps_for_chunk(site, STUB_CHUNK_LO, image_lo, image_hi,
+                            chunks, nchunks, mc, 1);
+    if (m != MAP_FAILED) { *out_size = STUB_CHUNK_LO; return m; }
     return MAP_FAILED;
 }
 
@@ -314,6 +480,13 @@ static void sort_ranges(struct exec_range *r, unsigned n) {
     }
 }
 
+static int is_sigreturn_svc(uintptr_t site, uintptr_t range_start) {
+    if (site < range_start + 4) return 0;
+    uint32_t prev = *(volatile uint32_t *)(site - 4);
+    /* mov x8, #139 (0xd2801168) or mov w8, #139 (0x52801168). */
+    return prev == 0xd2801168u || prev == 0x52801168u;
+}
+
 int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
                              const Elf64_Phdr *phdrs, uintptr_t load_bias,
                              uintptr_t min_vaddr, uintptr_t max_vaddr,
@@ -336,7 +509,10 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
     for (unsigned i = 0; i < nranges; i++) {
         uintptr_t p = (ranges[i].start + 3u) & ~(uintptr_t)3u;
         for (; p + 4 <= ranges[i].end; p += 4) {
-            if (*(volatile uint32_t *)p == SVC0_INSN) count++;
+            if (*(volatile uint32_t *)p == SVC0_INSN &&
+                !is_sigreturn_svc(p, ranges[i].start)) {
+                count++;
+            }
         }
     }
     if (count == 0) return 0;
@@ -349,7 +525,8 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
     for (unsigned i = 0; i < nranges; i++) {
         uintptr_t p = (ranges[i].start + 3u) & ~(uintptr_t)3u;
         for (; p + 4 <= ranges[i].end; p += 4) {
-            if (*(volatile uint32_t *)p == SVC0_INSN) {
+            if (*(volatile uint32_t *)p == SVC0_INSN &&
+                !is_sigreturn_svc(p, ranges[i].start)) {
                 sites[n].site = p;
                 sites[n].stub = 0;
                 n++;
@@ -359,6 +536,7 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
 
     struct stub_chunk chunks[MAX_CHUNKS];
     unsigned nchunks = 0;
+    struct maps_cache mc = {NULL, 0, 0};
     int rc = 0;
     /* Allocate every stub first: nothing in the guest image is modified until
      * the whole plan is known to fit, so a failure can still abort the exec. */
@@ -366,7 +544,7 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
         uintptr_t site = sites[i].site;
         struct stub_chunk *chunk = NULL;
         for (unsigned k = 0; k < nchunks; k++) {
-            if (chunks[k].used >= STUBS_PER_CHUNK) continue;
+            if (chunks[k].used >= chunks[k].cap) continue;
             if (abs64((int64_t)site - (int64_t)chunks[k].base) <= CHUNK_NEAR_LIMIT) {
                 chunk = &chunks[k];
                 break;
@@ -374,15 +552,17 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
         }
         if (!chunk) {
             if (nchunks >= MAX_CHUNKS) { rc = -ENOMEM; break; }
-            void *m = alloc_chunk_near(site, image_lo, image_hi);
+            size_t csz = 0;
+            void *m = alloc_chunk_near(site, image_lo, image_hi, chunks, nchunks, &mc, &csz);
             if (m == MAP_FAILED) {
                 dprintf(STDERR_FILENO, "[static_gate] stub chunk alloc failed site=%p errno=%d\n",
                         (void *)site, errno);
-                dump_maps_head();
                 rc = -ENOMEM;
                 break;
             }
             chunks[nchunks].base = (uintptr_t)m;
+            chunks[nchunks].size = csz;
+            chunks[nchunks].cap = (unsigned)(csz / STUB_SLOT);
             chunks[nchunks].used = 0;
             chunk = &chunks[nchunks++];
         }
@@ -418,8 +598,9 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
         }
     }
     if (rc != 0) {
-        for (unsigned k = 0; k < nchunks; k++) munmap((void *)chunks[k].base, STUB_CHUNK);
+        for (unsigned k = 0; k < nchunks; k++) munmap((void *)chunks[k].base, chunks[k].size);
     }
+    maps_cache_free(&mc);
     munmap(sites, (size_t)count * sizeof(struct site_stub));
     return rc == 0 ? (int)n : rc;
 }

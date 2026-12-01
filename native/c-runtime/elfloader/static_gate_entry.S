@@ -54,18 +54,33 @@
 starshell_static_gate_entry:
     /* Preserve the guest condition flags first: every cmp below clobbers them. */
     mrs     x16, nzcv
-    /* rt_sigreturn(139): bypass every stack switch.  On success the kernel
-     * never returns; on failure restore the guest frame through the stub. */
-    cmp     x8, #139
+    /* Zero-stack-switch fast-path bypass whitelist: pure pass-through and
+     * blocking syscalls that need no path/SoftPTY virtualisation execute a
+     * raw svc #0 before touching the gate stack pool or [sp, #-48]. */
+    cmp     x8, #139                   /* rt_sigreturn */
     b.eq    .Lgate_sigreturn
+    cmp     x8, #98                    /* futex */
+    b.eq    .Lgate_raw_bypass
+    cmp     x8, #101                   /* nanosleep */
+    b.eq    .Lgate_raw_bypass
+    cmp     x8, #115                   /* clock_nanosleep */
+    b.eq    .Lgate_raw_bypass
+    cmp     x8, #22                    /* epoll_pwait */
+    b.eq    .Lgate_raw_bypass
+    cmp     x8, #135                   /* rt_sigprocmask */
+    b.eq    .Lgate_raw_bypass
+    cmp     x8, #124                   /* sched_yield */
+    b.eq    .Lgate_raw_bypass
+    cmp     x8, #113                   /* clock_gettime */
+    b.eq    .Lgate_raw_bypass
     /* clone(220): the child comes back with sp = child stack and x0 = 0.  It
      * must not pop anything that belongs to the parent, so handle it before
      * touching any gate stack. */
     cmp     x8, #220
     b.eq    .Lgate_clone
 
-    /* Carry ret + guest NZCV in the 48 bytes below the stub spill. */
-    stp     x17, x16, [sp, #-48]!      /* G3 = G-48; [G3]=ret, [G3+8]=nzcv */
+    /* Carry ret + guest NZCV in the 16 bytes below the stub spill. */
+    stp     x17, x16, [sp, #-16]!      /* G3 = G-16; [G3]=ret, [G3+8]=nzcv */
 
     /* ---- claim a gate stack: clear one bit of the free bitmap ---- */
     mov     x17, #0
@@ -125,6 +140,7 @@ starshell_static_gate_entry:
     ldr     x4, [x19, #GF_X2 + 8]
     ldr     x5, [x19, #GF_X4]
     ldr     x6, [x19, #GF_X4 + 8]
+    mov     x7, x19
     bl      starshell_static_gate_c
     str     x0, [x19, #GF_X0]
 
@@ -149,7 +165,7 @@ starshell_static_gate_entry:
     ldr     x30, [x18, #GF_NZCV]
     msr     nzcv, x30
     ldr     x30, [x18, #GF_G]
-    add     sp, x30, #48               /* sp = G3 + 48 = G */
+    add     sp, x30, #16               /* sp = G3 + 16 = G */
 
     /* ---- return the node: set its bitmap bit (x16=node, x17=ret) ---- */
     adrp    x18, starshell_static_gate_pool_base
@@ -157,7 +173,8 @@ starshell_static_gate_entry:
     ldr     x18, [x18]
     sub     x30, x16, x18              /* byte offset */
     lsr     x30, x30, #17              /* stack index */
-    lsr     x18, x30, #3               /* word byte offset */
+    lsr     x18, x30, #6               /* word index = stack_index / 64 */
+    lsl     x18, x18, #3               /* word byte offset = word_index * 8 */
     adrp    x16, starshell_static_gate_bitmap
     add     x16, x16, :lo12:starshell_static_gate_bitmap
     add     x18, x16, x18              /* word address */
@@ -177,11 +194,19 @@ starshell_static_gate_entry:
     ldr     x16, [sp, #8]
     ldr     x17, [sp]
     msr     nzcv, x16
-    add     sp, sp, #48
+    add     sp, sp, #16
     svc     #0
     br      x17
 
 .Lgate_sigreturn:
+    msr     nzcv, x16
+    ldp     x16, x17, [sp]
+    ldp     x18, x30, [sp, #16]
+    add     sp, sp, #64
+    svc     #0
+    ret
+
+.Lgate_raw_bypass:
     msr     nzcv, x16
     svc     #0
     br      x17

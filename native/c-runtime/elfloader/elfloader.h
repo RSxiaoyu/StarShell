@@ -16,6 +16,7 @@ typedef struct {
     uintptr_t interp_base;
     uintptr_t load_bias;
     unsigned svc_sites; /* static-ELF svc #0 sites rewritten through the gate */
+    unsigned is_go_static; /* static ELF contains .gopclntab or .note.go.buildid */
 } starshell_elf_info_t;
 
 /** Cleans D-cache and invalidates I-cache for [start, start+len). */

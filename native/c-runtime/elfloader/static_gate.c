@@ -143,34 +143,44 @@ static int sg_trace_put_hex(char *b, int p, unsigned long v) {
     return p;
 }
 
+static int sg_trace_put_str(char *b, int p, const char *s) {
+    while (*s) b[p++] = *s++;
+    return p;
+}
+
 long starshell_static_gate_c(long nr, long a0, long a1, long a2, long a3,
-                             long a4, long a5) {
-    static int g_dbg_env_done;
-    if (!g_dbg_env_done) {
-        g_dbg_env_done = 1;
-        char b[96];
-        int p = 0;
-        b[p++] = 'D'; b[p++] = ':';
-        p = sg_trace_put_hex(b, p, (unsigned long)(uintptr_t)starshell_static_environ);
-        b[p++] = ':';
-        p = sg_trace_put_hex(b, p,
-                             (unsigned long)(uintptr_t)sg_find_env("STARSHELL_SYSROOT=", 18));
-        b[p++] = ':';
-        p = sg_trace_put_hex(b, p, (unsigned long)(uintptr_t)&starshell_static_gate_c);
-        b[p++] = '\n';
-        RAW_SVC3(64 /* __NR_write */, 2, (long)b, (long)p);
-    }
+                             long a4, long a5, uintptr_t frame) {
     if (g_gate_trace < 0) {
         const char *v = sg_find_env("STARSHELL_STATIC_GATE_TRACE=", 28);
         g_gate_trace = (v && v[0] == '1') ? 1 : 0;
     }
     if (g_gate_trace) {
-        char b[96];
+        const uint64_t *f = (const uint64_t *)frame;
+        uintptr_t g3 = f ? (uintptr_t)f[28] : 0;      /* GF_G = 224 */
+        uintptr_t guest_sp = g3 ? (g3 + 80) : 0;      /* G3 + 16 = G; G + 64 = guest_sp */
+        uintptr_t node = f ? (uintptr_t)f[30] : 0;    /* GF_NODE = 240 */
+        unsigned long slot_id = (node >= (uintptr_t)starshell_static_gate_pool_base)
+            ? (unsigned long)((node - (uintptr_t)starshell_static_gate_pool_base) >> 17)
+            : 0xdeadUL;
+        long tid = RAW_SVC0(178 /* __NR_gettid */);
+        uintptr_t bword = (uintptr_t)&starshell_static_gate_bitmap[slot_id < 2048 ? (slot_id >> 6) : 0];
+        char b[160];
         int p = 0;
-        b[p++] = 'G'; b[p++] = ':';
-        p = sg_trace_put_hex(b, p, (unsigned long)nr); b[p++] = ':';
-        p = sg_trace_put_hex(b, p, (unsigned long)a0); b[p++] = ':';
-        p = sg_trace_put_hex(b, p, (unsigned long)a1); b[p++] = '\n';
+        p = sg_trace_put_str(b, p, "G:tid=");
+        p = sg_trace_put_hex(b, p, (unsigned long)tid);
+        p = sg_trace_put_str(b, p, " x8=");
+        p = sg_trace_put_hex(b, p, (unsigned long)nr);
+        p = sg_trace_put_str(b, p, " gsp=");
+        p = sg_trace_put_hex(b, p, (unsigned long)guest_sp);
+        p = sg_trace_put_str(b, p, " a16=");
+        b[p++] = ((guest_sp & 15) == 0) ? '1' : '0';
+        p = sg_trace_put_str(b, p, " ktsp=");
+        p = sg_trace_put_hex(b, p, (unsigned long)frame);
+        p = sg_trace_put_str(b, p, " slot=");
+        p = sg_trace_put_hex(b, p, slot_id);
+        p = sg_trace_put_str(b, p, " lse8=");
+        b[p++] = ((bword & 7) == 0) ? '1' : '0';
+        b[p++] = '\n';
         RAW_SVC3(64 /* __NR_write */, 2, (long)b, (long)p);
         return starshell_static_gate_impl(nr, a0, a1, a2, a3, a4, a5);
     }
