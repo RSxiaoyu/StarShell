@@ -1,54 +1,22 @@
-/* StarShell static-ELF `svc #0` rewriter (experiment exp/static-svc-rewrite).
+/* StarShell `svc #0` rewriter (freestanding, zero-libc).
  *
- * Route B: keep the kernel ABI, move syscalls into the userspace gate by
- * patching the guest's own executable pages at load time.  A pure static ELF
- * has no PT_INTERP, so there is no ld.so to redirect; every syscall is a raw
- * `svc #0` in the image.  For each site we emit a 64-byte stub within
- * +/-128 MiB (the `b` range) and replace the 4-byte svc with `b <stub>`.
- *
- * Stub layout (all branches PC-relative, no register is clobbered before its
- * original value is spilled, so x1-x18/x29/x30/sp/NZCV survive exactly):
- *
- *   +0x00 stp x16, x17, [sp,#-64]!      spill the four scratch regs 64 bytes
- *                                        below sp (Go's clone wrapper uses
- *                                        [sp-32,sp) for child arguments)
- *   +0x04 stp x18, x30, [sp,#16]
- *   +0x08 adr x17, +40                  -> normal restore entry (+0x30)
- *   +0x0c movz x16, #gate_lo            absolute address of the assembly
- *   +0x10 movk x16, #gate_hi            gate entry (any 48-bit address;
- *   +0x14 movk x16, #gate_hi2           `b` cannot reach it from a guest
- *   +0x18 movk x16, #gate_hi3           image, so an indirect branch is
- *   +0x1c br x16                        used after the spill)
- *   +0x20 CLONE_VM child restore: ldp x16,x17; ldp x18,x30; mov sp,x1; b site+4
- *   +0x30 normal restore:         ldp x16,x17; ldp x18,x30; add sp,#64; b site+4
- *
- * The gate entry returns to the restore entry with sp = G (the guest frame
- * base); the restore entry is the only code that reloads the four spilled
- * registers and the PC-relative branch back to site+4 needs no scratch.
+ * Rewrites `svc #0` in executable ELF segments (at load time or dynamically on
+ * mmap/mprotect) into `b <nearby stub>`, where each 64-byte stub spills
+ * x16/x17/x18/x30 and branches to starshell_static_gate_entry().
  */
 #define _GNU_SOURCE
 #include "static_rewrite.h"
 #include "static_gate.h"
 #include "elfloader.h"
+#include "freestanding.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#include <stdio.h>
 
 #if !defined(__aarch64__)
-
-static int is_sigreturn_svc(uintptr_t site, uintptr_t range_start) {
-    if (site < range_start + 4) return 0;
-    uint32_t prev = *(volatile uint32_t *)(site - 4);
-    /* mov x8, #139 (0xd2801168) or mov w8, #139 (0x52801168). */
-    return prev == 0xd2801168u || prev == 0x52801168u;
-}
 
 int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
                              const Elf64_Phdr *phdrs, uintptr_t load_bias,
@@ -59,17 +27,27 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
     return 0;
 }
 
+int starshell_rewrite_range(uintptr_t start, uintptr_t end) {
+    (void)start; (void)end;
+    return 0;
+}
+
+void starshell_rewrite_on_munmap(uintptr_t start, uintptr_t end) {
+    (void)start; (void)end;
+}
+
 #else
 
-#define SVC0_INSN       0xd4000001u
-#define STUB_SLOT       64u
-#define STUB_CHUNK_HI   16384u
-#define STUB_CHUNK_LO   4096u
-#define MAX_CHUNKS      256u
-#define MAX_EXEC_RANGES 64u
-#define MAX_SVC_SITES   262144u
-#define MAX_MAPS_CACHE  8192u
-#define BR_LIMIT        ((int64_t)128 * 1024 * 1024 - 65536)
+#define SVC0_INSN        0xd4000001u
+#define STUB_SLOT        64u
+#define STUB_CHUNK_HI    16384u
+#define STUB_CHUNK_LO    4096u
+#define MAX_CHUNKS       256u
+#define MAX_DYN_CHUNKS   2048u
+#define MAX_EXEC_RANGES  64u
+#define MAX_SVC_SITES    262144u
+#define MAX_MAPS_CACHE   8192u
+#define BR_LIMIT         ((int64_t)128 * 1024 * 1024 - 65536)
 #define CHUNK_NEAR_LIMIT ((int64_t)120 * 1024 * 1024)
 #ifndef MAP_NORESERVE
 #define MAP_NORESERVE 0x4000
@@ -93,6 +71,13 @@ struct stub_chunk {
     unsigned used;
 };
 
+struct dyn_chunk_rec {
+    uintptr_t base;
+    size_t size;
+    uintptr_t owner_start;
+    uintptr_t owner_end;
+};
+
 struct maps_region {
     uintptr_t lo;
     uintptr_t hi;
@@ -109,6 +94,30 @@ struct site_stub {
     uintptr_t site;
     uintptr_t stub;
 };
+
+static volatile int g_dyn_chunk_lock;
+static struct dyn_chunk_rec g_dyn_chunks[MAX_DYN_CHUNKS];
+
+static inline void dyn_lock(void) {
+    while (__atomic_exchange_n(&g_dyn_chunk_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+}
+
+static inline void dyn_unlock(void) {
+    __atomic_store_n(&g_dyn_chunk_lock, 0, __ATOMIC_RELEASE);
+}
+
+static long sr_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    return ss_syscall6(SYS_mmap, (long)addr, (long)len, (long)prot,
+                       (long)flags, (long)fd, (long)off);
+}
+
+static int sr_mprotect(void *addr, size_t len, int prot) {
+    return (int)ss_syscall3(SYS_mprotect, (long)addr, (long)len, (long)prot);
+}
+
+static void sr_munmap(void *addr, size_t len) {
+    (void)ss_syscall2(SYS_munmap, (long)addr, (long)len);
+}
 
 /* ---- AArch64 instruction encoders (verified against llvm-mc) ----------- */
 static uint32_t enc_stp_pre64(unsigned rt, unsigned rt2, unsigned rn, int off) {
@@ -152,8 +161,6 @@ static int64_t abs64(int64_t v) { return v < 0 ? -v : v; }
 
 static void build_stub(uintptr_t stub, uintptr_t site, uintptr_t gate) {
     uint32_t *p = (uint32_t *)stub;
-    /* Spill 64 bytes below sp: Go's runtime.clone child path keeps
-     * [sp-8..sp-32] live across its post-clone gettid svc #0. */
     p[0] = enc_stp_pre64(16, 17, 31, -64);
     p[1] = enc_stp_off64(18, 30, 31, 16);
     p[2] = enc_adr(17, 48 - 8);
@@ -203,20 +210,16 @@ static int parse_maps_line_full(const char *line, uintptr_t *lo_out,
     }
     if (hi <= lo || *p != ' ') return 0;
     while (*p == ' ') p++;
-    /* perms: must be exact "---p" or "rw-p" */
     int prot_ok = ((p[0] == '-' || p[0] == 'r') &&
                    (p[1] == '-' || (p[0] == 'r' && p[1] == 'w')) &&
                    p[2] == '-' && p[3] == 'p' && p[4] == ' ');
     if (p[0] == '-' && p[1] == 'w') prot_ok = 0;
     while (*p && *p != ' ') p++;
     while (*p == ' ') p++;
-    /* skip offset */
     while (*p && *p != ' ') p++;
     while (*p == ' ') p++;
-    /* skip dev */
     while (*p && *p != ' ') p++;
     while (*p == ' ') p++;
-    /* parse inode */
     unsigned long long inode = 0;
     if (*p < '0' || *p > '9') prot_ok = 0;
     while (*p >= '0' && *p <= '9') {
@@ -224,7 +227,6 @@ static int parse_maps_line_full(const char *line, uintptr_t *lo_out,
         p++;
     }
     while (*p == ' ') p++;
-    /* must have no pathname/special name */
     int no_path = (*p == '\0');
     *lo_out = lo;
     *hi_out = hi;
@@ -240,28 +242,28 @@ static void maps_cache_load(struct maps_cache *mc) {
     if (mc->loaded) return;
     mc->loaded = 1;
     mc->count = 0;
-    mc->regions = (struct maps_region *)mmap(
-        NULL, (size_t)MAX_MAPS_CACHE * sizeof(struct maps_region),
-        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mc->regions == MAP_FAILED) {
+    long rmem = sr_mmap(NULL, (size_t)MAX_MAPS_CACHE * sizeof(struct maps_region),
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ss_sys_err(rmem)) {
         mc->regions = NULL;
         return;
     }
-    long fd = syscall(SYS_openat, -100 /* AT_FDCWD */, "/proc/self/maps",
-                      0 /* O_RDONLY */, 0);
+    mc->regions = (struct maps_region *)rmem;
+    long fd = ss_syscall4(SYS_openat, AT_FDCWD, (long)"/proc/self/maps",
+                          O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) return;
 
     char buf[4096];
     size_t carry = 0;
     for (;;) {
-        long n = syscall(SYS_read, fd, buf + carry,
-                         (long)(sizeof(buf) - 1 - carry));
+        long n = ss_syscall3(SYS_read, fd, (long)(buf + carry),
+                             (long)(sizeof(buf) - 1 - carry));
         if (n < 0) break;
         size_t len = carry + (size_t)n;
         buf[len] = '\0';
         char *cur = buf;
         char *nl;
-        while ((nl = strchr(cur, '\n')) != NULL) {
+        while ((nl = (char *)ss_strchr(cur, '\n')) != NULL) {
             *nl = '\0';
             uintptr_t lo = 0, hi = 0;
             int is_resv = 0;
@@ -277,15 +279,15 @@ static void maps_cache_load(struct maps_cache *mc) {
         if (n == 0 || mc->count >= MAX_MAPS_CACHE) break;
         size_t rem = len - (size_t)(cur - buf);
         if (rem >= sizeof(buf) - 1) rem = 0;
-        if (rem > 0) memmove(buf, cur, rem);
+        if (rem > 0) ss_memmove(buf, cur, rem);
         carry = rem;
     }
-    syscall(SYS_close, fd);
+    ss_syscall1(SYS_close, fd);
 }
 
 static void maps_cache_free(struct maps_cache *mc) {
     if (mc->regions) {
-        munmap(mc->regions, (size_t)MAX_MAPS_CACHE * sizeof(struct maps_region));
+        sr_munmap(mc->regions, (size_t)MAX_MAPS_CACHE * sizeof(struct maps_region));
         mc->regions = NULL;
     }
 }
@@ -301,12 +303,12 @@ static int overlaps_chunks(uintptr_t cand, size_t chunk_sz,
     return 0;
 }
 
-static void *scan_maps_for_chunk(uintptr_t site, size_t chunk_sz,
-                                 uintptr_t image_lo, uintptr_t image_hi,
-                                 const struct stub_chunk *chunks, unsigned nchunks,
-                                 struct maps_cache *mc, int allow_resv_carve) {
+static long scan_maps_for_chunk(uintptr_t site, size_t chunk_sz,
+                                uintptr_t image_lo, uintptr_t image_hi,
+                                const struct stub_chunk *chunks, unsigned nchunks,
+                                struct maps_cache *mc, int allow_resv_carve) {
     maps_cache_load(mc);
-    if (!mc->regions || mc->count == 0) return MAP_FAILED;
+    if (!mc->regions || mc->count == 0) return -ENOMEM;
 
     int64_t win_lo = (int64_t)site - CHUNK_NEAR_LIMIT;
     if (win_lo < 65536) win_lo = 65536;
@@ -326,11 +328,11 @@ static void *scan_maps_for_chunk(uintptr_t site, size_t chunk_sz,
                  cand += chunk_sz) {
                 if (chunk_overlaps_image(cand, chunk_sz, image_lo, image_hi)) continue;
                 if (overlaps_chunks(cand, chunk_sz, chunks, nchunks)) continue;
-                void *m = mmap((void *)cand, chunk_sz, PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
-                               -1, 0);
-                if (m != MAP_FAILED) return m;
-                if (errno != EEXIST) break;
+                long m = sr_mmap((void *)cand, chunk_sz, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
+                                 -1, 0);
+                if (!ss_sys_err(m)) return m;
+                if (m != -EEXIST) break;
             }
         } else if (mc->regions[i].is_appspawn_resv) {
             uintptr_t vma_lo = lo > uwin_lo ? lo : uwin_lo;
@@ -341,25 +343,21 @@ static void *scan_maps_for_chunk(uintptr_t site, size_t chunk_sz,
                  cand += chunk_sz) {
                 if (chunk_overlaps_image(cand, chunk_sz, image_lo, image_hi)) continue;
                 if (overlaps_chunks(cand, chunk_sz, chunks, nchunks)) continue;
-                void *m = mmap((void *)cand, chunk_sz, PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
-                               -1, 0);
-                if (m != MAP_FAILED) return m;
+                long m = sr_mmap((void *)cand, chunk_sz, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
+                                 -1, 0);
+                if (!ss_sys_err(m)) return m;
             }
         }
         if (hi > prev_end) prev_end = hi;
         if (prev_end >= uwin_hi) break;
     }
-    return MAP_FAILED;
+    return -ENOMEM;
 }
 
-/* Three-stage safe stub chunk allocator:
- *  - High-address PIE (>= 0x20000000): try 16 KiB (256 stubs) first, then 4 KiB;
- *  - Low-address ET_EXEC: 4 KiB single-page allocation via /proc/self/maps
- *    hole (MAP_FIXED_NOREPLACE) or fingerprinted appspawn low-VA reservation. */
-static void *alloc_chunk_near(uintptr_t site, uintptr_t image_lo, uintptr_t image_hi,
-                              const struct stub_chunk *chunks, unsigned nchunks,
-                              struct maps_cache *mc, size_t *out_size) {
+static long alloc_chunk_near(uintptr_t site, uintptr_t image_lo, uintptr_t image_hi,
+                             const struct stub_chunk *chunks, unsigned nchunks,
+                             struct maps_cache *mc, size_t *out_size) {
     static const int deltas_mb[] = {
         8, -8, 16, -16, 24, -24, 32, -32, 48, -48,
         64, -64, 80, -80, 96, -96, 112, -112
@@ -370,44 +368,36 @@ static void *alloc_chunk_near(uintptr_t site, uintptr_t image_lo, uintptr_t imag
         if (want < 65536) continue;
         uintptr_t hint = (uintptr_t)want & ~(uintptr_t)(2 * 1024 * 1024 - 1);
         if (chunk_overlaps_image(hint, pref, image_lo, image_hi)) continue;
-        void *m = mmap((void *)hint, pref, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (m == MAP_FAILED) continue;
-        if (abs64((int64_t)(uintptr_t)m - (int64_t)site) <= CHUNK_NEAR_LIMIT) {
+        long m = sr_mmap((void *)hint, pref, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (ss_sys_err(m)) continue;
+        if (abs64((int64_t)m - (int64_t)site) <= CHUNK_NEAR_LIMIT) {
             *out_size = pref;
             return m;
         }
-        munmap(m, pref);
+        sr_munmap((void *)m, pref);
     }
 
     if (pref == STUB_CHUNK_HI) {
-        void *m = scan_maps_for_chunk(site, STUB_CHUNK_HI, image_lo, image_hi,
-                                      chunks, nchunks, mc, 0);
-        if (m != MAP_FAILED) { *out_size = STUB_CHUNK_HI; return m; }
+        long m = scan_maps_for_chunk(site, STUB_CHUNK_HI, image_lo, image_hi,
+                                     chunks, nchunks, mc, 0);
+        if (!ss_sys_err(m)) { *out_size = STUB_CHUNK_HI; return m; }
     }
-    void *m = scan_maps_for_chunk(site, STUB_CHUNK_LO, image_lo, image_hi,
-                                  chunks, nchunks, mc, 0);
-    if (m != MAP_FAILED) { *out_size = STUB_CHUNK_LO; return m; }
+    long m = scan_maps_for_chunk(site, STUB_CHUNK_LO, image_lo, image_hi,
+                                 chunks, nchunks, mc, 0);
+    if (!ss_sys_err(m)) { *out_size = STUB_CHUNK_LO; return m; }
     m = scan_maps_for_chunk(site, STUB_CHUNK_LO, image_lo, image_hi,
                             chunks, nchunks, mc, 1);
-    if (m != MAP_FAILED) { *out_size = STUB_CHUNK_LO; return m; }
-    return MAP_FAILED;
+    if (!ss_sys_err(m)) { *out_size = STUB_CHUNK_LO; return m; }
+    return -ENOMEM;
 }
 
-static void *map_zeroed(size_t bytes) {
-    return mmap(NULL, bytes, PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-}
-
-/* Section-header based discovery: only SHF_ALLOC|SHF_EXECINSTR PROGBITS
- * sections are scanned, so merged .rodata inside an R E PT_LOAD cannot be
- * mistaken for code.  Returns 0 and fills ranges. */
 static int collect_section_ranges(int fd, const Elf64_Ehdr *ehdr,
                                   uintptr_t load_bias, uintptr_t min_vaddr,
                                   uintptr_t max_vaddr, struct exec_range *out,
                                   unsigned *nout) {
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) return -1;
+    if (ss_syscall2(SYS_fstat, (long)fd, (long)&st) != 0 || st.st_size <= 0) return -1;
     uint64_t file_size = (uint64_t)st.st_size;
     if (ehdr->e_shentsize != sizeof(Elf64_Shdr) || ehdr->e_shnum == 0 ||
         ehdr->e_shnum > 4096 || ehdr->e_shoff == 0) {
@@ -415,10 +405,13 @@ static int collect_section_ranges(int fd, const Elf64_Ehdr *ehdr,
     }
     uint64_t bytes = (uint64_t)ehdr->e_shnum * sizeof(Elf64_Shdr);
     if (ehdr->e_shoff > file_size || bytes > file_size - ehdr->e_shoff) return -1;
-    Elf64_Shdr *shdrs = (Elf64_Shdr *)map_zeroed((size_t)bytes);
-    if (shdrs == MAP_FAILED) return -1;
-    if (pread(fd, shdrs, (size_t)bytes, (off_t)ehdr->e_shoff) != (ssize_t)bytes) {
-        munmap(shdrs, (size_t)bytes);
+    long smem = sr_mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ss_sys_err(smem)) return -1;
+    Elf64_Shdr *shdrs = (Elf64_Shdr *)smem;
+    if (ss_syscall4(SYS_pread64, (long)fd, (long)shdrs, (long)bytes, (long)ehdr->e_shoff) !=
+        (long)bytes) {
+        sr_munmap(shdrs, (size_t)bytes);
         return -1;
     }
     uintptr_t lo = load_bias + min_vaddr;
@@ -443,12 +436,11 @@ static int collect_section_ranges(int fd, const Elf64_Ehdr *ehdr,
             n++;
         }
     }
-    munmap(shdrs, (size_t)bytes);
+    sr_munmap(shdrs, (size_t)bytes);
     *nout = n;
     return n > 0 ? 0 : -1;
 }
 
-/* Fallback for stripped images with no usable section headers. */
 static unsigned collect_segment_ranges(const Elf64_Ehdr *ehdr,
                                        const Elf64_Phdr *phdrs,
                                        uintptr_t load_bias,
@@ -487,24 +479,9 @@ static int is_sigreturn_svc(uintptr_t site, uintptr_t range_start) {
     return prev == 0xd2801168u || prev == 0x52801168u;
 }
 
-int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
-                             const Elf64_Phdr *phdrs, uintptr_t load_bias,
-                             uintptr_t min_vaddr, uintptr_t max_vaddr,
-                             void *mapped_base, size_t mapped_span) {
-    (void)mapped_base;
-    (void)mapped_span;
-    if (!ehdr || !phdrs || fd < 0) return -EINVAL;
-    uintptr_t image_lo = load_bias + min_vaddr;
-    uintptr_t image_hi = load_bias + max_vaddr;
-    struct exec_range ranges[MAX_EXEC_RANGES];
-    unsigned nranges = 0;
-    if (collect_section_ranges(fd, ehdr, load_bias, min_vaddr, max_vaddr,
-                               ranges, &nranges) != 0) {
-        nranges = collect_segment_ranges(ehdr, phdrs, load_bias, ranges);
-    }
-    if (nranges == 0) return 0;
-    sort_ranges(ranges, nranges);
-
+static int rewrite_ranges_internal(const struct exec_range *ranges, unsigned nranges,
+                                   uintptr_t image_lo, uintptr_t image_hi,
+                                   int track_dyn, uintptr_t dyn_lo, uintptr_t dyn_hi) {
     unsigned count = 0;
     for (unsigned i = 0; i < nranges; i++) {
         uintptr_t p = (ranges[i].start + 3u) & ~(uintptr_t)3u;
@@ -518,9 +495,10 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
     if (count == 0) return 0;
     if (count > MAX_SVC_SITES) return -ENOEXEC;
 
-    struct site_stub *sites = (struct site_stub *)map_zeroed(
-        (size_t)count * sizeof(struct site_stub));
-    if (sites == MAP_FAILED) return -ENOMEM;
+    long smem = sr_mmap(NULL, (size_t)count * sizeof(struct site_stub),
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ss_sys_err(smem)) return (int)smem;
+    struct site_stub *sites = (struct site_stub *)smem;
     unsigned n = 0;
     for (unsigned i = 0; i < nranges; i++) {
         uintptr_t p = (ranges[i].start + 3u) & ~(uintptr_t)3u;
@@ -538,8 +516,6 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
     unsigned nchunks = 0;
     struct maps_cache mc = {NULL, 0, 0};
     int rc = 0;
-    /* Allocate every stub first: nothing in the guest image is modified until
-     * the whole plan is known to fit, so a failure can still abort the exec. */
     for (unsigned i = 0; i < n && rc == 0; i++) {
         uintptr_t site = sites[i].site;
         struct stub_chunk *chunk = NULL;
@@ -553,11 +529,9 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
         if (!chunk) {
             if (nchunks >= MAX_CHUNKS) { rc = -ENOMEM; break; }
             size_t csz = 0;
-            void *m = alloc_chunk_near(site, image_lo, image_hi, chunks, nchunks, &mc, &csz);
-            if (m == MAP_FAILED) {
-                dprintf(STDERR_FILENO, "[static_gate] stub chunk alloc failed site=%p errno=%d\n",
-                        (void *)site, errno);
-                rc = -ENOMEM;
+            long m = alloc_chunk_near(site, image_lo, image_hi, chunks, nchunks, &mc, &csz);
+            if (ss_sys_err(m)) {
+                rc = (int)m;
                 break;
             }
             chunks[nchunks].base = (uintptr_t)m;
@@ -578,17 +552,17 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
             size_t len = (size_t)chunks[k].used * STUB_SLOT;
             starshell_flush_icache(chunks[k].base, len);
         }
-        syscall(SYS_prctl, PR_SET_JIT, 0, 0, 0, 0);
+        ss_syscall5(SYS_prctl, PR_SET_JIT, 0, 0, 0, 0);
         for (unsigned k = 0; k < nchunks; k++) {
             size_t len = (size_t)chunks[k].used * STUB_SLOT;
-            if (mprotect((void *)chunks[k].base, len, PROT_READ | PROT_EXEC) != 0) {
-                rc = -errno;
+            int mrc = sr_mprotect((void *)chunks[k].base, len, PROT_READ | PROT_EXEC);
+            if (mrc != 0) {
+                rc = mrc;
                 break;
             }
         }
     }
     if (rc == 0) {
-        /* Point of no return: patch the guest image. */
         for (unsigned i = 0; i < n; i++) {
             int64_t off = (int64_t)sites[i].stub - (int64_t)sites[i].site;
             *(volatile uint32_t *)sites[i].site = enc_b(off);
@@ -596,13 +570,77 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
         for (unsigned i = 0; i < nranges; i++) {
             starshell_flush_icache(ranges[i].start, ranges[i].end - ranges[i].start);
         }
+        if (track_dyn) {
+            dyn_lock();
+            for (unsigned k = 0; k < nchunks; k++) {
+                for (unsigned d = 0; d < MAX_DYN_CHUNKS; d++) {
+                    if (g_dyn_chunks[d].base == 0) {
+                        g_dyn_chunks[d].base = chunks[k].base;
+                        g_dyn_chunks[d].size = chunks[k].size;
+                        g_dyn_chunks[d].owner_start = dyn_lo;
+                        g_dyn_chunks[d].owner_end = dyn_hi;
+                        break;
+                    }
+                }
+            }
+            dyn_unlock();
+        }
     }
     if (rc != 0) {
-        for (unsigned k = 0; k < nchunks; k++) munmap((void *)chunks[k].base, chunks[k].size);
+        for (unsigned k = 0; k < nchunks; k++) sr_munmap((void *)chunks[k].base, chunks[k].size);
     }
     maps_cache_free(&mc);
-    munmap(sites, (size_t)count * sizeof(struct site_stub));
+    sr_munmap(sites, (size_t)count * sizeof(struct site_stub));
     return rc == 0 ? (int)n : rc;
+}
+
+int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
+                             const Elf64_Phdr *phdrs, uintptr_t load_bias,
+                             uintptr_t min_vaddr, uintptr_t max_vaddr,
+                             void *mapped_base, size_t mapped_span) {
+    (void)mapped_base;
+    (void)mapped_span;
+    if (!ehdr || !phdrs || fd < 0) return -EINVAL;
+    uintptr_t image_lo = load_bias + min_vaddr;
+    uintptr_t image_hi = load_bias + max_vaddr;
+    struct exec_range ranges[MAX_EXEC_RANGES];
+    unsigned nranges = 0;
+    if (collect_section_ranges(fd, ehdr, load_bias, min_vaddr, max_vaddr,
+                               ranges, &nranges) != 0) {
+        nranges = collect_segment_ranges(ehdr, phdrs, load_bias, ranges);
+    }
+    if (nranges == 0) return 0;
+    sort_ranges(ranges, nranges);
+    return rewrite_ranges_internal(ranges, nranges, image_lo, image_hi, 0, 0, 0);
+}
+
+int starshell_rewrite_range(uintptr_t start, uintptr_t end) {
+    if (end <= start || (end - start) < 4) return 0;
+    struct exec_range r = { start, end };
+    return rewrite_ranges_internal(&r, 1, start, end, 1, start, end);
+}
+
+void starshell_rewrite_on_munmap(uintptr_t start, uintptr_t end) {
+    if (end <= start) return;
+    dyn_lock();
+    for (unsigned d = 0; d < MAX_DYN_CHUNKS; d++) {
+        if (g_dyn_chunks[d].base == 0) continue;
+        uintptr_t o_lo = g_dyn_chunks[d].owner_start;
+        uintptr_t o_hi = g_dyn_chunks[d].owner_end;
+        if (end <= o_lo || start >= o_hi) continue;
+        if (start <= o_lo && end >= o_hi) {
+            sr_munmap((void *)g_dyn_chunks[d].base, g_dyn_chunks[d].size);
+            g_dyn_chunks[d].base = 0;
+            g_dyn_chunks[d].size = 0;
+            g_dyn_chunks[d].owner_start = 0;
+            g_dyn_chunks[d].owner_end = 0;
+        } else if (start <= o_lo && end > o_lo) {
+            g_dyn_chunks[d].owner_start = end;
+        } else if (start < o_hi && end >= o_hi) {
+            g_dyn_chunks[d].owner_end = start;
+        }
+    }
+    dyn_unlock();
 }
 
 #endif /* __aarch64__ */

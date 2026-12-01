@@ -30,6 +30,16 @@ STARSHELL_REWRITE_VIS int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehd
                              uintptr_t min_vaddr, uintptr_t max_vaddr,
                              void *mapped_base, size_t mapped_span);
 
+/* Rewrites every 4-byte-aligned `svc #0` in a writable memory range
+ * [start, end) (e.g. a dynamically loaded .so segment) into `b <nearby stub>`,
+ * and tracks the allocated stub chunks under [start, end) for munmap cleanup.
+ * Returns >= 0 (patched site count) or negative errno. */
+STARSHELL_REWRITE_VIS int starshell_rewrite_range(uintptr_t start, uintptr_t end);
+
+/* Releases any dynamic stub chunks whose owner range is fully unmapped by
+ * [start, end). */
+STARSHELL_REWRITE_VIS void starshell_rewrite_on_munmap(uintptr_t start, uintptr_t end);
+
 #ifdef __cplusplus
 }
 #endif

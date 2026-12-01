@@ -168,8 +168,57 @@ pub fn ensure_guest_layout(dest: &str) -> bool {
     }
     ensure_guest_file(&root.join("etc/resolv.conf"), DEFAULT_RESOLV_CONF);
     ensure_guest_file(&root.join("etc/hosts"), DEFAULT_HOSTS);
+    repair_guest_dir_modes(root);
     true
 }
+
+/// Guest directories must never be group/world writable: the guest writes as
+/// the app uid, and maintainer scripts that run Perl in taint mode
+/// (`#!/usr/bin/perl -T`, e.g. adduser/addgroup) refuse to start when any
+/// PATH entry is writable by group or others -- exactly as on a real Ubuntu.
+/// The archive extractor lets the process umask decide the mode of implicitly
+/// created parent directories, so re-assert the POSIX shape on every start.
+#[cfg(unix)]
+fn repair_guest_dir_modes(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn walk(root: &Path, dir: &Path, depth: u32) {
+        if depth > 16 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let mode = std::fs::symlink_metadata(&path)
+                .map(|meta| meta.permissions().mode() & 0o7777)
+                .unwrap_or(0);
+            let shared = relative == "tmp" || relative == "var/tmp" || relative == "dev/shm";
+            if shared {
+                if mode & 0o1000 == 0 || mode & 0o002 == 0 {
+                    set_guest_mode(&path, 0o1777);
+                }
+            } else if mode & 0o022 != 0 {
+                set_guest_mode(&path, mode & !0o022);
+            }
+            walk(root, &path, depth + 1);
+        }
+    }
+
+    walk(root, root, 0);
+}
+
+#[cfg(not(unix))]
+fn repair_guest_dir_modes(_root: &Path) {}
 
 /// Writes `contents` only when the file is absent or empty, so guest edits win.
 fn ensure_guest_file(path: &Path, contents: &str) {

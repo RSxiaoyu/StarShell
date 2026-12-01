@@ -77,15 +77,16 @@ try {
         & $clang @clangBase ('-I', '.', '-c', $unit[0], '-o', (Join-Path $procBuild $unit[1]))
         if ($LASTEXITCODE -ne 0) { throw "compile failed: $($unit[0])" }
     }
-    & $clang @clangBase ('-I', '.', '-c', '../elfloader/elfloader.c', '-o', (Join-Path $procBuild 'elfloader.o'))
+    $freestandingFlags = if ($Arch -eq 'arm64-v8a') { @('-mgeneral-regs-only', '-fno-builtin') } else { @('-fno-builtin') }
+    & $clang @clangBase @freestandingFlags ('-I', '.', '-c', '../elfloader/elfloader.c', '-o', (Join-Path $procBuild 'elfloader.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: elfloader.c' }
     & $clang @clangBase ('-c', '../elfloader/guest_switch.S', '-o', (Join-Path $procBuild 'guest_switch.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: guest_switch.S' }
-    & $clang @clangBase ('-mgeneral-regs-only', '-fno-builtin', '-c', '../elfloader/static_gate.c', '-o', (Join-Path $procBuild 'static_gate.o'))
+    & $clang @clangBase @freestandingFlags ('-c', '../elfloader/static_gate.c', '-o', (Join-Path $procBuild 'static_gate.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: static_gate.c' }
     & $clang @clangBase ('-c', '../elfloader/static_gate_entry.S', '-o', (Join-Path $procBuild 'static_gate_entry.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: static_gate_entry.S' }
-    & $clang @clangBase ('-c', '../elfloader/static_rewrite.c', '-o', (Join-Path $procBuild 'static_rewrite.o'))
+    & $clang @clangBase @freestandingFlags ('-c', '../elfloader/static_rewrite.c', '-o', (Join-Path $procBuild 'static_rewrite.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: static_rewrite.c' }
 } finally { Pop-Location }
 $archive = Join-Path $procBuild 'libprocmgr.a'

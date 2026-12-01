@@ -216,6 +216,12 @@ starshell_static_gate_entry:
     mov     x16, sp                    /* G */
     tst     w0, #0x100                 /* CLONE_VM */
     cset    w18, ne
+    b.eq    .Lgate_clone_do
+    tst     x0, #0x10000               /* CLONE_THREAD */
+    b.ne    .Lgate_clone_do            /* pthread_create: keep CLONE_VM */
+    bic     x0, x0, #0x100               /* posix_spawn / vfork: strip CLONE_VM */
+    bic     x0, x0, #0x4000              /* ... and CLONE_VFORK */
+.Lgate_clone_do:
     msr     nzcv, x30
     svc     #0
     cbz     x0, .Lgate_clone_child
@@ -229,5 +235,27 @@ starshell_static_gate_entry:
     sub     x17, x17, #16              /* stub's CLONE_VM restore variant */
     br      x17
     .size   starshell_static_gate_entry, .-starshell_static_gate_entry
+
+    .p2align 4
+    .globl  starshell_call_on_stack
+    .hidden starshell_call_on_stack
+    .type   starshell_call_on_stack, %function
+starshell_call_on_stack:
+    mov     x9, sp
+    stp     x29, x30, [x0, #-32]!
+    str     x9, [x0, #16]
+    mov     x29, x0
+    mov     sp, x0
+    mov     x8, x1
+    mov     x0, x2
+    mov     x1, x3
+    mov     x2, x4
+    mov     x3, x5
+    blr     x8
+    ldr     x9, [x29, #16]
+    ldp     x29, x30, [x29]
+    mov     sp, x9
+    ret
+    .size   starshell_call_on_stack, .-starshell_call_on_stack
 
 #endif /* __aarch64__ */
