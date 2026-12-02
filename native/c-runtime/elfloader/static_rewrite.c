@@ -485,17 +485,38 @@ static int is_sigreturn_svc(uintptr_t site, uintptr_t range_start) {
     return prev == 0xd2801168u || prev == 0x52801168u;
 }
 
-#define SVC_CACHE_MAGIC  0x53564331u
+#define SVC_CACHE_MAGIC  0x53564332u
 
 struct svc_cache_hdr {
     uint32_t magic;
+    uint32_t checksum;
     uint32_t count;
+    uint32_t _pad;
     uint64_t dev;
     uint64_t ino;
     int64_t  mtime_sec;
     int64_t  mtime_nsec;
     int64_t  size;
 };
+
+static uint32_t svc_cache_checksum(const struct svc_cache_hdr *hdr,
+                                   const uint64_t *offs, unsigned count) {
+    uint32_t h = 2166136261u;
+    const uint8_t *hb = (const uint8_t *)hdr;
+    for (size_t i = 0; i < sizeof(*hdr); i++) {
+        /* Skip checksum field (bytes 4..7) */
+        if (i >= 4 && i < 8) continue;
+        h ^= hb[i];
+        h *= 16777619u;
+    }
+    const uint8_t *ob = (const uint8_t *)offs;
+    size_t obytes = (size_t)count * sizeof(uint64_t);
+    for (size_t i = 0; i < obytes; i++) {
+        h ^= ob[i];
+        h *= 16777619u;
+    }
+    return h;
+}
 
 static char g_rewrite_sysroot[PATH_MAX];
 
@@ -508,8 +529,20 @@ void starshell_static_rewrite_set_sysroot(const char *sysroot) {
 
 static int svc_cache_build_path(char *out, size_t cap, const struct stat *st) {
     if (!g_rewrite_sysroot[0]) return -1;
+    size_t slen = ss_strlen(g_rewrite_sysroot);
     size_t p = 0;
-    ss_buf_append(out, cap, &p, g_rewrite_sysroot);
+    /* Store cache in host-private <filesDir>/tmp/ rather than guest-writable sysroot/tmp/. */
+    const char *suffix = "/sysroot";
+    size_t suflen = 8;
+    if (slen > suflen &&
+        ss_memcmp(g_rewrite_sysroot + slen - suflen, suffix, suflen) == 0) {
+        size_t base_len = slen - suflen;
+        if (base_len >= cap) return -1;
+        ss_memcpy(out, g_rewrite_sysroot, base_len);
+        p = base_len;
+    } else {
+        ss_buf_append(out, cap, &p, g_rewrite_sysroot);
+    }
     ss_buf_append(out, cap, &p, "/tmp/.svc_cache_");
     ss_buf_append_hex(out, cap, &p, (unsigned long)st->st_dev);
     ss_buf_append(out, cap, &p, "_");
@@ -520,8 +553,10 @@ static int svc_cache_build_path(char *out, size_t cap, const struct stat *st) {
 }
 
 static int svc_cache_load(const char *path, const struct stat *st,
-                          uintptr_t load_bias, struct site_stub **sites_out,
+                          uintptr_t load_bias, uintptr_t image_lo,
+                          uintptr_t image_hi, struct site_stub **sites_out,
                           unsigned *count_out) {
+    if (image_hi <= image_lo + 4) return -1;
     long fd = ss_syscall4(SYS_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) return -1;
     struct svc_cache_hdr hdr;
@@ -536,6 +571,7 @@ static int svc_cache_load(const char *path, const struct stat *st,
     }
     if (hdr.count == 0) {
         ss_syscall1(SYS_close, fd);
+        if (svc_cache_checksum(&hdr, NULL, 0) != hdr.checksum) return -1;
         *sites_out = NULL;
         *count_out = 0;
         return 0;
@@ -556,7 +592,7 @@ static int svc_cache_load(const char *path, const struct stat *st,
         total += (size_t)r;
     }
     ss_syscall1(SYS_close, fd);
-    if (total != obytes) {
+    if (total != obytes || svc_cache_checksum(&hdr, offs, hdr.count) != hdr.checksum) {
         sr_munmap(offs, obytes);
         return -1;
     }
@@ -568,7 +604,17 @@ static int svc_cache_load(const char *path, const struct stat *st,
     }
     struct site_stub *sites = (struct site_stub *)smem;
     for (unsigned i = 0; i < hdr.count; i++) {
-        sites[i].site = load_bias + (uintptr_t)offs[i];
+        uint64_t off = offs[i];
+        uintptr_t site = 0;
+        if ((off & 3u) != 0 ||
+            __builtin_add_overflow(load_bias, (uintptr_t)off, &site) ||
+            site < image_lo || site > image_hi - 4 ||
+            *(volatile uint32_t *)site != SVC0_INSN) {
+            sr_munmap(sites, (size_t)hdr.count * sizeof(struct site_stub));
+            sr_munmap(offs, obytes);
+            return -1;
+        }
+        sites[i].site = site;
         sites[i].stub = 0;
     }
     sr_munmap(offs, obytes);
@@ -585,44 +631,55 @@ static void svc_cache_save(const char *path, const struct stat *st,
     ss_buf_append(tmp, sizeof(tmp), &p, path);
     ss_buf_append(tmp, sizeof(tmp), &p, ".tmp.");
     ss_buf_append_dec(tmp, sizeof(tmp), &p, ss_syscall0(SYS_getpid));
+    ss_buf_append(tmp, sizeof(tmp), &p, ".");
+    ss_buf_append_dec(tmp, sizeof(tmp), &p, ss_syscall0(SYS_gettid));
     if (p + 1 >= sizeof(tmp)) return;
     tmp[p] = '\0';
 
-    long fd = ss_syscall4(SYS_openat, AT_FDCWD, (long)tmp,
-                          O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return;
+    uint64_t *offs = NULL;
+    size_t obytes = 0;
+    if (count > 0) {
+        obytes = (size_t)count * sizeof(uint64_t);
+        long omem = sr_mmap(NULL, obytes, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ss_sys_err(omem)) return;
+        offs = (uint64_t *)omem;
+        for (unsigned i = 0; i < count; i++) {
+            offs[i] = (uint64_t)(sites[i].site - load_bias);
+        }
+    }
+
     struct svc_cache_hdr hdr = {
         .magic = SVC_CACHE_MAGIC,
+        .checksum = 0,
         .count = count,
+        ._pad = 0,
         .dev = (uint64_t)st->st_dev,
         .ino = (uint64_t)st->st_ino,
         .mtime_sec = (int64_t)st->st_mtim.tv_sec,
         .mtime_nsec = (int64_t)st->st_mtim.tv_nsec,
         .size = (int64_t)st->st_size,
     };
+    hdr.checksum = svc_cache_checksum(&hdr, offs, count);
+
+    long fd = ss_syscall4(SYS_openat, AT_FDCWD, (long)tmp,
+                          O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (offs) sr_munmap(offs, obytes);
+        return;
+    }
     long wr = ss_syscall3(SYS_write, fd, (long)&hdr, (long)sizeof(hdr));
     int ok = (wr == (long)sizeof(hdr));
     if (ok && count > 0) {
-        size_t obytes = (size_t)count * sizeof(uint64_t);
-        long omem = sr_mmap(NULL, obytes, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (ss_sys_err(omem)) {
-            ok = 0;
-        } else {
-            uint64_t *offs = (uint64_t *)omem;
-            for (unsigned i = 0; i < count; i++) {
-                offs[i] = (uint64_t)(sites[i].site - load_bias);
-            }
-            size_t total = 0;
-            while (total < obytes) {
-                long w = ss_syscall3(SYS_write, fd, (long)((const char *)offs + total),
-                                     (long)(obytes - total));
-                if (w <= 0) { ok = 0; break; }
-                total += (size_t)w;
-            }
-            sr_munmap(offs, obytes);
+        size_t total = 0;
+        while (total < obytes) {
+            long w = ss_syscall3(SYS_write, fd, (long)((const char *)offs + total),
+                                 (long)(obytes - total));
+            if (w <= 0) { ok = 0; break; }
+            total += (size_t)w;
         }
     }
+    if (offs) sr_munmap(offs, obytes);
     ss_syscall1(SYS_close, fd);
     if (ok) {
         ss_syscall4(SYS_renameat, AT_FDCWD, (long)tmp, AT_FDCWD, (long)path);
@@ -691,11 +748,14 @@ static int rewrite_sites_internal(struct site_stub *sites, unsigned n,
             int64_t off = (int64_t)sites[i].stub - (int64_t)sites[i].site;
             *(volatile uint32_t *)sites[i].site = enc_b(off);
         }
-        for (unsigned i = 0; i < nranges; i++) {
-            starshell_flush_icache(ranges[i].start, ranges[i].end - ranges[i].start);
-        }
-        if (nranges == 0) {
-            starshell_flush_icache(image_lo, image_hi - image_lo);
+        if (nranges > 0) {
+            for (unsigned i = 0; i < nranges; i++) {
+                starshell_flush_icache(ranges[i].start, ranges[i].end - ranges[i].start);
+            }
+        } else {
+            for (unsigned i = 0; i < n; i++) {
+                starshell_flush_icache(sites[i].site, 4);
+            }
         }
         if (track_dyn) {
             dyn_lock();
@@ -785,7 +845,8 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
     struct site_stub *cached_sites = NULL;
     unsigned cached_n = 0;
     if (have_cache_path &&
-        svc_cache_load(cache_path, &st, load_bias, &cached_sites, &cached_n) == 0) {
+        svc_cache_load(cache_path, &st, load_bias, image_lo, image_hi,
+                       &cached_sites, &cached_n) == 0) {
         if (cached_n == 0) return 0;
         return rewrite_sites_internal(cached_sites, cached_n, NULL, 0,
                                       image_lo, image_hi, 1, image_lo, image_hi);

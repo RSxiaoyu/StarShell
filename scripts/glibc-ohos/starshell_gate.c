@@ -638,6 +638,24 @@ sg_memcpy (void *dst, const void *src, size_t n)
 }
 
 static void
+sg_memmove (void *dst, const void *src, size_t n)
+{
+  unsigned char *d = (unsigned char *)dst;
+  const unsigned char *s = (const unsigned char *)src;
+  if (d == s || n == 0)
+    return;
+  if (d < s || d >= s + n)
+    {
+      sg_memcpy (d, s, n);
+      return;
+    }
+  d += n;
+  s += n;
+  while (n--)
+    *--d = *--s;
+}
+
+static void
 sg_memset (void *dst, int c, size_t n)
 {
   unsigned char *d = (unsigned char *)dst;
@@ -813,11 +831,14 @@ sg_fmt_u32 (char *buf, size_t cap, uint32_t v)
 static void
 sg_parse_bind_mounts (const char *spec)
 {
-  g_bind_mount_count = 0;
+  int count = 0;
   if (!spec || !*spec)
-    return;
+    {
+      __atomic_store_n (&g_bind_mount_count, 0, __ATOMIC_RELEASE);
+      return;
+    }
   const char *p = spec;
-  while (*p && g_bind_mount_count < SG_MAX_BIND_MOUNTS)
+  while (*p && count < SG_MAX_BIND_MOUNTS)
     {
       while (*p == ',' || *p == ' ')
         p++;
@@ -853,7 +874,7 @@ sg_parse_bind_mounts (const char *spec)
           hlen > 0 && hlen < sizeof (g_bind_mounts[0].host) &&
           p[0] == '/' && hstart[0] == '/')
         {
-          struct sg_bind_mount *m = &g_bind_mounts[g_bind_mount_count];
+          struct sg_bind_mount *m = &g_bind_mounts[count];
           sg_memcpy (m->guest, p, glen);
           m->guest[glen] = '\0';
           while (glen > 1 && m->guest[glen - 1] == '/')
@@ -866,10 +887,11 @@ sg_parse_bind_mounts (const char *spec)
             m->host[--hlen] = '\0';
           m->host_len = hlen;
           m->readonly = ro;
-          g_bind_mount_count++;
+          count++;
         }
       p = next;
     }
+  __atomic_store_n (&g_bind_mount_count, count, __ATOMIC_RELEASE);
 }
 
 static void
@@ -911,9 +933,8 @@ sg_refresh_env (void)
       if (fr)
         g_fake_root = (fr[0] != '\0' && fr[0] != '0') ? 1 : 0;
     }
-  if (!g_vuid_inited)
+  if (!__atomic_load_n (&g_vuid_inited, __ATOMIC_ACQUIRE))
     {
-      g_vuid_inited = 1;
       const char *vu = sg_find_env ("STARSHELL_VUID=", 15);
       if (vu && *vu)
         {
@@ -927,8 +948,9 @@ sg_refresh_env (void)
           g_v_ruid = r; g_v_euid = e; g_v_suid = s; g_v_fsuid = e;
           g_v_rgid = rg; g_v_egid = eg; g_v_sgid = sgv; g_v_fsgid = eg;
         }
+      __atomic_store_n (&g_vuid_inited, 1, __ATOMIC_RELEASE);
     }
-  if (g_bind_mount_count < 0)
+  if (__atomic_load_n (&g_bind_mount_count, __ATOMIC_ACQUIRE) < 0)
     sg_parse_bind_mounts (sg_find_env ("STARSHELL_BIND_MOUNTS=", 22));
 }
 
@@ -1039,9 +1061,10 @@ sg_bind_mount_translate (const char *use, char *out, size_t cap)
 static int
 sg_bind_host_is_ro (const char *host_path)
 {
-  if (!host_path || g_bind_mount_count <= 0)
+  int bcount = __atomic_load_n (&g_bind_mount_count, __ATOMIC_ACQUIRE);
+  if (!host_path || bcount <= 0)
     return 0;
-  for (int i = 0; i < g_bind_mount_count; i++)
+  for (int i = 0; i < bcount; i++)
     {
       if (!g_bind_mounts[i].readonly)
         continue;
@@ -1753,9 +1776,10 @@ sg_filter_getdents64 (int fd, char *buf, long len)
             rewrite = 1;
         }
 
+      unsigned short reclen = d->d_reclen;
       if (drop)
         {
-          rpos += d->d_reclen;
+          rpos += reclen;
           continue;
         }
       if (rewrite)
@@ -1767,9 +1791,9 @@ sg_filter_getdents64 (int fd, char *buf, long len)
             d->d_ino = sg_sidecar_ino (base);
         }
       if (wpos != rpos)
-        sg_memcpy (buf + wpos, buf + rpos, d->d_reclen);
-      wpos += d->d_reclen;
-      rpos += d->d_reclen;
+        sg_memmove (buf + wpos, buf + rpos, reclen);
+      wpos += reclen;
+      rpos += reclen;
     }
   return wpos;
 }
@@ -2084,10 +2108,27 @@ sg_execve_with_vuid (const char *exec_path, char *const argv[], char *const envp
 
   char vuid_kv[128];
   sg_build_vuid_env_str (vuid_kv, sizeof (vuid_kv));
-  char *new_env[256];
+  int env_count = 0;
+  if (envp)
+    while (envp[env_count])
+      env_count++;
+
+  char *stack_env[256];
+  char **new_env = stack_env;
+  size_t mmap_bytes = 0;
+  if (env_count + 2 > 256)
+    {
+      mmap_bytes = ((size_t)(env_count + 2) * sizeof (char *) + 4095u) & ~(size_t)4095u;
+      long mem = RAW_SVC6 (__NR_mmap, 0, (long)mmap_bytes,
+                           PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if ((unsigned long)mem >= (unsigned long)-4095L)
+        return mem;
+      new_env = (char **)mem;
+    }
+
   int out_i = 0;
   int replaced = 0;
-  for (int i = 0; envp && envp[i] && out_i < 254; i++)
+  for (int i = 0; i < env_count; i++)
     {
       if (sg_strncmp (envp[i], "STARSHELL_VUID=", 15) == 0)
         {
@@ -2100,10 +2141,13 @@ sg_execve_with_vuid (const char *exec_path, char *const argv[], char *const envp
         }
       new_env[out_i++] = envp[i];
     }
-  if (!replaced && out_i < 255)
+  if (!replaced)
     new_env[out_i++] = vuid_kv;
   new_env[out_i] = NULL;
-  return g_hooks.execve_hook (exec_path, argv, new_env);
+  long rc = g_hooks.execve_hook (exec_path, argv, new_env);
+  if (mmap_bytes)
+    (void)RAW_SVC2 (__NR_munmap, (long)new_env, (long)mmap_bytes);
+  return rc;
 }
 #endif
 
@@ -2279,6 +2323,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         int rrc = sg_resolve_path (dirfd, pathname, follow, host, sizeof (host));
         if (rrc != 0)
           return rrc;
+        if (sg_bind_host_is_ro (host))
+          return -EROFS;
         if (!follow && sg_host_is_sidecar (host))
           return sg_is_fake_root () ? 0 : -EPERM;
         if (sg_is_fake_root ())
@@ -2417,6 +2463,9 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         rc = sg_resolve_path (dirfd, pathname, follow, host, sizeof (host));
         if (rc != 0)
           return rc;
+        if ((how.flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0 &&
+            sg_bind_host_is_ro (host))
+          return -EROFS;
         return RAW_SVC4 (__NR_openat, AT_FDCWD, (long)host,
                          (long)(int)how.flags, (long)how.mode);
       }
@@ -2611,6 +2660,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         int rrc = sg_resolve_path (dirfd, pathname, follow, host, sizeof (host));
         if (rrc != 0)
           return rrc;
+        if ((mode & W_OK) != 0 && sg_bind_host_is_ro (host))
+          return -EROFS;
         if (!follow && sg_host_is_sidecar (host))
           {
             /* A sidecar is a virtual symlink with the usual 0777 mode;
@@ -2778,6 +2829,10 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
           if (rrc != 0)
             return rrc;
         }
+        if ((nr == __NR_setxattr || nr == __NR_lsetxattr ||
+             nr == __NR_removexattr || nr == __NR_lremovexattr) &&
+            sg_bind_host_is_ro (host))
+          return -EROFS;
         if (!follow && sg_host_is_sidecar (host))
           {
             /* A sidecar stands for a virtual symlink, never for the host
@@ -2894,6 +2949,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         int rc = sg_resolve_path ((int)a0, (const char *)a1, 0, host, sizeof (host));
         if (rc != 0)
           return rc;
+        if (sg_bind_host_is_ro (host))
+          return -EROFS;
         return RAW_SVC4 (__NR_mknodat, AT_FDCWD, (long)host, (long)mode, a3);
       }
 
@@ -2916,6 +2973,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
                                   sizeof (host));
         if (rc != 0)
           return rc;
+        if (sg_bind_host_is_ro (host))
+          return -EROFS;
         return RAW_SVC2 (__NR_truncate, (long)host, a1);
       }
 
@@ -2926,6 +2985,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         int rc = sg_resolve_path ((int)a0, (const char *)a1, 0, host, sizeof (host));
         if (rc != 0)
           return rc;
+        if (sg_bind_host_is_ro (host))
+          return -EROFS;
         return RAW_SVC3 (__NR_mkdirat, AT_FDCWD, (long)host, (long)mode);
       }
 
@@ -2961,6 +3022,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
           if (rrc != 0)
             return rrc;
         }
+        if (sg_bind_host_is_ro (host))
+          return -EROFS;
         /* chmod(2) follows symlinks by default; only fchmodat2 with
            AT_SYMLINK_NOFOLLOW addresses the virtual link itself. */
         if (!follow && sg_host_is_sidecar (host))
@@ -2989,6 +3052,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         int rrc = sg_resolve_path (dirfd, pathname, follow, host, sizeof (host));
         if (rrc != 0)
           return rrc;
+        if (sg_bind_host_is_ro (host))
+          return -EROFS;
         if (!follow && sg_host_is_sidecar (host))
           return 0;
         return RAW_SVC4 (__NR_utimensat, AT_FDCWD, (long)host, a2, flags);
@@ -3004,6 +3069,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
                                    sizeof (host_link));
         if (lrc != 0)
           return lrc;
+        if (sg_bind_host_is_ro (host_link))
+          return -EROFS;
         char dummy[PATH_MAX];
         if (sg_host_exists (host_link) || sg_read_sidecar_host (host_link, dummy, sizeof (dummy)) == 0)
           return -EEXIST;
@@ -3031,6 +3098,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
           if (lrc != 0)
             return lrc;
         }
+        if (sg_bind_host_is_ro (dst))
+          return -EROFS;
         if (!oldpath || oldpath[0] == '\0')
           {
             /* AT_EMPTY_PATH links an fd: the source is already a host-side
@@ -3081,6 +3150,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
           if (rrc != 0)
             return rrc;
         }
+        if (sg_bind_host_is_ro (host))
+          return -EROFS;
         if (!(flags & AT_REMOVEDIR))
           {
             char side[PATH_MAX];
@@ -3121,6 +3192,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
           if (rrc != 0)
             return rrc;
         }
+        if (sg_bind_host_is_ro (old_host) || sg_bind_host_is_ro (new_host))
+          return -EROFS;
         char old_sc[PATH_MAX], new_sc[PATH_MAX];
         size_t opos = sg_copy_str (old_sc, sizeof (old_sc), old_host);
         size_t npos = sg_copy_str (new_sc, sizeof (new_sc), new_host);

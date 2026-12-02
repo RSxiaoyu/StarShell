@@ -14,7 +14,7 @@ static int env_has(char *const envp[], const char *key) {
     return 0;
 }
 
-#define RT_ENV_COUNT 9
+#define RT_ENV_COUNT 17
 static const char *const RT_ENV_KEYS[RT_ENV_COUNT] = {
     "STARSHELL_SYSROOT=",
     "STARSHELL_HOST_OPS=",
@@ -25,6 +25,14 @@ static const char *const RT_ENV_KEYS[RT_ENV_COUNT] = {
     "TMPDIR=",
     "SSL_CERT_FILE=",
     "STARSHELL_FAKE_ROOT=",
+    "STARSHELL_PTY_SHM_FD=",
+    "STARSHELL_WINSIZE_FILE=",
+    "STARSHELL_TTY_FILE=",
+    "STARSHELL_TTY_INODE=",
+    "STARSHELL_TTY_EVENT_FD=",
+    "STARSHELL_BIND_MOUNTS=",
+    "GLIBC_TUNABLES=",
+    "STARSHELL_FULL_SVC_REWRITE=",
 };
 static char g_rt_env[RT_ENV_COUNT][PATH_MAX * 4];
 static int g_rt_env_have[RT_ENV_COUNT];
