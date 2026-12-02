@@ -1,6 +1,6 @@
 --- a/tcg/tci.c	2025-08-27 02:32:38.000000000 +0800
 +++ b/tcg/tci.c	2026-12-01 21:21:14.297720572 +0800
-@@ -331,6 +331,32 @@
+@@ -331,6 +331,79 @@
   * One possible operation in the pseudo code is a call to binary code.
   * Therefore, disable CFI checks in the interpreter function
   */
@@ -32,6 +32,7 @@
 +#endif
 +
 +#ifdef CONFIG_USER_ONLY
++#include "user/guest-host.h"
 +static inline uint64_t tci_qemu_ld_fast(CPUArchState *env, uint64_t taddr,
 +                                        MemOpIdx oi, const void *tb_ptr)
 +{
@@ -79,7 +80,7 @@
  uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
                                              const void *v_tb_ptr)
  {
-@@ -344,27 +370,132 @@
+@@ -344,27 +370,131 @@
      regs[TCG_REG_CALL_STACK] = (uintptr_t)stack;
      tci_assert(tb_ptr);
  
@@ -113,7 +114,7 @@
 +    int32_t ofs;
 +    void *ptr;
 +
-+    #define TCI_OFF(lbl) ((int32_t)((const char *)&&(lbl) - (const char *)&&L_base))
++    #define TCI_OFF(lbl) ((int32_t)((const char *)&&lbl - (const char *)&&L_base))
 +    static const int32_t tci_dispatch[256] = {
 +        [0 ... 255] = TCI_OFF(L_default),
 +        [INDEX_op_call] = TCI_OFF(L_INDEX_op_call),
@@ -231,7 +232,7 @@
              {
                  void *call_slots[MAX_CALL_IARGS];
                  ffi_cif *cif;
-@@ -373,6 +507,50 @@
+@@ -373,6 +507,65 @@
                  cif = ((void **)ptr)[1];
  
                  n = cif->nargs;
@@ -568,7 +569,7 @@
              tci_args_rrrr(insn, &r0, &r1, &r2, &r3);
  #if TCG_TARGET_REG_BITS == 32
              tmp64 = (uint64_t)(uint32_t)regs[r2] * (uint32_t)regs[r3];
-@@ -610,223 +788,222 @@
+@@ -610,223 +788,235 @@
  #else
              mulu64(&regs[r0], &regs[r1], regs[r2], regs[r3]);
  #endif

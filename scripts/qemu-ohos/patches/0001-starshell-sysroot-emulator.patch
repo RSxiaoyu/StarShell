@@ -249,7 +249,7 @@ diff --git a/linux-user/main.c b/linux-user/main.c
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -136,7 +136,66 @@
+@@ -136,7 +136,137 @@
  
  #include "qemu.h"
  #include "user-internals.h"
@@ -339,7 +339,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +{
 +    starshell_vuid_ensure();
 +    return g_st_euid;
-}
++}
 +
 +static uint32_t starshell_vuid_egid(void)
 +{
@@ -422,7 +422,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      const argtype *arg_type;
      abi_long ret;
      uint8_t buf_temp[MAX_STRUCT_SIZE];
-@@ -5919,6 +5992,135 @@
+@@ -5919,6 +5992,174 @@
      .print = print_termios,
  };
  
@@ -972,7 +972,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      } else {
          char reloc[PATH_MAX];
          ret = get_errno(readlink(relocate_path_at(AT_FDCWD, pathname, reloc, false), buf, bufsiz));
-@@ -8667,6 +9085,237 @@
+@@ -8667,6 +9085,243 @@
      return ret;
  }
  
@@ -1271,7 +1271,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      tdirp = lock_user(VERIFY_WRITE, arg2, count, 0);
      if (!tdirp) {
          return -TARGET_EFAULT;
-@@ -9576,6 +10246,24 @@
+@@ -9576,6 +10246,27 @@
  #if defined(__NR_close_range) && defined(TARGET_NR_close_range)
      case TARGET_NR_close_range:
          ret = get_errno(sys_close_range(arg1, arg2, arg3));
@@ -1601,7 +1601,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                  __put_user(major(st.st_dev), &target_stx->stx_dev_major);
                  __put_user(minor(st.st_dev), &target_stx->stx_dev_minor);
                  __put_user(st.st_ino, &target_stx->stx_ino);
-@@ -12456,57 +13189,77 @@
+@@ -12456,44 +13189,80 @@
  #ifdef TARGET_NR_getuid
      case TARGET_NR_getuid:
  #ifdef __OHOS__
@@ -1686,7 +1686,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #else
          return get_errno(sys_setregid(low2highgid(arg1), low2highgid(arg2)));
  #endif
-@@ -12556,36 +13309,94 @@
+@@ -12556,93 +13309,149 @@
  #ifdef TARGET_NR_setresuid
      case TARGET_NR_setresuid:
  #ifdef __OHOS__
@@ -1813,6 +1813,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      case TARGET_NR_setfsuid:
  #ifdef __OHOS__
 -        // we cannot use on OHOS
+-        return 0;
 +        starshell_vuid_ensure();
 +        {
 +            uint32_t prev = g_st_fsuid;
@@ -1828,6 +1829,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      case TARGET_NR_setfsgid:
  #ifdef __OHOS__
 -        // we cannot use on OHOS
+-        return 0;
 +        starshell_vuid_ensure();
 +        {
 +            uint32_t prev = g_st_fsgid;
@@ -1927,7 +1929,7 @@ diff --git a/linux-user/starshell_host.h b/linux-user/starshell_host.h
 new file mode 100644
 --- /dev/null
 +++ b/linux-user/starshell_host.h
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,70 @@
 +/*
 + * StarShell QEMU user-mode host ABI.
 + *
@@ -2002,7 +2004,7 @@ diff --git a/linux-user/starshell_entry.c b/linux-user/starshell_entry.c
 new file mode 100644
 --- /dev/null
 +++ b/linux-user/starshell_entry.c
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,109 @@
 +/*
 + * StarShell entry point for the OHOS linux-user QEMU shared library.
 + *
@@ -2113,23 +2115,6 @@ new file mode 100644
 +    return main(qemu_argc, qemu_argv, (char **)guest_envp);
 +}
 \ No newline at end of file
-+diff --git a/linux-user/exit.c b/linux-user/exit.c
-+--- a/linux-user/exit.c
-++++ b/linux-user/exit.c
-+@@ -28,10 +28,15 @@
-+ void preexit_cleanup(CPUArchState *env, int code)
-+ {
-+ #ifdef CONFIG_GCOV
-+         __gcov_dump();
-+ #endif
-++        __attribute__((weak)) extern int __llvm_profile_write_file(void);
-++        if (__llvm_profile_write_file) {
-++                __llvm_profile_write_file();
-++        }
-+         gdb_exit(code);
-+         qemu_plugin_user_exit();
-+         perf_exit();
-+ }
 diff --git a/linux-user/starshell.map b/linux-user/starshell.map
 new file mode 100644
 --- /dev/null
@@ -2229,7 +2214,7 @@ diff --git a/util/path.c b/util/path.c
          errno = ENAMETOOLONG;
          return false;
      }
-@@ -34,600 +66,837 @@
+@@ -34,600 +66,947 @@
      return true;
  }
  
@@ -3850,7 +3835,7 @@ diff --git a/util/path.c b/util/path.c
                      /*
                       * OHOS's HmDFS rejects hard links with EACCES.  Work
                       * around it by copying the contents of regular files;
-@@ -10423,9 +10542,11 @@
+@@ -10423,10 +10542,12 @@
                          errno = saved_errno;
                          ret = get_errno(-1);
                      } else {
@@ -3862,3 +3847,21 @@ diff --git a/util/path.c b/util/path.c
                  }
              }
              unlock_user(p, arg2, 0);
+ 
+diff --git a/linux-user/exit.c b/linux-user/exit.c
+--- a/linux-user/exit.c
++++ b/linux-user/exit.c
+@@ -28,9 +28,13 @@
+ void preexit_cleanup(CPUArchState *env, int code)
+ {
+ #ifdef CONFIG_GCOV
+         __gcov_dump();
+ #endif
++        __attribute__((weak)) extern int __llvm_profile_write_file(void);
++        if (__llvm_profile_write_file) {
++                __llvm_profile_write_file();
++        }
+         gdb_exit(code);
+         qemu_plugin_user_exit();
+         perf_exit();
+ }
