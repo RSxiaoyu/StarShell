@@ -381,11 +381,6 @@ static int load_elf_image(const char *path,
     if (ehdr.e_type == ET_EXEC) map_flags |= MAP_FIXED_NOREPLACE;
 
     long base_raw = el_mmap_raw(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
-    if (ss_sys_err(base_raw) && ehdr.e_type == ET_EXEC &&
-        (base_raw == -EINVAL || base_raw == -EEXIST)) {
-        map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
-        base_raw = el_mmap_raw(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
-    }
     if (ss_sys_err(base_raw)) {
         el_log_str_rc("[elfloader] image mmap failed: ", path, base_raw);
         xunmap(phdrs, ph_bytes);
@@ -447,6 +442,9 @@ static int load_elf_image(const char *path,
             }
             if (mrc != 0) {
                 el_log_str_rc("[elfloader] exec mprotect failed: ", path, mrc);
+                if (gated_sites > 0) {
+                    starshell_rewrite_on_munmap((uintptr_t)base, (uintptr_t)base + total_span);
+                }
                 xunmap(base, total_span);
                 xunmap(phdrs, ph_bytes);
                 el_close(fd);
@@ -456,6 +454,9 @@ static int load_elf_image(const char *path,
             int mrc = el_mprotect((void *)page_start, page_end - page_start, prot);
             if (mrc != 0) {
                 el_log_str_rc("[elfloader] data mprotect failed: ", path, mrc);
+                if (gated_sites > 0) {
+                    starshell_rewrite_on_munmap((uintptr_t)base, (uintptr_t)base + total_span);
+                }
                 xunmap(base, total_span);
                 xunmap(phdrs, ph_bytes);
                 el_close(fd);
@@ -509,8 +510,6 @@ static void crash_dbg_handler(int sig, siginfo_t *info, void *uctx) {
 #if defined(__aarch64__)
     if (uc) pc = (uintptr_t)uc->uc_mcontext.pc;
 #endif
-    uint32_t insn = 0;
-    if (pc >= 4096) insn = *(volatile uint32_t *)pc;
     char b[256];
     size_t p = 0;
     ss_buf_append(b, sizeof(b), &p, "[STARSHELL_CRASH_DBG] pid=");
@@ -521,8 +520,6 @@ static void crash_dbg_handler(int sig, siginfo_t *info, void *uctx) {
     ss_buf_append_hex(b, sizeof(b), &p, (unsigned long)(info ? (uintptr_t)info->si_addr : 0));
     ss_buf_append(b, sizeof(b), &p, " pc=0x");
     ss_buf_append_hex(b, sizeof(b), &p, (unsigned long)pc);
-    ss_buf_append(b, sizeof(b), &p, " insn=0x");
-    ss_buf_append_hex(b, sizeof(b), &p, (unsigned long)insn);
     ss_buf_append(b, sizeof(b), &p, "\n");
     ss_write_fd(2, b, p);
 
@@ -1079,18 +1076,8 @@ int starshell_elf_load_and_exec(const char *elf_path,
     }
 
     xunmap(guest_argv, sizeof(uintptr_t) * ptr_slots);
-    {
-        const char *crash_dbg = env_lookup(envp, "STARSHELL_CRASH_DBG=");
-        if (crash_dbg && *crash_dbg && *crash_dbg != '0') {
-            struct starshell_kernel_sigaction sa;
-            ss_memset(&sa, 0, sizeof(sa));
-            sa.handler = (void (*)(int))crash_dbg_handler;
-            sa.flags = SA_SIGINFO | SA_ONSTACK;
-            starshell_raw_rt_sigaction(SIGILL, &sa, NULL);
-            starshell_raw_rt_sigaction(SIGSEGV, &sa, NULL);
-            starshell_raw_rt_sigaction(SIGBUS, &sa, NULL);
-        }
-    }
+    const char *crash_dbg_val = env_lookup(envp, "STARSHELL_CRASH_DBG=");
+    int enable_crash_dbg = (crash_dbg_val && *crash_dbg_val && *crash_dbg_val != '0');
 
     free_str_mmap(path_copy);
     free_strv(argv_copy);
@@ -1139,6 +1126,15 @@ int starshell_elf_load_and_exec(const char *elf_path,
     }
 
     starshell_reset_signal_state_for_exec();
+    if (enable_crash_dbg) {
+        struct starshell_kernel_sigaction sa;
+        ss_memset(&sa, 0, sizeof(sa));
+        sa.handler = (void (*)(int))crash_dbg_handler;
+        sa.flags = SA_SIGINFO | SA_ONSTACK;
+        starshell_raw_rt_sigaction(SIGILL, &sa, NULL);
+        starshell_raw_rt_sigaction(SIGSEGV, &sa, NULL);
+        starshell_raw_rt_sigaction(SIGBUS, &sa, NULL);
+    }
     (void)ss_syscall5(SYS_prctl, PR_SET_JIT, 0, 0, 0, 0);
     starshell_guest_switch(jump_entry, sp);
 }

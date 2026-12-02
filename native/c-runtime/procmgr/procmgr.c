@@ -80,8 +80,8 @@ struct starshell_session {
     pid_t child_pid;
     uint16_t cols;
     uint16_t rows;
-    char winsize_file[128];
-    char tty_file[140];
+    char winsize_file[PATH_MAX];
+    char tty_file[PATH_MAX];
     /* Host-side n_tty state. */
     uint8_t echo_buf[4096];
     size_t echo_len;
@@ -237,10 +237,21 @@ int starshell_qemu_global_mode(void) {
     return mode;
 }
 
+/* Removes the side-channel winsize and tty flag files for a failed or closed session. */
+static void cleanup_ws_files(const char *ws_file) {
+    if (!ws_file || !*ws_file) return;
+    unlink(ws_file);
+    char tty_path[PATH_MAX];
+    if (snprintf(tty_path, sizeof(tty_path), "%s.tty", ws_file) < (int)sizeof(tty_path)) {
+        unlink(tty_path);
+    }
+}
+
 /* Creates the shared winsize side-channel file consumed by the TTY shim's TIOCGWINSZ. */
 static void make_winsize_file(const char *files_dir, char *out, size_t cap, uint16_t cols, uint16_t rows) {
     static unsigned int ws_seq = 0;
-    snprintf(out, cap, "%s/tmp/starshell_ws_%d_%u", files_dir, (int)getpid(), ++ws_seq);
+    unsigned int seq = __atomic_add_fetch(&ws_seq, 1, __ATOMIC_RELAXED);
+    snprintf(out, cap, "%s/tmp/starshell_ws_%d_%u", files_dir, (int)getpid(), seq);
     int wfd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (wfd >= 0) {
         uint16_t dims[2] = {cols, rows};
@@ -270,6 +281,10 @@ static starshell_session_t *session_parent_adopt(int master_fd, int event_fd, pi
     starshell_session_t *sess = calloc(1, sizeof(*sess));
     if (!sess) {
         close(master_fd);
+        if (event_fd >= 0) {
+            close(event_fd);
+        }
+        cleanup_ws_files(ws_file);
         kill(-pid, SIGKILL);
         waitpid(pid, NULL, 0);
         return NULL;
@@ -454,6 +469,7 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         close(ev[1]);
         if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
             close(child_event_fd);
+        cleanup_ws_files(ws_file);
         return NULL;
     }
 
@@ -469,6 +485,7 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         close(ev[1]);
         if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
             close(child_event_fd);
+        cleanup_ws_files(ws_file);
         return NULL;
     }
     {
@@ -490,6 +507,7 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         close(ev[1]);
         if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
             close(child_event_fd);
+        cleanup_ws_files(ws_file);
         return NULL;
     }
 
@@ -901,8 +919,9 @@ void starshell_session_close(starshell_session_t *sess) {
     }
     if (sess->child_pid > 0) {
         pid_t pid = sess->child_pid;
-        /* Ask the process group to exit, then reap within a bounded window. */
-        kill(-pid, SIGTERM);
+        /* Ask the entire session (including job-controlled child process groups)
+           to exit, then reap within a bounded window. */
+        (void)signal_session(pid, SIGTERM);
         int reaped = 0;
         for (int attempt = 0; attempt < 40; attempt++) {
             if (starshell_session_reap(sess)) {
@@ -912,8 +931,8 @@ void starshell_session_close(starshell_session_t *sess) {
             usleep(10 * 1000);
         }
         if (!reaped) {
-            /* Escalate so we never leak a zombie or a stray process group. */
-            kill(-pid, SIGKILL);
+            /* Escalate so we never leak a zombie or stray orphan process groups. */
+            (void)signal_session(pid, SIGKILL);
             int status = 0;
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
             }

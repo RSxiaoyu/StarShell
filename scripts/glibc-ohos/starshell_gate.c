@@ -1705,6 +1705,21 @@ struct sg_fake_link {
 };
 static struct sg_fake_link sg_fake_links[SG_MAX_FAKE_LINKS];
 static unsigned sg_fake_link_next;
+static volatile int sg_fake_link_lock;
+
+static inline void
+sg_fake_link_spin_lock (void)
+{
+  while (__atomic_exchange_n (&sg_fake_link_lock, 1, __ATOMIC_ACQUIRE) != 0)
+    {
+    }
+}
+
+static inline void
+sg_fake_link_spin_unlock (void)
+{
+  __atomic_store_n (&sg_fake_link_lock, 0, __ATOMIC_RELEASE);
+}
 
 /* Record DST as an emulated hard link of SRC: the copy fallback preserves no
    inode, so the kernel identity of SRC is the key for both names. */
@@ -1714,6 +1729,7 @@ sg_fake_link_record (const char *src, const char *dst)
   struct stat st;
   if (RAW_SVC4 (__NR_newfstatat, AT_FDCWD, (long)src, (long)&st, 0) != 0)
     return;
+  sg_fake_link_spin_lock ();
   struct sg_fake_link *slot = NULL;
   for (unsigned i = 0; i < SG_MAX_FAKE_LINKS; i++)
     if (sg_fake_links[i].dev == 0 && sg_fake_links[i].ino == 0)
@@ -1729,6 +1745,7 @@ sg_fake_link_record (const char *src, const char *dst)
   slot->dev = st.st_dev;
   slot->ino = st.st_ino;
   sg_copy_str (slot->dst, sizeof (slot->dst), dst);
+  sg_fake_link_spin_unlock ();
 }
 
 /* Fold an emulated link into STAT when its identity matches and the emulated
@@ -1738,6 +1755,7 @@ sg_fake_link_fix (struct stat *st)
 {
   if (!st || st->st_nlink >= 2)
     return;
+  sg_fake_link_spin_lock ();
   for (unsigned i = 0; i < SG_MAX_FAKE_LINKS; i++)
     {
       if (sg_fake_links[i].dev == 0 && sg_fake_links[i].ino == 0)
@@ -1751,8 +1769,10 @@ sg_fake_link_fix (struct stat *st)
           continue;
         }
       st->st_nlink = 2;
+      sg_fake_link_spin_unlock ();
       return;
     }
+  sg_fake_link_spin_unlock ();
 }
 
 /* The app is an unprivileged HarmonyOS process: no CAP_AUDIT_WRITE and no
@@ -1775,14 +1795,16 @@ sg_virtual_audit_socket (int type)
   return sv[0];
 }
 
-/* Does INO name the source half of a live emulated link?  statx only exposes
-   the inode number, which is enough for the in-process table. */
+/* Does (DEV, INO) name the source half of a live emulated link? */
 static int
-sg_fake_link_ino (uint64_t ino)
+sg_fake_link_ino (dev_t dev, uint64_t ino)
 {
+  sg_fake_link_spin_lock ();
   for (unsigned i = 0; i < SG_MAX_FAKE_LINKS; i++)
     {
-      if (sg_fake_links[i].ino != (ino_t)ino || sg_fake_links[i].dst[0] == '\0')
+      if (sg_fake_links[i].dev != dev ||
+          sg_fake_links[i].ino != (ino_t)ino ||
+          sg_fake_links[i].dst[0] == '\0')
         continue;
       if (!sg_link_dst_exists (sg_fake_links[i].dst))
         {
@@ -1790,8 +1812,10 @@ sg_fake_link_ino (uint64_t ino)
           sg_fake_links[i].ino = 0;
           continue;
         }
+      sg_fake_link_spin_unlock ();
       return 1;
     }
+  sg_fake_link_spin_unlock ();
   return 0;
 }
 
@@ -1799,6 +1823,7 @@ sg_fake_link_ino (uint64_t ino)
 static void
 sg_fake_link_forget (const char *dst)
 {
+  sg_fake_link_spin_lock ();
   for (unsigned i = 0; i < SG_MAX_FAKE_LINKS; i++)
     {
       if (sg_fake_links[i].dst[0] == '\0')
@@ -1810,6 +1835,7 @@ sg_fake_link_forget (const char *dst)
           sg_fake_links[i].dst[0] = '\0';
         }
     }
+  sg_fake_link_spin_unlock ();
 }
 
 /* Remember the invoked spelling and, for the shim, report it so a shebang
@@ -2267,8 +2293,16 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
                 sx->stx_uid = 0;
                 sx->stx_gid = 0;
               }
-            if (sx && sx->stx_nlink < 2 && sg_fake_link_ino ((uint64_t)sx->stx_ino))
-              sx->stx_nlink = 2;
+            if (sx && sx->stx_nlink < 2)
+              {
+                dev_t sx_dev = (dev_t)(
+                    (((uint64_t)sx->stx_dev_major & 0xfffff000ULL) << 32) |
+                    (((uint64_t)sx->stx_dev_major & 0xfffULL) << 8) |
+                    (((uint64_t)sx->stx_dev_minor & 0xffffff00ULL) << 12) |
+                    ((uint64_t)sx->stx_dev_minor & 0xffULL));
+                if (sg_fake_link_ino (sx_dev, (uint64_t)sx->stx_ino))
+                  sx->stx_nlink = 2;
+              }
             return 0;
           }
         if (rc != -ENOSYS)

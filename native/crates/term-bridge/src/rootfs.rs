@@ -168,7 +168,6 @@ pub fn ensure_guest_layout(dest: &str) -> bool {
     }
     ensure_guest_file(&root.join("etc/resolv.conf"), DEFAULT_RESOLV_CONF);
     ensure_guest_file(&root.join("etc/hosts"), DEFAULT_HOSTS);
-    repair_guest_dir_modes(root);
     true
 }
 
@@ -512,6 +511,8 @@ fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
     if !ensure_guest_layout(&dest_text) {
         shell_log!(LOG_WARN, "guest layout incomplete under {}", dest.display());
     }
+    // Repair directory modes once in the background staging thread after extraction.
+    repair_guest_dir_modes(dest);
 
     // The sandbox denies symlink(2): every archive symlink becomes a
     // `<linkpath>.starshell_sym` sidecar instead of a real link, copy or directory.

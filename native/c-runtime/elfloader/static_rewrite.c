@@ -210,10 +210,9 @@ static int parse_maps_line_full(const char *line, uintptr_t *lo_out,
     }
     if (hi <= lo || *p != ' ') return 0;
     while (*p == ' ') p++;
-    int prot_ok = ((p[0] == '-' || p[0] == 'r') &&
-                   (p[1] == '-' || (p[0] == 'r' && p[1] == 'w')) &&
-                   p[2] == '-' && p[3] == 'p' && p[4] == ' ');
-    if (p[0] == '-' && p[1] == 'w') prot_ok = 0;
+    /* Only unmapped-backing PROT_NONE (---p) reservations may be carved. */
+    int prot_ok = (p[0] == '-' && p[1] == '-' && p[2] == '-' &&
+                   p[3] == 'p' && p[4] == ' ');
     while (*p && *p != ' ') p++;
     while (*p == ' ') p++;
     while (*p && *p != ' ') p++;
@@ -386,6 +385,9 @@ static long alloc_chunk_near(uintptr_t site, uintptr_t image_lo, uintptr_t image
     long m = scan_maps_for_chunk(site, STUB_CHUNK_LO, image_lo, image_hi,
                                  chunks, nchunks, mc, 0);
     if (!ss_sys_err(m)) { *out_size = STUB_CHUNK_LO; return m; }
+    /* Refresh /proc/self/maps before carving a PROT_NONE reservation. */
+    maps_cache_free(mc);
+    mc->loaded = 0;
     m = scan_maps_for_chunk(site, STUB_CHUNK_LO, image_lo, image_hi,
                             chunks, nchunks, mc, 1);
     if (!ss_sys_err(m)) { *out_size = STUB_CHUNK_LO; return m; }
@@ -611,7 +613,7 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
     }
     if (nranges == 0) return 0;
     sort_ranges(ranges, nranges);
-    return rewrite_ranges_internal(ranges, nranges, image_lo, image_hi, 0, 0, 0);
+    return rewrite_ranges_internal(ranges, nranges, image_lo, image_hi, 1, image_lo, image_hi);
 }
 
 int starshell_rewrite_range(uintptr_t start, uintptr_t end) {

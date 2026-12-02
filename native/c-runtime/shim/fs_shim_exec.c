@@ -107,8 +107,9 @@ static int is_elf_file(const char *path, char *resolved_out, size_t cap) {
    without this the shim would only see the resolved target; a shebang script
    hands the interpreter this spelling, which is how tools dispatch on their own
    name (Debian's /usr/sbin/addgroup is a symlink to adduser). */
-static char g_exec_name[PATH_MAX];
-static int g_exec_name_valid;
+static _Thread_local char g_exec_name[PATH_MAX];
+static _Thread_local int g_exec_name_valid;
+static _Thread_local int g_script_depth;
 
 void starshell_exec_name_hook(const char *guest_path) {
     if (!guest_path || guest_path[0] != '/') {
@@ -124,6 +125,7 @@ const char *starshell_exec_name_get(void) {
 }
 
 static int exec_script(const char *host_path, int argc, char *const argv[], char *const envp[]) {
+    if (g_script_depth >= 4) return -ELOOP;
     int fd = (int)syscall(SYS_openat, AT_FDCWD, host_path, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) return -errno;
     char line[256];
@@ -183,8 +185,11 @@ static int exec_script(const char *host_path, int argc, char *const argv[], char
     new_argv[new_argc] = NULL;
     /* Re-enter through execve(2) so the gate performs path virtualisation.  A
        successful exec never returns; a failure is reported like the kernel. */
+    g_script_depth++;
     syscall(SYS_execve, interp, new_argv, envp);
     int rc = -errno;
+    g_script_depth--;
+    g_exec_name_valid = 0;
     free(new_argv);
     return rc;
 }

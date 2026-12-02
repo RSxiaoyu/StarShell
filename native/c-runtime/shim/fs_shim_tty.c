@@ -274,29 +274,34 @@ static int alloc_vpty_pair(int flags, int *master_out, int *slave_out,
             break;
         }
     }
-    if (slot) {
-        slot->active = 1;
-        slot->pts_id = pts_id;
-        slot->master_fd = sv[0];
-        slot->slave_fd = sv[1];
-        struct stat mst, sst;
-        if (fstat(sv[0], &mst) == 0) {
-            slot->master_dev = mst.st_dev;
-            slot->master_ino = mst.st_ino;
-        }
-        if (fstat(sv[1], &sst) == 0) {
-            slot->slave_dev = sst.st_dev;
-            slot->slave_ino = sst.st_ino;
-        }
-        slot->term = termp ? *termp : g_glibc_termios;
-        if (winp) {
-            slot->ws = *winp;
-        } else {
-            slot->ws.ws_col = 80;
-            slot->ws.ws_row = 24;
-            slot->ws.ws_xpixel = 0;
-            slot->ws.ws_ypixel = 0;
-        }
+    if (!slot) {
+        pthread_mutex_unlock(&g_vpty_lock);
+        close(sv[0]);
+        close(sv[1]);
+        errno = ENOSPC;
+        return -1;
+    }
+    slot->active = 1;
+    slot->pts_id = pts_id;
+    slot->master_fd = sv[0];
+    slot->slave_fd = sv[1];
+    struct stat mst, sst;
+    if (fstat(sv[0], &mst) == 0) {
+        slot->master_dev = mst.st_dev;
+        slot->master_ino = mst.st_ino;
+    }
+    if (fstat(sv[1], &sst) == 0) {
+        slot->slave_dev = sst.st_dev;
+        slot->slave_ino = sst.st_ino;
+    }
+    slot->term = termp ? *termp : g_glibc_termios;
+    if (winp) {
+        slot->ws = *winp;
+    } else {
+        slot->ws.ws_col = 80;
+        slot->ws.ws_row = 24;
+        slot->ws.ws_xpixel = 0;
+        slot->ws.ws_ypixel = 0;
     }
     pthread_mutex_unlock(&g_vpty_lock);
 
@@ -728,7 +733,13 @@ int ioctl(int fd, unsigned long request, ...) {
     va_end(ap);
     int handled = 0;
     long rc = starshell_tty_ioctl_hook(fd, request, arg, &handled);
-    if (handled) return (int)rc;
+    if (handled) {
+        if (rc < 0) {
+            errno = (int)(-rc);
+            return -1;
+        }
+        return (int)rc;
+    }
     static shim_real_ioctl_fn real;
     if (!real) real = (shim_real_ioctl_fn)dlsym(RTLD_NEXT, "ioctl");
     if (!real) { errno = EIO; return -1; }

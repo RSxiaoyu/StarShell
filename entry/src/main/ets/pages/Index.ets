@@ -531,10 +531,6 @@ struct Index {
       const code = seq.toUpperCase().charCodeAt(0);
       if (code >= 64 && code <= 95) {
         this.ctrlActive = false;
-        if (code === 67) {
-          this.sendSignal(2);
-          return;
-        }
         this.termWrite(String.fromCharCode(code - 64));
         return;
       }

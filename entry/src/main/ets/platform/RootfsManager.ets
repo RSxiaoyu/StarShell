@@ -139,20 +139,20 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
       }
       await fileIo.rename(tmpDest, dest);
     };
-    await installRaw('ssl/cacert.pem', `${sysroot}/etc/ssl/certs/ca-certificates.crt`, true);
+    await installRaw('ssl/cacert.pem', `${sysroot}/etc/ssl/certs/ca-certificates.crt`, refreshGlibc);
     try {
-      await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);
-      await installRaw('scripts/e2e_journey.sh', `${sysroot}/usr/local/bin/e2e_journey.sh`, true);
-      await installRaw('scripts/vt_visual_check.sh', `${sysroot}/usr/local/bin/vt_visual_check.sh`, true);
+      await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, refreshGlibc);
+      await installRaw('scripts/e2e_journey.sh', `${sysroot}/usr/local/bin/e2e_journey.sh`, refreshGlibc);
+      await installRaw('scripts/vt_visual_check.sh', `${sysroot}/usr/local/bin/vt_visual_check.sh`, refreshGlibc);
     } catch (_err) {
       hilog.info(DOMAIN, TAG, 'debug scripts absent from rawfile');
     }
     // Static svc-gate regression assets (explicitly enabled debug builds only).
     if (ENABLE_STATIC_SELFTEST) {
       try {
-        await installRaw('tests/static-gate/starcheck.sh', `${sysroot}/usr/local/bin/starcheck.sh`, true);
-        await installRaw('tests/static-gate/staticgate-go', `${sysroot}/usr/local/bin/staticgate-go`, true);
-        await installRaw('tests/static-gate/staticgate-asm', `${sysroot}/usr/local/bin/staticgate-asm`, true);
+        await installRaw('tests/static-gate/starcheck.sh', `${sysroot}/usr/local/bin/starcheck.sh`, refreshGlibc);
+        await installRaw('tests/static-gate/staticgate-go', `${sysroot}/usr/local/bin/staticgate-go`, refreshGlibc);
+        await installRaw('tests/static-gate/staticgate-asm', `${sysroot}/usr/local/bin/staticgate-asm`, refreshGlibc);
       } catch (_err) {
         hilog.info(DOMAIN, TAG, 'static-gate assets absent from rawfile');
       }
@@ -160,14 +160,14 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
     if (isX86(abi)) {
       // The emulator runs the stock Ubuntu glibc; only the libc-level fs shim
       // is needed (path relocation + sidecars), not a patched libc.
-      await installRaw('glibc-x86_64/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, true);
+      await installRaw('glibc-x86_64/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, refreshGlibc);
     }
     if (!isX86(abi)) {
-      await installRaw('glibc/ld-linux-aarch64.so.1', `${glibcDir}/ld-linux-aarch64.so.1`, true);
-      await installRaw('glibc/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, true);
+      await installRaw('glibc/ld-linux-aarch64.so.1', `${glibcDir}/ld-linux-aarch64.so.1`, refreshGlibc);
+      await installRaw('glibc/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, refreshGlibc);
       for (const lib of ['libc.so.6', 'libm.so.6', 'libresolv.so.2', 'libpthread.so.0', 'libdl.so.2',
         'librt.so.1', 'libnss_dns.so.2', 'libnss_files.so.2']) {
-        await installRaw(`glibc/${lib}`, `${glibcDir}/${lib}`, refreshGlibc || lib === 'libc.so.6');
+        await installRaw(`glibc/${lib}`, `${glibcDir}/${lib}`, refreshGlibc);
       }
     }
     if (refreshGlibc) {

@@ -112,6 +112,7 @@ struct sg_vma {
 
 static struct sg_vma *g_vmas;
 static volatile int g_vma_lock;
+static volatile int g_mprotect_rewrite_lock;
 static int g_full_svc_rewrite = -1;
 static int g_gate_trace = -1;
 
@@ -244,34 +245,50 @@ static long sg_full_mprotect(void *addr, size_t len, int prot) {
     uintptr_t start = (uintptr_t)addr & ~4095UL;
     uintptr_t end = ((uintptr_t)addr + len + 4095UL) & ~4095UL;
 
-    struct { uintptr_t lo; uintptr_t hi; } todo[64];
-    int ntodo = 0;
+    sg_spin_lock(&g_mprotect_rewrite_lock);
+    for (;;) {
+        struct { uintptr_t lo; uintptr_t hi; } todo[64];
+        int ntodo = 0;
+        int more = 0;
 
-    sg_spin_lock(&g_vma_lock);
-    if (g_vmas) {
-        for (int i = 0; i < SG_MAX_VMAS && ntodo < 64; i++) {
-            if (g_vmas[i].start == 0) continue;
-            if ((g_vmas[i].flags & (SG_VMA_FILE | SG_VMA_REWRITTEN)) != SG_VMA_FILE) continue;
-            uintptr_t lo = g_vmas[i].start > start ? g_vmas[i].start : start;
-            uintptr_t hi = g_vmas[i].end < end ? g_vmas[i].end : end;
-            if (lo < hi) {
-                todo[ntodo].lo = lo;
-                todo[ntodo].hi = hi;
-                ntodo++;
+        sg_spin_lock(&g_vma_lock);
+        if (g_vmas) {
+            for (int i = 0; i < SG_MAX_VMAS; i++) {
+                if (g_vmas[i].start == 0) continue;
+                if ((g_vmas[i].flags & (SG_VMA_FILE | SG_VMA_REWRITTEN)) != SG_VMA_FILE) continue;
+                uintptr_t lo = g_vmas[i].start > start ? g_vmas[i].start : start;
+                uintptr_t hi = g_vmas[i].end < end ? g_vmas[i].end : end;
+                if (lo < hi) {
+                    if (ntodo == 64) {
+                        more = 1;
+                        break;
+                    }
+                    todo[ntodo].lo = lo;
+                    todo[ntodo].hi = hi;
+                    ntodo++;
+                }
             }
         }
-    }
-    sg_spin_unlock(&g_vma_lock);
+        sg_spin_unlock(&g_vma_lock);
 
-    for (int t = 0; t < ntodo; t++) {
-        uintptr_t lo = todo[t].lo;
-        uintptr_t hi = todo[t].hi;
-        long wrc = RAW_SVC3(__NR_mprotect, (long)lo, (long)(hi - lo), PROT_READ | PROT_WRITE);
-        if (wrc != 0) return wrc;
-        int rrc = starshell_rewrite_range(lo, hi);
-        if (rrc < 0) return rrc;
-        vma_record(lo, hi, SG_VMA_FILE | SG_VMA_REWRITTEN);
+        for (int t = 0; t < ntodo; t++) {
+            uintptr_t lo = todo[t].lo;
+            uintptr_t hi = todo[t].hi;
+            long wrc = RAW_SVC3(__NR_mprotect, (long)lo, (long)(hi - lo), PROT_READ | PROT_WRITE);
+            if (wrc != 0) {
+                sg_spin_unlock(&g_mprotect_rewrite_lock);
+                return wrc;
+            }
+            int rrc = starshell_rewrite_range(lo, hi);
+            if (rrc < 0) {
+                sg_spin_unlock(&g_mprotect_rewrite_lock);
+                return rrc;
+            }
+            vma_record(lo, hi, SG_VMA_FILE | SG_VMA_REWRITTEN);
+        }
+        if (!more) break;
     }
+    sg_spin_unlock(&g_mprotect_rewrite_lock);
 
     RAW_SVC5(__NR_prctl, SG_PRCTL_JIT, 0, 0, 0, 0);
     long mrc = RAW_SVC3(__NR_mprotect, (long)addr, (long)len, clean_prot);
@@ -344,7 +361,7 @@ static unsigned long sg_parse_u64(const char *s, const char **end_out) {
     return v;
 }
 
-static void sg_tty_fds_init(void) {
+static void sg_tty_fds_init_locked(void) {
     if (g_tty_inited) return;
     g_tty_inited = 1;
     const char *env = sg_find_env("STARSHELL_TTY_INODE=", 20);
@@ -369,25 +386,42 @@ static void sg_tty_fds_init(void) {
 }
 
 static int sg_is_stdio_fd(int fd) {
-    sg_tty_fds_init();
     if (fd < 0) return 0;
-    if (fd < SG_MAX_TTY_FDS && g_tty_fds[fd]) return 1;
-    if (!g_has_tty_inode) return 0;
+    sg_spin_lock(&g_vpty_lock);
+    sg_tty_fds_init_locked();
+    if (fd < SG_MAX_TTY_FDS && g_tty_fds[fd]) {
+        sg_spin_unlock(&g_vpty_lock);
+        return 1;
+    }
+    int has_inode = g_has_tty_inode;
+    uint64_t tdev = g_tty_dev;
+    uint64_t tino = g_tty_ino;
+    sg_spin_unlock(&g_vpty_lock);
+    if (!has_inode) return 0;
     struct stat st;
     if (RAW_SVC2(__NR_fstat, fd, (long)&st) == 0 &&
-        st.st_dev == g_tty_dev && st.st_ino == g_tty_ino) {
-        if (fd < SG_MAX_TTY_FDS) g_tty_fds[fd] = 1;
+        st.st_dev == tdev && st.st_ino == tino) {
+        if (fd < SG_MAX_TTY_FDS) {
+            sg_spin_lock(&g_vpty_lock);
+            g_tty_fds[fd] = 1;
+            sg_spin_unlock(&g_vpty_lock);
+        }
         return 1;
     }
     return 0;
 }
 
 static int sg_pts_id_for_fd(int fd) {
-    if (fd >= 0 && fd < SG_MAX_TTY_FDS && g_tty_fds[fd]) {
-        return g_tty_pts_id[fd];
+    if (fd < 0) return 0;
+    sg_spin_lock(&g_vpty_lock);
+    if (fd < SG_MAX_TTY_FDS && g_tty_fds[fd]) {
+        int cached = g_tty_pts_id[fd];
+        sg_spin_unlock(&g_vpty_lock);
+        return cached;
     }
+    sg_spin_unlock(&g_vpty_lock);
     struct stat st;
-    if (fd < 0 || RAW_SVC2(__NR_fstat, fd, (long)&st) != 0) return 0;
+    if (RAW_SVC2(__NR_fstat, fd, (long)&st) != 0) return 0;
     int pid = 0;
     sg_spin_lock(&g_vpty_lock);
     for (int i = 0; i < SG_MAX_VPTY; i++) {
@@ -398,11 +432,11 @@ static int sg_pts_id_for_fd(int fd) {
             break;
         }
     }
-    sg_spin_unlock(&g_vpty_lock);
     if (pid > 0 && fd < SG_MAX_TTY_FDS) {
         g_tty_fds[fd] = 1;
         g_tty_pts_id[fd] = pid;
     }
+    sg_spin_unlock(&g_vpty_lock);
     return pid;
 }
 
@@ -441,8 +475,10 @@ static long sg_open_dev_tty_fd(void) {
         if (sg_is_stdio_fd(cand)) {
             long fd = RAW_SVC3(__NR_fcntl, cand, F_DUPFD_CLOEXEC, 0);
             if (fd >= 0 && fd < SG_MAX_TTY_FDS) {
+                sg_spin_lock(&g_vpty_lock);
                 g_tty_fds[fd] = 1;
                 g_tty_pts_id[fd] = g_tty_pts_id[cand];
+                sg_spin_unlock(&g_vpty_lock);
             }
             return fd;
         }
@@ -526,8 +562,10 @@ static long sg_tty_open_hook(const char *guest_path, int flags, mode_t mode, int
         int cmd = (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD;
         long nfd = RAW_SVC3(__NR_fcntl, src, cmd, 0);
         if (nfd >= 0 && nfd < SG_MAX_TTY_FDS) {
+            sg_spin_lock(&g_vpty_lock);
             g_tty_fds[nfd] = 1;
             g_tty_pts_id[nfd] = (int)pts_id;
+            sg_spin_unlock(&g_vpty_lock);
         }
         return nfd;
     }
@@ -635,14 +673,10 @@ static long sg_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
         *handled = 1;
         struct starshell_k_termios *kp = (struct starshell_k_termios *)arg;
         struct termios tmp;
-        if (pid > 0) {
-            sg_spin_lock(&g_vpty_lock);
-            struct sg_vpty_slot *slot = sg_vpty_find_locked(pid);
-            tmp = slot ? slot->term : g_sg_termios;
-            sg_spin_unlock(&g_vpty_lock);
-        } else {
-            tmp = g_sg_termios;
-        }
+        sg_spin_lock(&g_vpty_lock);
+        struct sg_vpty_slot *slot = (pid > 0) ? sg_vpty_find_locked(pid) : NULL;
+        tmp = slot ? slot->term : g_sg_termios;
+        sg_spin_unlock(&g_vpty_lock);
         sg_termios_to_k(&tmp, kp);
         return 0;
     }
@@ -658,8 +692,10 @@ static long sg_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
             if (slot) slot->term = tmp;
             sg_spin_unlock(&g_vpty_lock);
         } else {
+            sg_spin_lock(&g_vpty_lock);
             g_sg_termios = tmp;
-            sg_sync_tty_flags(&g_sg_termios);
+            sg_spin_unlock(&g_vpty_lock);
+            sg_sync_tty_flags(&tmp);
         }
         return 0;
     }
@@ -667,11 +703,11 @@ static long sg_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
 }
 
 static void sg_tty_close_hook(int fd) {
+    sg_spin_lock(&g_vpty_lock);
     if (fd >= 0 && fd < SG_MAX_TTY_FDS) {
         g_tty_fds[fd] = 0;
         g_tty_pts_id[fd] = 0;
     }
-    sg_spin_lock(&g_vpty_lock);
     for (int i = 0; i < SG_MAX_VPTY; i++) {
         if (!g_vpty[i].active) continue;
         if (g_vpty[i].master_fd == fd) g_vpty[i].master_fd = -1;
