@@ -105,14 +105,6 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
     const sysroot = `${filesDir}/sysroot`;
     const glibcDir = `${filesDir}/glibc-ohos`;
     const localeDir = `${sysroot}/usr/lib/locale/C.utf8`;
-    for (const dir of [`${filesDir}/tmp`, glibcDir, sysroot, `${sysroot}/root`, `${sysroot}/usr`,
-      `${sysroot}/usr/local`, `${sysroot}/usr/local/bin`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`,
-      localeDir, `${sysroot}/tmp`, `${sysroot}/var/tmp`, `${sysroot}/usr/sbin`, `${sysroot}/etc`,
-      `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
-      if (!(await fileIo.access(dir))) {
-        await fileIo.mkdir(dir, true);
-      }
-    }
     const rm = ctx.resourceManager;
     let expectedHash = '';
     try {
@@ -133,6 +125,22 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
         }
       } catch (_err) {
         refreshGlibc = true;
+      }
+    }
+    if (!refreshGlibc &&
+      (await exists(`${sysroot}/etc/ssl/certs/ca-certificates.crt`)) &&
+      (await exists(`${sysroot}/usr/local/bin/systemctl`)) &&
+      (await exists(`${sysroot}/usr/sbin/policy-rc.d`)) &&
+      (await exists(`${glibcDir}/libfs_shim_glibc.so`)) &&
+      (await exists(`${localeDir}/LC_CTYPE`))) {
+      return;
+    }
+    for (const dir of [`${filesDir}/tmp`, glibcDir, sysroot, `${sysroot}/root`, `${sysroot}/usr`,
+      `${sysroot}/usr/local`, `${sysroot}/usr/local/bin`, `${sysroot}/usr/lib`, `${sysroot}/usr/lib/locale`,
+      localeDir, `${sysroot}/tmp`, `${sysroot}/var/tmp`, `${sysroot}/usr/sbin`, `${sysroot}/etc`,
+      `${sysroot}/etc/ssl`, `${sysroot}/etc/ssl/certs`]) {
+      if (!(await fileIo.access(dir))) {
+        await fileIo.mkdir(dir, true);
       }
     }
     const installRaw = async (rawPath: string, dest: string, force: boolean = false): Promise<void> => {

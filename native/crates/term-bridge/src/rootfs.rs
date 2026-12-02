@@ -447,7 +447,8 @@ fn extract_rootfs(archive_path: &Path, dest: &Path) -> std::io::Result<String> {
 
     std::fs::create_dir_all(dest)?;
     let file = std::fs::File::open(archive_path)?;
-    let decoder = flate2::read::GzDecoder::new(file);
+    let reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    let decoder = flate2::read::GzDecoder::new(reader);
     let mut archive = tar::Archive::new(decoder);
     let mut files = 0u64;
     let mut dirs = 0u64;
