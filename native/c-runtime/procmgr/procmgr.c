@@ -224,6 +224,15 @@ static void session_child_exec(const struct starshell_child_launch *launch) {
 /* Global QEMU mode: no jit/prctl-rwx available (or forced for testing).
    Cached because the capability probe forks and runs a child. */
 int starshell_qemu_global_mode(void) {
+    const char *files_dir = starshell_files_dir();
+    if (files_dir && *files_dir) {
+        char flag_path[PATH_MAX];
+        if (snprintf(flag_path, sizeof(flag_path),
+                     "%s/sysroot/tmp/.force-qemu", files_dir) < (int)sizeof(flag_path) &&
+            access(flag_path, F_OK) == 0) {
+            return 1;
+        }
+    }
     static int mode = -1;
     if (mode >= 0) {
         return mode;
