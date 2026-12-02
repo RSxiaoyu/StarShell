@@ -1057,10 +1057,7 @@ static void tty_read_state(starshell_session_t *sess, struct starshell_tty_state
     starshell_tty_defaults(st);
     if (!sess) return;
     if (sess->pty_shm) {
-        st->flags = __atomic_load_n(&sess->pty_shm->tty_flags, __ATOMIC_RELAXED);
-        for (size_t i = 0; i < sizeof(st->cc); i++) {
-            st->cc[i] = __atomic_load_n(&sess->pty_shm->cc[i], __ATOMIC_RELAXED);
-        }
+        vsys_pty_shm_read_tty(sess->pty_shm, st);
         return;
     }
     if (sess->tty_shm) {
@@ -1363,8 +1360,7 @@ int starshell_session_resize(starshell_session_t *sess, uint16_t cols, uint16_t 
     sess->cols = cols;
     sess->rows = rows;
     if (sess->pty_shm) {
-        __atomic_store_n(&sess->pty_shm->cols, cols, __ATOMIC_RELAXED);
-        __atomic_store_n(&sess->pty_shm->rows, rows, __ATOMIC_RELAXED);
+        vsys_pty_shm_set_dims(sess->pty_shm, cols, rows);
     } else if (sess->ws_shm) {
         __atomic_store_n(&sess->ws_shm[0], cols, __ATOMIC_RELAXED);
         __atomic_store_n(&sess->ws_shm[1], rows, __ATOMIC_RELAXED);

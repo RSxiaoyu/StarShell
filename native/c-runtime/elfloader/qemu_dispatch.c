@@ -94,8 +94,7 @@ static volatile struct starshell_pty_shm *qemu_get_pty_shm(void)
             if (p != MAP_FAILED) {
                 volatile struct starshell_pty_shm *shm =
                     (volatile struct starshell_pty_shm *)p;
-                if (shm->magic == STARSHELL_PTY_SHM_MAGIC &&
-                    shm->version == STARSHELL_PTY_SHM_VERSION) {
+                if (vsys_pty_shm_is_valid(shm)) {
                     s_shm = shm;
                 } else {
                     munmap(p, STARSHELL_PTY_SHM_SIZE);
@@ -115,10 +114,7 @@ static void starshell_tty_state_load(struct starshell_tty_state *st)
     starshell_tty_defaults(st);
     volatile struct starshell_pty_shm *shm = qemu_get_pty_shm();
     if (shm) {
-        st->flags = __atomic_load_n(&shm->tty_flags, __ATOMIC_RELAXED);
-        for (size_t i = 0; i < 6; i++) {
-            st->cc[i] = __atomic_load_n(&shm->cc[i], __ATOMIC_RELAXED);
-        }
+        vsys_pty_shm_read_tty(shm, st);
         return;
     }
     path = getenv("STARSHELL_TTY_FILE");
@@ -137,10 +133,7 @@ static void starshell_tty_state_store(const struct starshell_tty_state *st)
 {
     volatile struct starshell_pty_shm *shm = qemu_get_pty_shm();
     if (shm) {
-        __atomic_store_n(&shm->tty_flags, st->flags, __ATOMIC_RELAXED);
-        for (size_t i = 0; i < 6; i++) {
-            __atomic_store_n(&shm->cc[i], st->cc[i], __ATOMIC_RELAXED);
-        }
+        vsys_pty_shm_write_tty(shm, st->flags, st->cc);
         return;
     }
     const char *path = getenv("STARSHELL_TTY_FILE");
@@ -219,8 +212,7 @@ static int starshell_tty_ioctl(int fd, unsigned long request, void *arg)
         volatile struct starshell_pty_shm *shm = qemu_get_pty_shm();
         memset(ws, 0, sizeof(*ws));
         if (shm) {
-            ws->ws_col = __atomic_load_n(&shm->cols, __ATOMIC_RELAXED);
-            ws->ws_row = __atomic_load_n(&shm->rows, __ATOMIC_RELAXED);
+            vsys_pty_shm_get_dims(shm, &ws->ws_col, &ws->ws_row);
             return 0;
         }
         const char *path = getenv("STARSHELL_WINSIZE_FILE");
@@ -243,8 +235,7 @@ static int starshell_tty_ioctl(int fd, unsigned long request, void *arg)
         const struct starshell_tty_winsize *ws = arg;
         volatile struct starshell_pty_shm *shm = qemu_get_pty_shm();
         if (shm) {
-            __atomic_store_n(&shm->cols, ws->ws_col, __ATOMIC_RELAXED);
-            __atomic_store_n(&shm->rows, ws->ws_row, __ATOMIC_RELAXED);
+            vsys_pty_shm_set_dims(shm, ws->ws_col, ws->ws_row);
         }
         return 0;
     }

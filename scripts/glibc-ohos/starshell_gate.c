@@ -1941,6 +1941,7 @@ sg_fake_link_spin_lock (void)
 {
   while (__atomic_exchange_n (&sg_fake_link_lock, 1, __ATOMIC_ACQUIRE) != 0)
     {
+      (void)RAW_SVC0 (__NR_sched_yield);
     }
 }
 
@@ -1984,24 +1985,38 @@ sg_fake_link_fix (struct stat *st)
 {
   if (!st || st->st_nlink >= 2)
     return;
-  sg_fake_link_spin_lock ();
   for (unsigned i = 0; i < SG_MAX_FAKE_LINKS; i++)
     {
-      if (sg_fake_links[i].dev == 0 && sg_fake_links[i].ino == 0)
-        continue;
-      if (sg_fake_links[i].dev != st->st_dev || sg_fake_links[i].ino != st->st_ino)
-        continue;
-      if (!sg_link_dst_exists (sg_fake_links[i].dst))
+      char dst_copy[PATH_MAX];
+      dev_t dev;
+      ino_t ino;
+      sg_fake_link_spin_lock ();
+      dev = sg_fake_links[i].dev;
+      ino = sg_fake_links[i].ino;
+      if ((dev == 0 && ino == 0) || dev != st->st_dev || ino != st->st_ino ||
+          sg_fake_links[i].dst[0] == '\0')
+        {
+          sg_fake_link_spin_unlock ();
+          continue;
+        }
+      sg_copy_str (dst_copy, sizeof (dst_copy), sg_fake_links[i].dst);
+      sg_fake_link_spin_unlock ();
+
+      if (sg_link_dst_exists (dst_copy))
+        {
+          st->st_nlink = 2;
+          return;
+        }
+      sg_fake_link_spin_lock ();
+      if (sg_fake_links[i].dev == dev && sg_fake_links[i].ino == ino &&
+          sg_strcmp (sg_fake_links[i].dst, dst_copy) == 0)
         {
           sg_fake_links[i].dev = 0;
           sg_fake_links[i].ino = 0;
-          continue;
+          sg_fake_links[i].dst[0] = '\0';
         }
-      st->st_nlink = 2;
       sg_fake_link_spin_unlock ();
-      return;
     }
-  sg_fake_link_spin_unlock ();
 }
 
 /* The app is an unprivileged HarmonyOS process: no CAP_AUDIT_WRITE and no
@@ -2028,23 +2043,34 @@ sg_virtual_audit_socket (int type)
 static int
 sg_fake_link_ino (dev_t dev, uint64_t ino)
 {
-  sg_fake_link_spin_lock ();
   for (unsigned i = 0; i < SG_MAX_FAKE_LINKS; i++)
     {
+      char dst_copy[PATH_MAX];
+      sg_fake_link_spin_lock ();
       if (sg_fake_links[i].dev != dev ||
           sg_fake_links[i].ino != (ino_t)ino ||
           sg_fake_links[i].dst[0] == '\0')
-        continue;
-      if (!sg_link_dst_exists (sg_fake_links[i].dst))
+        {
+          sg_fake_link_spin_unlock ();
+          continue;
+        }
+      sg_copy_str (dst_copy, sizeof (dst_copy), sg_fake_links[i].dst);
+      sg_fake_link_spin_unlock ();
+
+      if (sg_link_dst_exists (dst_copy))
+        return 1;
+
+      sg_fake_link_spin_lock ();
+      if (sg_fake_links[i].dev == dev &&
+          sg_fake_links[i].ino == (ino_t)ino &&
+          sg_strcmp (sg_fake_links[i].dst, dst_copy) == 0)
         {
           sg_fake_links[i].dev = 0;
           sg_fake_links[i].ino = 0;
-          continue;
+          sg_fake_links[i].dst[0] = '\0';
         }
       sg_fake_link_spin_unlock ();
-      return 1;
     }
-  sg_fake_link_spin_unlock ();
   return 0;
 }
 

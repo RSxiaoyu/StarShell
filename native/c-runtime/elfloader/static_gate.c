@@ -304,8 +304,10 @@ static long sg_full_munmap(void *addr, size_t len) {
     if (rc == 0 && len > 0) {
         uintptr_t start = (uintptr_t)addr & ~4095UL;
         uintptr_t end = ((uintptr_t)addr + len + 4095UL) & ~4095UL;
+        sg_spin_lock(&g_mprotect_rewrite_lock);
         vma_unmap(start, end);
         starshell_rewrite_on_munmap(start, end);
+        sg_spin_unlock(&g_mprotect_rewrite_lock);
     }
     return rc;
 }
@@ -466,8 +468,7 @@ static volatile struct starshell_pty_shm *sg_get_pty_shm(void) {
                 if (!ss_sys_err(m)) {
                     volatile struct starshell_pty_shm *p =
                         (volatile struct starshell_pty_shm *)m;
-                    if (p->magic == STARSHELL_PTY_SHM_MAGIC &&
-                        p->version == STARSHELL_PTY_SHM_VERSION) {
+                    if (vsys_pty_shm_is_valid(p)) {
                         g_pty_shm = p;
                     } else {
                         RAW_SVC2(__NR_munmap, m, STARSHELL_PTY_SHM_SIZE);
@@ -497,10 +498,7 @@ static void sg_sync_tty_flags(const struct termios *t) {
     st.cc[5] = (uint8_t)t->c_cc[VKILL];
     volatile struct starshell_pty_shm *shm = sg_get_pty_shm();
     if (shm) {
-        __atomic_store_n(&shm->tty_flags, st.flags, __ATOMIC_RELAXED);
-        for (size_t i = 0; i < 6; i++) {
-            __atomic_store_n(&shm->cc[i], st.cc[i], __ATOMIC_RELAXED);
-        }
+        vsys_pty_shm_write_tty(shm, st.flags, st.cc);
         return;
     }
     const char *tty_file = sg_find_env("STARSHELL_TTY_FILE=", 19);
@@ -634,8 +632,7 @@ static long sg_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
         uint16_t dims[2] = {0, 0};
         volatile struct starshell_pty_shm *shm = sg_get_pty_shm();
         if (shm) {
-            dims[0] = __atomic_load_n(&shm->cols, __ATOMIC_RELAXED);
-            dims[1] = __atomic_load_n(&shm->rows, __ATOMIC_RELAXED);
+            vsys_pty_shm_get_dims(shm, &dims[0], &dims[1]);
         } else {
             const char *ws_file = sg_find_env("STARSHELL_WINSIZE_FILE=", 23);
             if (ws_file && *ws_file) {
@@ -813,18 +810,32 @@ __attribute__((visibility("hidden"))) void *starshell_static_gate_pool_base;
 
 static void *g_gate_pool_mem;
 static int g_gate_ready;
+static volatile int g_gate_init_lock;
 
 static long starshell_static_execve_hook(const char *path, char *const argv[],
                                          char *const envp[]);
 
 int starshell_static_gate_init(void) {
-    if (g_gate_ready) return 0;
-    if (g_hooks_set) return 0;
-    if ((ss_getauxval(AT_HWCAP) & HWCAP_ATOMICS) == 0) return -ENOSYS;
+    if (__atomic_load_n(&g_gate_ready, __ATOMIC_ACQUIRE)) return 0;
+    while (__atomic_exchange_n(&g_gate_init_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+        RAW_SVC0(__NR_sched_yield);
+    }
+    if (__atomic_load_n(&g_gate_ready, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&g_hooks_set, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_gate_init_lock, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if ((ss_getauxval(AT_HWCAP) & HWCAP_ATOMICS) == 0) {
+        __atomic_store_n(&g_gate_init_lock, 0, __ATOMIC_RELEASE);
+        return -ENOSYS;
+    }
     size_t total = (size_t)SG_GATE_POOL_COUNT * (size_t)SG_GATE_STACK_SIZE;
     long mem = RAW_SVC6(__NR_mmap, 0, (long)total, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (ss_sys_err(mem)) return (int)mem;
+    if (ss_sys_err(mem)) {
+        __atomic_store_n(&g_gate_init_lock, 0, __ATOMIC_RELEASE);
+        return (int)mem;
+    }
     ss_memset(starshell_static_gate_bitmap, 0xff, sizeof(starshell_static_gate_bitmap));
     starshell_static_gate_pool_base = (void *)mem;
     g_gate_pool_mem = (void *)mem;
@@ -833,7 +844,8 @@ int starshell_static_gate_init(void) {
     g_hooks.ioctl_hook = sg_tty_ioctl_hook;
     g_hooks.close_hook = sg_tty_close_hook;
     __atomic_store_n(&g_hooks_set, 1, __ATOMIC_RELEASE);
-    g_gate_ready = 1;
+    __atomic_store_n(&g_gate_ready, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gate_init_lock, 0, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -843,6 +855,12 @@ void starshell_static_gate_set_env(char *const envp[]) {
     g_glibc_dir_len = 0;
     g_self_exe[0] = '\0';
     g_fake_root = -1;
+    __atomic_store_n(&g_vuid_inited, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bind_mount_count, -1, __ATOMIC_RELEASE);
+    sg_spin_lock(&g_vpty_lock);
+    g_tty_inited = 0;
+    ss_memset(g_tty_fds, 0, sizeof(g_tty_fds));
+    sg_spin_unlock(&g_vpty_lock);
     g_full_svc_rewrite = -1;
     g_gate_trace = -1;
     {

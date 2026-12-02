@@ -94,8 +94,7 @@ static volatile struct starshell_pty_shm *shim_get_pty_shm(void) {
                 if (p != MAP_FAILED) {
                     volatile struct starshell_pty_shm *shm =
                         (volatile struct starshell_pty_shm *)p;
-                    if (shm->magic == STARSHELL_PTY_SHM_MAGIC &&
-                        shm->version == STARSHELL_PTY_SHM_VERSION) {
+                    if (vsys_pty_shm_is_valid(shm)) {
                         s_shm = shm;
                     } else {
                         munmap(p, STARSHELL_PTY_SHM_SIZE);
@@ -125,10 +124,7 @@ static void sync_tty_flags(const struct termios *t) {
     st.cc[5] = (uint8_t)t->c_cc[VKILL];
     volatile struct starshell_pty_shm *shm = shim_get_pty_shm();
     if (shm) {
-        __atomic_store_n(&shm->tty_flags, st.flags, __ATOMIC_RELAXED);
-        for (size_t i = 0; i < 6; i++) {
-            __atomic_store_n(&shm->cc[i], st.cc[i], __ATOMIC_RELAXED);
-        }
+        vsys_pty_shm_write_tty(shm, st.flags, st.cc);
         return;
     }
     const char *tty_file = getenv("STARSHELL_TTY_FILE");
@@ -158,8 +154,10 @@ static void tty_fds_init(void) {
 static void mark_tty_fd_with_pts(int fd, int on, int pts_id) {
     tty_fds_init();
     if (fd >= 0 && fd < SHIM_MAX_TTY_FDS) {
+        pthread_mutex_lock(&g_vpty_lock);
         g_tty_fds[fd] = on ? 1 : 0;
         g_tty_pts_id[fd] = on ? pts_id : 0;
+        pthread_mutex_unlock(&g_vpty_lock);
     }
 }
 
@@ -225,7 +223,12 @@ static int is_anon_unix_socketpair(int fd) {
 static int is_stdio_fd(int fd) {
     tty_fds_init();
     if (fd < 0) return 0;
-    if (fd < SHIM_MAX_TTY_FDS && g_tty_fds[fd]) return 1;
+    if (fd < SHIM_MAX_TTY_FDS) {
+        pthread_mutex_lock(&g_vpty_lock);
+        int marked = g_tty_fds[fd];
+        pthread_mutex_unlock(&g_vpty_lock);
+        if (marked) return 1;
+    }
     if (vpty_pts_by_inode(fd) > 0) return 1;
     struct stat st;
     if (fstat(fd, &st) != 0) return 0;
@@ -236,18 +239,36 @@ static int is_stdio_fd(int fd) {
     return 0;
 }
 
+static int shim_tty_event_fd(void);
+
 int starshell_open_dev_tty_fd(void) {
+    tty_fds_init();
+    int ev_fd = shim_tty_event_fd();
     int src = -1;
-    if (is_anon_unix_socketpair(STDERR_FILENO)) {
+    if (g_has_tty_inode) {
+        for (int i = 0; i < SHIM_MAX_TTY_FDS; i++) {
+            if (i == ev_fd) continue;
+            struct stat st;
+            if (fstat(i, &st) == 0 && S_ISSOCK(st.st_mode) &&
+                st.st_dev == g_tty_dev && st.st_ino == g_tty_ino) {
+                src = i;
+                break;
+            }
+        }
+    }
+    if (src < 0 && ev_fd != STDERR_FILENO && is_anon_unix_socketpair(STDERR_FILENO)) {
         src = STDERR_FILENO;
-    } else {
+    } else if (src < 0) {
         for (int i = 3; i < SHIM_MAX_TTY_FDS; i++) {
+            if (i == ev_fd) continue;
             if (is_anon_unix_socketpair(i)) {
                 src = i;
                 break;
             }
         }
-        if (src < 0 && is_stdio_fd(STDERR_FILENO)) src = STDERR_FILENO;
+        if (src < 0 && ev_fd != STDERR_FILENO && is_stdio_fd(STDERR_FILENO)) {
+            src = STDERR_FILENO;
+        }
     }
     if (src < 0) src = STDERR_FILENO;
     int fd = (int)syscall(SYS_fcntl, src, F_DUPFD_CLOEXEC, 0);
@@ -516,7 +537,9 @@ int tcgetattr(int fd, struct termios *termios_p) {
         pthread_mutex_unlock(&g_vpty_lock);
         return 0;
     }
+    pthread_mutex_lock(&g_vpty_lock);
     *termios_p = g_glibc_termios;
+    pthread_mutex_unlock(&g_vpty_lock);
     return 0;
 }
 
@@ -533,8 +556,11 @@ int tcsetattr(int fd, int optional_actions, const struct termios *termios_p) {
         pthread_mutex_unlock(&g_vpty_lock);
         return 0;
     }
+    pthread_mutex_lock(&g_vpty_lock);
     g_glibc_termios = *termios_p;
-    sync_tty_flags(&g_glibc_termios);
+    struct termios copy = g_glibc_termios;
+    pthread_mutex_unlock(&g_vpty_lock);
+    sync_tty_flags(&copy);
     return 0;
 }
 
@@ -600,8 +626,7 @@ long starshell_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
         uint16_t dims[2] = {0, 0};
         volatile struct starshell_pty_shm *shm = shim_get_pty_shm();
         if (shm) {
-            dims[0] = __atomic_load_n(&shm->cols, __ATOMIC_RELAXED);
-            dims[1] = __atomic_load_n(&shm->rows, __ATOMIC_RELAXED);
+            vsys_pty_shm_get_dims(shm, &dims[0], &dims[1]);
         } else {
             const char *ws_file = getenv("STARSHELL_WINSIZE_FILE");
             if (ws_file && *ws_file) {
@@ -684,11 +709,19 @@ static shim_real_read_fn shim_real_read(void) {
 
 static int shim_tty_event_fd(void) {
     static int cached = -2;
-    if (cached == -2) {
+    int val = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (val == -2) {
         const char *env = getenv("STARSHELL_TTY_EVENT_FD");
-        cached = (env && *env) ? atoi(env) : -1;
+        val = (env && *env) ? atoi(env) : -1;
+        __atomic_store_n(&cached, val, __ATOMIC_RELEASE);
     }
-    return cached;
+    return val;
+}
+
+__attribute__((constructor))
+static void shim_tty_ctor(void) {
+    tty_fds_init();
+    (void)shim_get_pty_shm();
 }
 
 __attribute__((visibility("default")))
@@ -697,7 +730,10 @@ ssize_t read(int fd, void *buf, size_t count) {
     if (!real) { errno = EIO; return -1; }
     if (count == 0 || !is_stdio_fd(fd)) return real(fd, buf, count);
     if (pts_id_for_fd(fd) > 0) return real(fd, buf, count);
-    if (!(g_glibc_termios.c_lflag & ICANON)) return real(fd, buf, count);
+    pthread_mutex_lock(&g_vpty_lock);
+    tcflag_t lflag = g_glibc_termios.c_lflag;
+    pthread_mutex_unlock(&g_vpty_lock);
+    if (!(lflag & ICANON)) return real(fd, buf, count);
     int ev = shim_tty_event_fd();
     if (ev < 0) return real(fd, buf, count);
 

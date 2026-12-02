@@ -133,11 +133,11 @@ static inline void vsys_k_to_termios(const struct starshell_k_termios *k,
 struct starshell_pty_shm {
     uint32_t magic;
     uint32_t version;
+    uint32_t tty_seq;     /* seqlock (odd = write in progress) for tty_flags + cc */
     uint32_t tty_flags;   /* STARSHELL_TTY_ICANON | ECHO | ISIG | ICRNL */
     uint8_t  cc[6];       /* VERASE, VEOF, VINTR, VQUIT, VSUSP, VKILL */
     uint8_t  _pad0[2];
-    uint16_t cols;
-    uint16_t rows;
+    uint32_t dims;        /* packed ((uint32_t)rows << 16) | (uint32_t)cols */
     uint16_t xpixel;
     uint16_t ypixel;
     uint32_t veof_seq;    /* atomic counter incremented on VEOF */
@@ -147,22 +147,77 @@ struct starshell_pty_shm {
 _Static_assert(sizeof(struct starshell_pty_shm) <= STARSHELL_PTY_SHM_SIZE,
                "SoftPTY shm control block must fit within one 4 KiB page");
 
+static inline int vsys_pty_shm_is_valid(const volatile struct starshell_pty_shm *shm) {
+    return shm &&
+           __atomic_load_n(&shm->magic, __ATOMIC_ACQUIRE) == STARSHELL_PTY_SHM_MAGIC &&
+           __atomic_load_n(&shm->version, __ATOMIC_RELAXED) == STARSHELL_PTY_SHM_VERSION;
+}
+
+static inline void vsys_pty_shm_set_dims(volatile struct starshell_pty_shm *shm,
+                                         uint16_t cols, uint16_t rows) {
+    uint32_t packed = ((uint32_t)rows << 16) | (uint32_t)cols;
+    __atomic_store_n(&shm->dims, packed, __ATOMIC_RELEASE);
+}
+
+static inline void vsys_pty_shm_get_dims(const volatile struct starshell_pty_shm *shm,
+                                         uint16_t *cols_out, uint16_t *rows_out) {
+    uint32_t packed = __atomic_load_n(&shm->dims, __ATOMIC_ACQUIRE);
+    *cols_out = (uint16_t)(packed & 0xffffu);
+    *rows_out = (uint16_t)(packed >> 16);
+}
+
+static inline void vsys_pty_shm_write_tty(volatile struct starshell_pty_shm *shm,
+                                          uint32_t flags, const uint8_t cc[6]) {
+    uint32_t seq = __atomic_load_n(&shm->tty_seq, __ATOMIC_RELAXED);
+    if (seq & 1u) seq++;
+    __atomic_store_n(&shm->tty_seq, seq + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&shm->tty_flags, flags, __ATOMIC_RELAXED);
+    for (size_t i = 0; i < 6; i++) {
+        __atomic_store_n(&shm->cc[i], cc[i], __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&shm->tty_seq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+static inline void vsys_pty_shm_read_tty(const volatile struct starshell_pty_shm *shm,
+                                         struct starshell_tty_state *st) {
+    for (int tries = 0; tries < 64; tries++) {
+        uint32_t s1 = __atomic_load_n(&shm->tty_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) continue;
+        uint32_t flags = __atomic_load_n(&shm->tty_flags, __ATOMIC_RELAXED);
+        uint8_t cc[6];
+        for (size_t i = 0; i < 6; i++) {
+            cc[i] = __atomic_load_n(&shm->cc[i], __ATOMIC_RELAXED);
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&shm->tty_seq, __ATOMIC_RELAXED);
+        if (s1 == s2) {
+            st->flags = flags;
+            for (size_t i = 0; i < 6; i++) st->cc[i] = cc[i];
+            return;
+        }
+    }
+    st->flags = __atomic_load_n(&shm->tty_flags, __ATOMIC_RELAXED);
+    for (size_t i = 0; i < 6; i++) {
+        st->cc[i] = __atomic_load_n(&shm->cc[i], __ATOMIC_RELAXED);
+    }
+}
+
 static inline void vsys_pty_shm_init(volatile struct starshell_pty_shm *shm,
                                      uint16_t cols, uint16_t rows) {
     struct starshell_tty_state def;
     starshell_tty_defaults(&def);
-    shm->magic     = STARSHELL_PTY_SHM_MAGIC;
     shm->version   = STARSHELL_PTY_SHM_VERSION;
+    shm->tty_seq   = 0;
     shm->tty_flags = def.flags;
     for (size_t i = 0; i < 6; i++) shm->cc[i] = def.cc[i];
     shm->_pad0[0]  = 0;
     shm->_pad0[1]  = 0;
-    shm->cols      = cols;
-    shm->rows      = rows;
+    shm->dims      = ((uint32_t)rows << 16) | (uint32_t)cols;
     shm->xpixel    = 0;
     shm->ypixel    = 0;
     shm->veof_seq  = 0;
     shm->fg_pgrp   = 0;
+    __atomic_store_n(&shm->magic, STARSHELL_PTY_SHM_MAGIC, __ATOMIC_RELEASE);
 }
 
 #endif /* STARSHELL_VSYS_CORE_H */
