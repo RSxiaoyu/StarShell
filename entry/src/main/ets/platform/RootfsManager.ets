@@ -108,12 +108,12 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
     const rm = ctx.resourceManager;
     let expectedHash = '';
     try {
-      const rawHash = await rm.getRawFileContent('glibc/.manifest-hash');
+      const rawHash = await rm.getRawFileContent('svc/.manifest-hash');
       expectedHash = util.TextDecoder.create('utf-8').decodeToString(rawHash).trim();
     } catch (_err) {
       expectedHash = '';
     }
-    const manifestPath = `${glibcDir}/.manifest-hash`;
+    const manifestPath = `${filesDir}/tmp/.runtime-manifest-hash`;
     let refreshGlibc = forceRefresh || expectedHash.length === 0;
     if (!refreshGlibc) {
       try {
@@ -131,7 +131,7 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
       (await exists(`${sysroot}/etc/ssl/certs/ca-certificates.crt`)) &&
       (await exists(`${sysroot}/usr/local/bin/systemctl`)) &&
       (await exists(`${sysroot}/usr/sbin/policy-rc.d`)) &&
-      (await exists(`${glibcDir}/libfs_shim_glibc.so`)) &&
+      (!isX86(abi) || (await exists(`${glibcDir}/libfs_shim_glibc.so`))) &&
       (await exists(`${localeDir}/LC_CTYPE`))) {
       return;
     }
@@ -182,14 +182,6 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
       // The emulator runs the stock Ubuntu glibc; only the libc-level fs shim
       // is needed (path relocation + sidecars), not a patched libc.
       await installRaw('glibc-x86_64/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, refreshGlibc);
-    }
-    if (!isX86(abi)) {
-      await installRaw('glibc/ld-linux-aarch64.so.1', `${glibcDir}/ld-linux-aarch64.so.1`, refreshGlibc);
-      await installRaw('glibc/libfs_shim_glibc.so', `${glibcDir}/libfs_shim_glibc.so`, refreshGlibc);
-      for (const lib of ['libc.so.6', 'libm.so.6', 'libresolv.so.2', 'libpthread.so.0', 'libdl.so.2',
-        'librt.so.1', 'libnss_dns.so.2', 'libnss_files.so.2']) {
-        await installRaw(`glibc/${lib}`, `${glibcDir}/${lib}`, refreshGlibc);
-      }
     }
     if (refreshGlibc && expectedHash.length > 0) {
       await writeText(manifestPath, `${expectedHash}:${abi}\n`);

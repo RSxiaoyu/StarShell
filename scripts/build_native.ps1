@@ -62,34 +62,33 @@ if ($SkipQemuStatic) {
 }
 
 Write-Step 'glibc guest shim (zig cc, glibc 2.39 target)'
-$glibcRawDir = if ($Arch -eq 'arm64-v8a') {
-    Join-Path $root 'entry\src\main\resources\rawfile\glibc'
+if ($Arch -eq 'arm64-v8a') {
+    Write-Host '    arm64-v8a uses full-svc-rewrite with native rootfs glibc (no guest shim packed)' -ForegroundColor Yellow
 } else {
-    Join-Path $root 'entry\src\main\resources\rawfile\glibc-x86_64'
+    $glibcRawDir = Join-Path $root 'entry\src\main\resources\rawfile\glibc-x86_64'
+    New-Item -ItemType Directory -Force $glibcRawDir | Out-Null
+    $glibcShim = Join-Path $glibcRawDir 'libfs_shim_glibc.so'
+    $zigArgs = @('cc', '-target', $cfg.ZigGlibc, '-shared', '-fPIC', '-O2', '-std=gnu11',
+        '-DSTARSHELL_GLIBC_EXEC', '-Wno-pointer-bool-conversion',
+        '-fno-vectorize', '-fno-slp-vectorize', '-fno-builtin',
+        '-I', '../elfloader', '-I', '../procmgr',
+        'fs_shim.c', 'fs_shim_path.c', 'fs_shim_exec.c', 'fs_shim_tty.c',
+        '../elfloader/elfloader.c', '../elfloader/qemu_dispatch.c',
+        '../elfloader/guest_switch.S',
+        '../elfloader/static_gate.c', '../elfloader/static_gate_entry.S',
+        '../elfloader/static_rewrite.c',
+        '-o', $glibcShim)
+    Push-Location $shimDir
+    try {
+        & $zig @zigArgs
+        if ($LASTEXITCODE -ne 0) { throw 'glibc shim build failed' }
+    } finally { Pop-Location }
+    Show-Hash $glibcShim
 }
-New-Item -ItemType Directory -Force $glibcRawDir | Out-Null
-$glibcShim = Join-Path $glibcRawDir 'libfs_shim_glibc.so'
-$zigArgs = @('cc', '-target', $cfg.ZigGlibc, '-shared', '-fPIC', '-O2', '-std=gnu11',
-    '-DSTARSHELL_GLIBC_EXEC', '-Wno-pointer-bool-conversion',
-    '-fno-vectorize', '-fno-slp-vectorize', '-fno-builtin',
-    '-I', '../elfloader', '-I', '../procmgr',
-    'fs_shim.c', 'fs_shim_path.c', 'fs_shim_exec.c', 'fs_shim_tty.c',
-    '../elfloader/elfloader.c', '../elfloader/qemu_dispatch.c',
-    '../elfloader/guest_switch.S',
-    '../elfloader/static_gate.c', '../elfloader/static_gate_entry.S',
-    '../elfloader/static_rewrite.c',
-    '-o', $glibcShim)
-Push-Location $shimDir
-try {
-    & $zig @zigArgs
-    if ($LASTEXITCODE -ne 0) { throw 'glibc shim build failed' }
-} finally { Pop-Location }
-Show-Hash $glibcShim
 
 Write-Step 'rawfile runtime manifest hash'
 $rawRoot = Join-Path $root 'entry\src\main\resources\rawfile'
 $manifestTargets = @(
-    (Join-Path $rawRoot 'glibc'),
     (Join-Path $rawRoot 'glibc-x86_64'),
     (Join-Path $rawRoot 'svc')
 )
@@ -110,7 +109,7 @@ try {
 } finally {
     $sha256.Dispose()
 }
-$manifestPath = Join-Path $rawRoot 'glibc\.manifest-hash'
+$manifestPath = Join-Path $rawRoot 'svc\.manifest-hash'
 [System.IO.File]::WriteAllText($manifestPath, "$manifestHash`n", [System.Text.UTF8Encoding]::new($false))
 Show-Hash $manifestPath
 

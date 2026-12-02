@@ -58,24 +58,9 @@ pub fn rootfs_shell() -> Option<PathBuf> {
     if !bash.is_file() {
         return None;
     }
-    // arm64 needs the patched glibc + shim staged next to the sysroot. The x86_64
-    // emulator allows file-backed exec, so it runs the rootfs glibc directly.
-    let staged_abi = std::fs::read_to_string(sysroot.join(ABI_MARKER))
-        .ok()
-        .map(|value| value.trim().to_string());
-    let needs_shim = staged_abi
-        .as_deref()
-        .map(|abi| abi.starts_with("arm64"))
-        .unwrap_or(true);
-    if !needs_shim {
-        return Some(bash);
-    }
-    let shim_isolated = sysroot
-        .parent()
-        .map(|p| p.join("glibc-ohos/libfs_shim_glibc.so"))
-        .is_some_and(|p| p.is_file());
-    let shim_legacy = sysroot.join("lib/libfs_shim_glibc.so").is_file();
-    (shim_isolated || shim_legacy).then_some(bash)
+    // arm64 uses full-svc-rewrite directly against the rootfs glibc; x86_64
+    // emulator allows file-backed exec directly.
+    Some(bash)
 }
 
 const DEFAULT_GUEST_IDENTITY: &str = "Linux";

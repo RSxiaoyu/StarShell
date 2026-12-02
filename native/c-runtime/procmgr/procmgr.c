@@ -871,10 +871,16 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
     } else if (build_text(guest_path, sizeof(guest_path), "%s", elf_path) != 0) {
         prep_ok = 0;
     }
+#if defined(__aarch64__)
+    int force_full_svc = 1;
+#else
     int force_full_svc = 0;
+#endif
     if (!global_mode) {
         const char *full_env = getenv("STARSHELL_FULL_SVC_REWRITE");
-        if (full_env && full_env[0] == '1') {
+        if (full_env && full_env[0] == '0') {
+            force_full_svc = 0;
+        } else if (full_env && full_env[0] == '1') {
             force_full_svc = 1;
         } else if (sysroot_dir && *sysroot_dir) {
             char flag_path[PATH_MAX];
