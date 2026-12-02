@@ -12,7 +12,6 @@ StarShell 本身以 [MIT License](LICENSE) 发布。本文件汇总随 StarShell
 | QEMU 10.1.0 linux-user + TCI | `libqemu_aarch64.so`（`scripts/qemu-ohos/` 构建） | GPL-2.0 | Copyright (c) 2003-2025 Fabrice Bellard and the QEMU Project developers |
 | XZ Utils (`liblzma` 5.6.3) | 静态链入 `libqemu_aarch64.so`（`scripts/qemu-ohos/build.sh`） | 0BSD | Copyright (C) The XZ Utils authors and contributors |
 | Zstandard (`libzstd` 1.5.6) | 静态链入 `libqemu_aarch64.so`（`scripts/qemu-ohos/build.sh`） | BSD-3-Clause | Copyright (c) Meta Platforms, Inc. and affiliates |
-| GNU C Library 2.43（预编译） | `entry/src/main/resources/rawfile/glibc/`（`scripts/glibc-ohos/` 构建） | LGPL-2.1-or-later | Copyright (C) 1991-2025 Free Software Foundation, Inc. |
 | JetBrains Mono Regular | `native/crates/term-text/assets/JetBrainsMono-Regular.ttf` | SIL OFL-1.1 | Copyright 2020 The JetBrains Mono Project Authors |
 | Mozilla CA 证书包 | `entry/src/main/resources/rawfile/ssl/cacert.pem` | MPL-2.0 | Copyright (c) Mozilla Foundation |
 
@@ -59,13 +58,6 @@ SOFTWARE.
 ### XZ Utils / `liblzma` 5.6.3（0BSD）与 Zstandard / `libzstd` 1.5.6（BSD-3-Clause）
 
 - 两者均由 `scripts/qemu-ohos/build.sh` 按固定 SHA-256 从 GitHub 官方发布源拉取并静态链入 `libqemu_aarch64.so`（用于同架构原生 Thunking），分别以 0BSD 与 BSD-3-Clause 许可分发。
-
-### GNU C Library 2.43（LGPL-2.1-or-later）
-
-`entry/src/main/resources/rawfile/glibc/` 下的 `libc.so.6`、`ld-linux-aarch64.so.1` 等为
-GNU glibc 2.43 的预编译产物，由 `scripts/glibc-ohos/build.sh` 从 GNU 官方源码加 StarShell
-补丁构建（补丁由 `scripts/glibc-ohos/apply_patches.py` 生成/应用），以 LGPL-2.1-or-later 分发，
-完整条款见仓库根目录 `COPYING.LIB`。对应源码可通过同一脚本获取与重建。
 
 ### JetBrains Mono（SIL OFL-1.1）
 
