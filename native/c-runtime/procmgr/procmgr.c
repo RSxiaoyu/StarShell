@@ -224,36 +224,40 @@ static void session_child_exec(const struct starshell_child_launch *launch) {
 /* Global QEMU mode: no jit/prctl-rwx available (or forced for testing).
    Cached because the capability probe forks and runs a child. */
 int starshell_qemu_global_mode(void) {
-    const char *files_dir = starshell_files_dir();
-    if (files_dir && *files_dir) {
+    const char *sysroot_dir = starshell_sysroot_dir();
+    if (sysroot_dir && *sysroot_dir) {
         char flag_path[PATH_MAX];
         if (snprintf(flag_path, sizeof(flag_path),
-                     "%s/sysroot/tmp/.force-qemu", files_dir) < (int)sizeof(flag_path) &&
+                     "%s/tmp/.force-qemu", sysroot_dir) < (int)sizeof(flag_path) &&
             access(flag_path, F_OK) == 0) {
             return 1;
         }
     }
     static int mode = -1;
-    if (mode >= 0) {
-        return mode;
+    int cached = __atomic_load_n(&mode, __ATOMIC_ACQUIRE);
+    if (cached >= 0) {
+        return cached;
     }
+    int resolved = 0;
     {
         const char *force = getenv("STARSHELL_FORCE_QEMU");
         if (force && *force && force[0] != '0') {
-            mode = 1;
-            return mode;
+            resolved = 1;
+            __atomic_store_n(&mode, resolved, __ATOMIC_RELEASE);
+            return resolved;
         }
     }
 #if defined(__aarch64__)
     {
         starshell_caps_t caps = starshell_probe_caps();
-        mode = caps.can_jit_rwx ? 0 : 1;
+        resolved = caps.can_jit_rwx ? 0 : 1;
     }
 #else
     /* The x86_64 emulator allows file-backed exec and has no libqemu build. */
-    mode = 0;
+    resolved = 0;
 #endif
-    return mode;
+    __atomic_store_n(&mode, resolved, __ATOMIC_RELEASE);
+    return resolved;
 }
 
 /* Removes the side-channel winsize and tty flag files for a failed or closed session. */
@@ -300,20 +304,24 @@ static void *map_sidecar_shm(const char *path) {
     return (p == MAP_FAILED) ? NULL : p;
 }
 
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+
 static int create_pty_shm(const char *files_dir, uint16_t cols, uint16_t rows,
                           volatile struct starshell_pty_shm **shm_out) {
     static unsigned int shm_seq = 0;
     *shm_out = NULL;
     int fd = -1;
 #ifdef SYS_memfd_create
-    fd = (int)syscall(SYS_memfd_create, "starshell_pty", 0);
+    fd = (int)syscall(SYS_memfd_create, "starshell_pty", MFD_CLOEXEC);
 #endif
     if (fd < 0 && files_dir && *files_dir) {
         unsigned int seq = __atomic_add_fetch(&shm_seq, 1, __ATOMIC_RELAXED);
         char path[PATH_MAX];
         if (snprintf(path, sizeof(path), "%s/tmp/starshell_pty_%d_%u",
                      files_dir, (int)getpid(), seq) < (int)sizeof(path)) {
-            fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+            fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
             if (fd >= 0) (void)unlink(path);
         }
     }
@@ -478,21 +486,31 @@ static void launcher_loop(int cmd_fd) {
         pid_t cpid = fork();
         if (cpid == 0) {
             close(cmd_fd);
-            /* exit_wfd must stay open (no FD_CLOEXEC) until the guest exits. */
-            (void)fcntl(exit_wfd, F_SETFD, 0);
-            if (event_fd >= 0) {
-                (void)fcntl(event_fd, F_SETFD, 0);
-                if (hdr.has_event_fd > 0 && event_fd != hdr.has_event_fd) {
-                    (void)dup2(event_fd, hdr.has_event_fd);
-                    if (event_fd > STDERR_FILENO) close(event_fd);
+            /* Move all inherited fds above max(STDERR_FILENO, has_event_fd, has_shm_fd)
+               before dup2() so target fds cannot clobber master_fd/exit_wfd/each other. */
+            int safe_base = STDERR_FILENO + 1;
+            if (hdr.has_event_fd >= safe_base) safe_base = hdr.has_event_fd + 1;
+            if (hdr.has_shm_fd >= safe_base) safe_base = hdr.has_shm_fd + 1;
+            int *move_fds[4] = { &master_fd, &exit_wfd, &event_fd, &shm_fd };
+            for (int i = 0; i < 4; i++) {
+                int fd = *move_fds[i];
+                if (fd >= 0 && fd < safe_base) {
+                    int nfd = fcntl(fd, F_DUPFD_CLOEXEC, safe_base);
+                    if (nfd >= 0) {
+                        close(fd);
+                        *move_fds[i] = nfd;
+                    }
                 }
             }
-            if (shm_fd >= 0) {
-                (void)fcntl(shm_fd, F_SETFD, 0);
-                if (hdr.has_shm_fd > 0 && shm_fd != hdr.has_shm_fd) {
-                    (void)dup2(shm_fd, hdr.has_shm_fd);
-                    if (shm_fd > STDERR_FILENO) close(shm_fd);
-                }
+            /* exit_wfd must stay open (no FD_CLOEXEC) until the guest exits. */
+            (void)fcntl(exit_wfd, F_SETFD, 0);
+            if (event_fd >= 0 && hdr.has_event_fd > 0) {
+                (void)dup2(event_fd, hdr.has_event_fd);
+                close(event_fd);
+            }
+            if (shm_fd >= 0 && hdr.has_shm_fd > 0) {
+                (void)dup2(shm_fd, hdr.has_shm_fd);
+                close(shm_fd);
             }
             struct starshell_child_launch launch = {
                 .master_fd = master_fd,
@@ -522,15 +540,41 @@ static void launcher_loop(int cmd_fd) {
     _exit(0);
 }
 
+static void launcher_close_inherited_fds(int keep_fd) {
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir) {
+        int dfd = dirfd(dir);
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+            int fd = atoi(ent->d_name);
+            if (fd > STDERR_FILENO && fd != keep_fd && fd != dfd) {
+                close(fd);
+            }
+        }
+        closedir(dir);
+        return;
+    }
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 4096) max_fd = 1024;
+    for (int fd = STDERR_FILENO + 1; fd < (int)max_fd; fd++) {
+        if (fd != keep_fd) close(fd);
+    }
+}
+
 static void launcher_ensure_started(void) {
     if (__atomic_load_n(&g_launcher_fd, __ATOMIC_ACQUIRE) >= 0) return;
     pthread_mutex_lock(&g_launcher_lock);
     if (g_launcher_fd < 0) {
         int sv[2];
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+            pid_t parent_pid = getpid();
             pid_t pid = fork();
             if (pid == 0) {
                 close(sv[0]);
+                (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+                if (getppid() != parent_pid) _exit(1);
+                launcher_close_inherited_fds(sv[1]);
                 launcher_loop(sv[1]);
                 _exit(0);
             }
@@ -643,7 +687,11 @@ static pid_t launcher_spawn_remote(const struct starshell_child_launch *launch,
 
     free(payload);
     close(lfd);
-    g_launcher_fd = -1;
+    __atomic_store_n(&g_launcher_fd, -1, __ATOMIC_RELEASE);
+    if (g_launcher_pid > 0) {
+        (void)waitpid(g_launcher_pid, NULL, WNOHANG);
+        g_launcher_pid = -1;
+    }
     pthread_mutex_unlock(&g_launcher_lock);
     return -1;
 }
@@ -730,7 +778,6 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
             shm_fd = child_shm_fd;
         }
         if (child_shm_fd > STDERR_FILENO) {
-            (void)fcntl(child_shm_fd, F_SETFD, 0);
             (void)build_text(shm_env, sizeof(shm_env),
                              "STARSHELL_PTY_SHM_FD=%d", child_shm_fd);
         }
@@ -777,7 +824,6 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         if (child_event_fd <= STDERR_FILENO) child_event_fd = -1;
     }
     if (child_event_fd > STDERR_FILENO) {
-        (void)fcntl(child_event_fd, F_SETFD, 0);
         (void)build_text(event_env, sizeof(event_env),
                          "STARSHELL_TTY_EVENT_FD=%d", child_event_fd);
     }
@@ -962,6 +1008,8 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
             return NULL;
         }
         if (pid == 0) {
+            if (child_event_fd > STDERR_FILENO) (void)fcntl(child_event_fd, F_SETFD, 0);
+            if (child_shm_fd > STDERR_FILENO) (void)fcntl(child_shm_fd, F_SETFD, 0);
             session_child_exec(&launch);
             _exit(126);
         }
