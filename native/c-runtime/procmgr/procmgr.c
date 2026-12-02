@@ -393,6 +393,8 @@ static int sock_write_full(int fd, const void *buf, size_t len) {
     return 0;
 }
 
+static void child_close_extra_fds(int k1, int k2, int k3, int k4);
+
 static void launcher_loop(int cmd_fd) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -512,6 +514,11 @@ static void launcher_loop(int cmd_fd) {
                 (void)dup2(shm_fd, hdr.has_shm_fd);
                 close(shm_fd);
             }
+            /* Close inherited app fds in the child after fork() rather than in the
+               long-lived launcher, so runtime/atfork fds stay intact across forks. */
+            child_close_extra_fds(master_fd, exit_wfd,
+                                  hdr.has_event_fd > 0 ? hdr.has_event_fd : -1,
+                                  hdr.has_shm_fd > 0 ? hdr.has_shm_fd : -1);
             struct starshell_child_launch launch = {
                 .master_fd = master_fd,
                 .close_a = -1,
@@ -540,7 +547,7 @@ static void launcher_loop(int cmd_fd) {
     _exit(0);
 }
 
-static void launcher_close_inherited_fds(int keep_fd) {
+static void child_close_extra_fds(int k1, int k2, int k3, int k4) {
     DIR *dir = opendir("/proc/self/fd");
     if (dir) {
         int dfd = dirfd(dir);
@@ -548,7 +555,7 @@ static void launcher_close_inherited_fds(int keep_fd) {
         while ((ent = readdir(dir)) != NULL) {
             if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
             int fd = atoi(ent->d_name);
-            if (fd > STDERR_FILENO && fd != keep_fd && fd != dfd) {
+            if (fd > STDERR_FILENO && fd != k1 && fd != k2 && fd != k3 && fd != k4 && fd != dfd) {
                 close(fd);
             }
         }
@@ -558,7 +565,7 @@ static void launcher_close_inherited_fds(int keep_fd) {
     long max_fd = sysconf(_SC_OPEN_MAX);
     if (max_fd < 0 || max_fd > 4096) max_fd = 1024;
     for (int fd = STDERR_FILENO + 1; fd < (int)max_fd; fd++) {
-        if (fd != keep_fd) close(fd);
+        if (fd != k1 && fd != k2 && fd != k3 && fd != k4) close(fd);
     }
 }
 
@@ -574,7 +581,6 @@ static void launcher_ensure_started(void) {
                 close(sv[0]);
                 (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
                 if (getppid() != parent_pid) _exit(1);
-                launcher_close_inherited_fds(sv[1]);
                 launcher_loop(sv[1]);
                 _exit(0);
             }
