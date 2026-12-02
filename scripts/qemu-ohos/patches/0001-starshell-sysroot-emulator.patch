@@ -313,6 +313,77 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +{
 +    return (pid_t)syscall(SYS_getppid);
 +}
++
++/* ---- StarShell 6-tuple virtual credentials (STARSHELL_VUID) -------------- */
++static uint32_t g_st_ruid, g_st_euid, g_st_suid, g_st_fsuid;
++static uint32_t g_st_rgid, g_st_egid, g_st_sgid, g_st_fsgid;
++static int g_st_vuid_inited;
++
++static void starshell_vuid_ensure(void)
++{
++    if (__atomic_load_n(&g_st_vuid_inited, __ATOMIC_ACQUIRE)) {
++        return;
++    }
++    const char *v = getenv("STARSHELL_VUID");
++    if (v && *v) {
++        uint32_t r = 0, e = 0, s = 0, rg = 0, eg = 0, sg = 0;
++        if (sscanf(v, "%u:%u:%u:%u:%u:%u", &r, &e, &s, &rg, &eg, &sg) >= 2) {
++            g_st_ruid = r; g_st_euid = e; g_st_suid = s; g_st_fsuid = e;
++            g_st_rgid = rg; g_st_egid = eg; g_st_sgid = sg; g_st_fsgid = eg;
++        }
++    }
++    __atomic_store_n(&g_st_vuid_inited, 1, __ATOMIC_RELEASE);
++}
++
++static uint32_t starshell_vuid_euid(void)
++{
++    starshell_vuid_ensure();
++    return g_st_euid;
+}
++
++static uint32_t starshell_vuid_egid(void)
++{
++    starshell_vuid_ensure();
++    return g_st_egid;
++}
++
++static char **starshell_envp_with_vuid(char **envp, char *vuid_kv, size_t cap,
++                                       bool *need_free)
++{
++    *need_free = false;
++    starshell_vuid_ensure();
++    if (!g_st_ruid && !g_st_euid && !g_st_suid &&
++        !g_st_rgid && !g_st_egid && !g_st_sgid &&
++        !getenv("STARSHELL_VUID")) {
++        return envp;
++    }
++    snprintf(vuid_kv, cap, "STARSHELL_VUID=%u:%u:%u:%u:%u:%u",
++             g_st_ruid, g_st_euid, g_st_suid,
++             g_st_rgid, g_st_egid, g_st_sgid);
++    int n = 0;
++    while (envp && envp[n]) {
++        n++;
++    }
++    char **out = g_new(char *, (size_t)n + 2);
++    int j = 0;
++    bool replaced = false;
++    for (int i = 0; i < n; i++) {
++        if (strncmp(envp[i], "STARSHELL_VUID=", 15) == 0) {
++            if (!replaced) {
++                out[j++] = vuid_kv;
++                replaced = true;
++            }
++            continue;
++        }
++        out[j++] = envp[i];
++    }
++    if (!replaced) {
++        out[j++] = vuid_kv;
++    }
++    out[j] = NULL;
++    *need_free = true;
++    return out;
++}
  #include "signal-common.h"
  #include "loader.h"
  #include "user-mmap.h"
@@ -532,9 +603,9 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          __put_user(host_st->st_nlink, &target_st->st_nlink);
 -        __put_user(host_st->st_uid, &target_st->st_uid);
 -        __put_user(host_st->st_gid, &target_st->st_gid);
-+        __put_user(starshell_active() ? 0 : host_st->st_uid,
++        __put_user(starshell_active() ? starshell_vuid_euid() : host_st->st_uid,
 +                   &target_st->st_uid);
-+        __put_user(starshell_active() ? 0 : host_st->st_gid,
++        __put_user(starshell_active() ? starshell_vuid_egid() : host_st->st_gid,
 +                   &target_st->st_gid);
          __put_user(host_st->st_rdev, &target_st->st_rdev);
          __put_user(host_st->st_size, &target_st->st_size);
@@ -545,9 +616,9 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          __put_user(host_st->st_nlink, &target_st->st_nlink);
 -        __put_user(host_st->st_uid, &target_st->st_uid);
 -        __put_user(host_st->st_gid, &target_st->st_gid);
-+        __put_user(starshell_active() ? 0 : host_st->st_uid,
++        __put_user(starshell_active() ? starshell_vuid_euid() : host_st->st_uid,
 +                   &target_st->st_uid);
-+        __put_user(starshell_active() ? 0 : host_st->st_gid,
++        __put_user(starshell_active() ? starshell_vuid_egid() : host_st->st_gid,
 +                   &target_st->st_gid);
          __put_user(host_st->st_rdev, &target_st->st_rdev);
          /* XXX: better use of kernel struct */
@@ -558,9 +629,9 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      __put_user(host_stx->stx_nlink, &target_stx->stx_nlink);
 -    __put_user(host_stx->stx_uid, &target_stx->stx_uid);
 -    __put_user(host_stx->stx_gid, &target_stx->stx_gid);
-+    __put_user(starshell_active() ? 0 : host_stx->stx_uid,
++    __put_user(starshell_active() ? starshell_vuid_euid() : host_stx->stx_uid,
 +               &target_stx->stx_uid);
-+    __put_user(starshell_active() ? 0 : host_stx->stx_gid,
++    __put_user(starshell_active() ? starshell_vuid_egid() : host_stx->stx_gid,
 +               &target_stx->stx_gid);
      __put_user(host_stx->stx_mode, &target_stx->stx_mode);
      __put_user(host_stx->stx_ino, &target_stx->stx_ino);
@@ -1088,10 +1159,16 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +     * image, dynamically linked or not, is replaced in-process by qemu's own
 +     * loader_exec() so execve() keeps normal qemu-user semantics.
 +     */
++    char vuid_kv[128];
++    bool free_env = false;
++    char **use_env = starshell_envp_with_vuid(envp, vuid_kv, sizeof(vuid_kv), &free_env);
 +    if (dynamic && starshell_host_ops && starshell_host_ops->exec_native) {
-+        ret = starshell_exec_handoff(host_path, argp, envp);
++        ret = starshell_exec_handoff(host_path, argp, use_env);
 +    } else {
-+        ret = starshell_exec_static_image(host_path, argp, envp);
++        ret = starshell_exec_static_image(host_path, argp, use_env);
++    }
++    if (free_env) {
++        g_free(use_env);
 +    }
 +    return ret < 0 ? ret : 0;
 +}
@@ -1201,9 +1278,12 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +        if (ret == -TARGET_ENOSYS || ret == -TARGET_EPERM ||
 +            ret == -TARGET_EINVAL) {
 +            /* The HarmonyOS sandbox denies the host close_range(2); emulate. */
-+            abi_long fd, hi = MIN(arg2, 1024);
++            if ((uint64_t)arg1 > (uint64_t)arg2) {
++                return -TARGET_EINVAL;
++            }
++            abi_ulong fd, hi = MIN((uint64_t)arg2, 1024ULL);
 +
-+            for (fd = arg1; fd < hi; fd++) {
++            for (fd = (abi_ulong)arg1; fd <= hi; fd++) {
 +                int fl = fcntl(fd, F_GETFD);
 +                if (fl < 0) {
 +                    continue;
@@ -1521,6 +1601,245 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                  __put_user(major(st.st_dev), &target_stx->stx_dev_major);
                  __put_user(minor(st.st_dev), &target_stx->stx_dev_minor);
                  __put_user(st.st_ino, &target_stx->stx_ino);
+@@ -12456,57 +13189,77 @@
+ #ifdef TARGET_NR_getuid
+     case TARGET_NR_getuid:
+ #ifdef __OHOS__
+-        return 0;
++        starshell_vuid_ensure();
++        return (abi_long)g_st_ruid;
+ #else
+         return get_errno(high2lowuid(getuid()));
+ #endif
+ #endif
+ #ifdef TARGET_NR_getgid
+     case TARGET_NR_getgid:
+ #ifdef __OHOS__
+-        return 0;
++        starshell_vuid_ensure();
++        return (abi_long)g_st_rgid;
+ #else
+         return get_errno(high2lowgid(getgid()));
+ #endif
+ #endif
+ #ifdef TARGET_NR_geteuid
+     case TARGET_NR_geteuid:
+ #ifdef __OHOS__
+-        return 0;
++        starshell_vuid_ensure();
++        return (abi_long)g_st_euid;
+ #else
+         return get_errno(high2lowuid(geteuid()));
+ #endif
+ #endif
+ #ifdef TARGET_NR_getegid
+     case TARGET_NR_getegid:
+ #ifdef __OHOS__
+-        return 0;
++        starshell_vuid_ensure();
++        return (abi_long)g_st_egid;
+ #else
+         return get_errno(high2lowgid(getegid()));
+ #endif
+ #endif
+     case TARGET_NR_setreuid:
+ #ifdef __OHOS__
++        starshell_vuid_ensure();
++        if ((uint32_t)arg1 != (uint32_t)-1) {
++            if (g_st_euid != 0 && (uint32_t)arg1 != g_st_ruid && (uint32_t)arg1 != g_st_euid)
++                return -TARGET_EPERM;
++            g_st_ruid = (uint32_t)arg1;
++        }
++        if ((uint32_t)arg2 != (uint32_t)-1) {
++            if (g_st_euid != 0 && (uint32_t)arg2 != g_st_ruid &&
++                (uint32_t)arg2 != g_st_euid && (uint32_t)arg2 != g_st_suid)
++                return -TARGET_EPERM;
++            g_st_euid = (uint32_t)arg2;
++            g_st_fsuid = (uint32_t)arg2;
++        }
++        if ((uint32_t)arg1 != (uint32_t)-1 || (uint32_t)arg2 != (uint32_t)-1) {
++            g_st_suid = g_st_euid;
++        }
+         return 0;
+ #else
+         return get_errno(sys_setreuid(low2highuid(arg1), low2highuid(arg2)));
+ #endif
+     case TARGET_NR_setregid:
+ #ifdef __OHOS__
++        starshell_vuid_ensure();
++        if ((uint32_t)arg1 != (uint32_t)-1) {
++            if (g_st_euid != 0 && (uint32_t)arg1 != g_st_rgid && (uint32_t)arg1 != g_st_egid)
++                return -TARGET_EPERM;
++            g_st_rgid = (uint32_t)arg1;
++        }
++        if ((uint32_t)arg2 != (uint32_t)-1) {
++            if (g_st_euid != 0 && (uint32_t)arg2 != g_st_rgid &&
++                (uint32_t)arg2 != g_st_egid && (uint32_t)arg2 != g_st_sgid)
++                return -TARGET_EPERM;
++            g_st_egid = (uint32_t)arg2;
++            g_st_fsgid = (uint32_t)arg2;
++        }
++        if ((uint32_t)arg1 != (uint32_t)-1 || (uint32_t)arg2 != (uint32_t)-1) {
++            g_st_sgid = g_st_egid;
++        }
+         return 0;
+ #else
+         return get_errno(sys_setregid(low2highgid(arg1), low2highgid(arg2)));
+ #endif
+@@ -12556,36 +13309,94 @@
+ #ifdef TARGET_NR_setresuid
+     case TARGET_NR_setresuid:
+ #ifdef __OHOS__
++        starshell_vuid_ensure();
++        if (g_st_euid != 0) {
++            uint32_t r = (uint32_t)arg1, e = (uint32_t)arg2, s = (uint32_t)arg3;
++            if ((r != (uint32_t)-1 && r != g_st_ruid && r != g_st_euid && r != g_st_suid) ||
++                (e != (uint32_t)-1 && e != g_st_ruid && e != g_st_euid && e != g_st_suid) ||
++                (s != (uint32_t)-1 && s != g_st_ruid && s != g_st_euid && s != g_st_suid))
++                return -TARGET_EPERM;
++        }
++        if ((uint32_t)arg1 != (uint32_t)-1) g_st_ruid = (uint32_t)arg1;
++        if ((uint32_t)arg2 != (uint32_t)-1) { g_st_euid = (uint32_t)arg2; g_st_fsuid = (uint32_t)arg2; }
++        if ((uint32_t)arg3 != (uint32_t)-1) g_st_suid = (uint32_t)arg3;
+         return 0;
+ #else
+         return get_errno(sys_setresuid(low2highuid(arg1),
+                                        low2highuid(arg2),
+                                        low2highuid(arg3)));
+ #endif
+ #endif
+ #ifdef TARGET_NR_getresuid
+     case TARGET_NR_getresuid:
+         {
+             uid_t ruid = 0, euid = 0, suid = 0;
+ #ifdef __OHOS__
++            starshell_vuid_ensure();
++            ruid = g_st_ruid; euid = g_st_euid; suid = g_st_suid;
+             ret = 0;
+ #else
+             ret = get_errno(getresuid(&ruid, &euid, &suid));
+ #endif
+             if (!is_error(ret)) {
+                 if (put_user_id(high2lowuid(ruid), arg1)
+                     || put_user_id(high2lowuid(euid), arg2)
+                     || put_user_id(high2lowuid(suid), arg3))
+                     return -TARGET_EFAULT;
+             }
+         }
+         return ret;
+ #endif
+ #ifdef TARGET_NR_getresgid
+     case TARGET_NR_setresgid:
+ #ifdef __OHOS__
++        starshell_vuid_ensure();
++        if (g_st_euid != 0) {
++            uint32_t r = (uint32_t)arg1, e = (uint32_t)arg2, s = (uint32_t)arg3;
++            if ((r != (uint32_t)-1 && r != g_st_rgid && r != g_st_egid && r != g_st_sgid) ||
++                (e != (uint32_t)-1 && e != g_st_rgid && e != g_st_egid && e != g_st_sgid) ||
++                (s != (uint32_t)-1 && s != g_st_rgid && s != g_st_egid && s != g_st_sgid))
++                return -TARGET_EPERM;
++        }
++        if ((uint32_t)arg1 != (uint32_t)-1) g_st_rgid = (uint32_t)arg1;
++        if ((uint32_t)arg2 != (uint32_t)-1) { g_st_egid = (uint32_t)arg2; g_st_fsgid = (uint32_t)arg2; }
++        if ((uint32_t)arg3 != (uint32_t)-1) g_st_sgid = (uint32_t)arg3;
+         return 0;
+ #else
+         return get_errno(sys_setresgid(low2highgid(arg1),
+                                        low2highgid(arg2),
+                                        low2highgid(arg3)));
+ #endif
+ #endif
+ #ifdef TARGET_NR_getresgid
+     case TARGET_NR_getresgid:
+         {
+             gid_t rgid = 0, egid = 0, sgid = 0;
+ #ifdef __OHOS__
++            starshell_vuid_ensure();
++            rgid = g_st_rgid; egid = g_st_egid; sgid = g_st_sgid;
+             ret = 0;
+ #else
+             ret = get_errno(getresgid(&rgid, &egid, &sgid));
+ #endif
+             if (!is_error(ret)) {
+                 if (put_user_id(high2lowgid(rgid), arg1)
+                     || put_user_id(high2lowgid(egid), arg2)
+                     || put_user_id(high2lowgid(sgid), arg3))
+                     return -TARGET_EFAULT;
+             }
+         }
+         return ret;
+ #endif
+ #ifdef TARGET_NR_chown
+     case TARGET_NR_chown:
+         if (!(p = lock_user_string(arg1)))
+             return -TARGET_EFAULT;
+         ret = get_errno(chown(relocate_path_at(AT_FDCWD, p, reloc, true),
+                               low2highuid(arg2), low2highgid(arg3)));
+         unlock_user(p, arg1, 0);
+         return ret;
+ #endif
+     case TARGET_NR_setuid:
+ #ifdef __OHOS__
+-        // we cannot use setuid on OHOS
++        starshell_vuid_ensure();
++        if (g_st_euid == 0) {
++            g_st_ruid = (uint32_t)arg1; g_st_euid = (uint32_t)arg1;
++            g_st_suid = (uint32_t)arg1; g_st_fsuid = (uint32_t)arg1;
++        } else if ((uint32_t)arg1 == g_st_ruid || (uint32_t)arg1 == g_st_suid) {
++            g_st_euid = (uint32_t)arg1; g_st_fsuid = (uint32_t)arg1;
++        } else {
++            return -TARGET_EPERM;
++        }
+         return 0;
+ #else
+         return get_errno(sys_setuid(low2highuid(arg1)));
+ #endif
+     case TARGET_NR_setgid:
+ #ifdef __OHOS__
+-        // we cannot use setgid on OHOS
++        starshell_vuid_ensure();
++        if (g_st_euid == 0) {
++            g_st_rgid = (uint32_t)arg1; g_st_egid = (uint32_t)arg1;
++            g_st_sgid = (uint32_t)arg1; g_st_fsgid = (uint32_t)arg1;
++        } else if ((uint32_t)arg1 == g_st_rgid || (uint32_t)arg1 == g_st_sgid) {
++            g_st_egid = (uint32_t)arg1; g_st_fsgid = (uint32_t)arg1;
++        } else {
++            return -TARGET_EPERM;
++        }
+         return 0;
+ #else
+         return get_errno(sys_setgid(low2highgid(arg1)));
+ #endif
+     case TARGET_NR_setfsuid:
+ #ifdef __OHOS__
+-        // we cannot use on OHOS
++        starshell_vuid_ensure();
++        {
++            uint32_t prev = g_st_fsuid;
++            if (g_st_euid == 0 || (uint32_t)arg1 == g_st_ruid ||
++                (uint32_t)arg1 == g_st_euid || (uint32_t)arg1 == g_st_suid) {
++                g_st_fsuid = (uint32_t)arg1;
++            }
++            return (abi_long)prev;
++        }
+ #else
+         return get_errno(setfsuid(arg1));
+ #endif
+     case TARGET_NR_setfsgid:
+ #ifdef __OHOS__
+-        // we cannot use on OHOS
++        starshell_vuid_ensure();
++        {
++            uint32_t prev = g_st_fsgid;
++            if (g_st_euid == 0 || (uint32_t)arg1 == g_st_rgid ||
++                (uint32_t)arg1 == g_st_egid || (uint32_t)arg1 == g_st_sgid) {
++                g_st_fsgid = (uint32_t)arg1;
++            }
++            return (abi_long)prev;
++        }
+ #else
+         return get_errno(setfsgid(arg1));
+ #endif
 @@ -13434,7 +14167,17 @@
                  if (!(p = lock_user_string(arg2))) {
                      return -TARGET_EFAULT;
@@ -2171,6 +2490,9 @@ diff --git a/util/path.c b/util/path.c
 +    const char *from = st_merged[idx].from;
 +    size_t from_len = strlen(from) - 1; /* strip trailing '/' */
 +
++    if (st_root_len + from_len >= sizeof(host)) {
++        return false;
++    }
 +    if (!st_copy(host, sizeof(host), st_root)) {
          return false;
      }
@@ -2199,6 +2521,92 @@ diff --git a/util/path.c b/util/path.c
  }
  
 -static size_t slash_len(const char* s)
++#define ST_MAX_BIND_MOUNTS 16
++struct st_bind_mount {
++    char guest[PATH_MAX];
++    char host[PATH_MAX];
++    size_t guest_len;
++    size_t host_len;
++    int readonly;
++};
++static struct st_bind_mount st_bind_mounts[ST_MAX_BIND_MOUNTS];
++static int st_bind_count = -1;
++
++static void st_ensure_bind_mounts(void)
++{
++    if (__atomic_load_n(&st_bind_count, __ATOMIC_ACQUIRE) >= 0) {
++        return;
++    }
++    const char *spec = getenv("STARSHELL_BIND_MOUNTS");
++    int count = 0;
++    if (spec && *spec) {
++        const char *p = spec;
++        while (*p && count < ST_MAX_BIND_MOUNTS) {
++            while (*p == ',' || *p == ' ') p++;
++            if (!*p) break;
++            const char *eq = strchr(p, '=');
++            const char *comma = strchr(p, ',');
++            if (!eq || (comma && eq > comma)) {
++                p = comma ? comma + 1 : p + strlen(p);
++                continue;
++            }
++            size_t glen = (size_t)(eq - p);
++            const char *hstart = eq + 1;
++            const char *hend = hstart;
++            while (*hend && *hend != ',' && *hend != ':') hend++;
++            size_t hlen = (size_t)(hend - hstart);
++            int ro = 0;
++            const char *next = hend;
++            if (*next == ':') {
++                next++;
++                if (strncmp(next, "ro", 2) == 0 && (next[2] == '\0' || next[2] == ',')) {
++                    ro = 1;
++                }
++                while (*next && *next != ',') next++;
++            }
++            if (glen > 0 && glen < sizeof(st_bind_mounts[0].guest) &&
++                hlen > 0 && hlen < sizeof(st_bind_mounts[0].host) &&
++                p[0] == '/' && hstart[0] == '/') {
++                struct st_bind_mount *m = &st_bind_mounts[count];
++                memcpy(m->guest, p, glen);
++                m->guest[glen] = '\0';
++                while (glen > 1 && m->guest[glen - 1] == '/') m->guest[--glen] = '\0';
++                m->guest_len = glen;
++                memcpy(m->host, hstart, hlen);
++                m->host[hlen] = '\0';
++                while (hlen > 1 && m->host[hlen - 1] == '/') m->host[--hlen] = '\0';
++                m->host_len = hlen;
++                m->readonly = ro;
++                count++;
++            }
++            p = next;
++        }
++    }
++    __atomic_store_n(&st_bind_count, count, __ATOMIC_RELEASE);
++}
++
++static int st_bind_translate_guest(const char *use, char *out, size_t cap)
++{
++    st_ensure_bind_mounts();
++    int bcount = __atomic_load_n(&st_bind_count, __ATOMIC_ACQUIRE);
++    if (!use || bcount <= 0) return 0;
++    int best = -1;
++    size_t best_len = 0;
++    for (int i = 0; i < bcount; i++) {
++        size_t gl = st_bind_mounts[i].guest_len;
++        if (strncmp(use, st_bind_mounts[i].guest, gl) == 0 &&
++            (use[gl] == '\0' || use[gl] == '/') && gl > best_len) {
++            best = i;
++            best_len = gl;
++        }
++    }
++    if (best < 0) return 0;
++    if (!st_copy(out, cap, st_bind_mounts[best].host)) return -ENAMETOOLONG;
++    const char *rest = use + st_bind_mounts[best].guest_len;
++    if (*rest && !st_append(out, cap, rest)) return -ENAMETOOLONG;
++    return 1;
++}
++
 +static int st_guest_to_host_raw(const char *guest, char *out, size_t cap)
  {
 -    const char* s0 = s;
@@ -2217,6 +2625,9 @@ diff --git a/util/path.c b/util/path.c
 +            return -ENAMETOOLONG;
 +        }
 +        use = normalized;
++        int brc = st_bind_translate_guest(use, out, cap);
++        if (brc < 0) return brc;
++        if (brc > 0) return 0;
 +    }
 +    if (st_is_passthrough(use)) {
 +        return st_copy(out, cap, use) ? 0 : -ENAMETOOLONG;
@@ -2273,6 +2684,24 @@ diff --git a/util/path.c b/util/path.c
 -            return -1;
 -        }
 -        result = abs;
++    st_ensure_bind_mounts();
++    int bcount = __atomic_load_n(&st_bind_count, __ATOMIC_ACQUIRE);
++    int best = -1;
++    size_t best_len = 0;
++    for (int i = 0; i < bcount; i++) {
++        size_t hl = st_bind_mounts[i].host_len;
++        if (strncmp(host, st_bind_mounts[i].host, hl) == 0 &&
++            (host[hl] == '\0' || host[hl] == '/') && hl > best_len) {
++            best = i;
++            best_len = hl;
++        }
++    }
++    if (best >= 0) {
++        if (!st_copy(out, cap, st_bind_mounts[best].guest)) return -ENAMETOOLONG;
++        const char *rest = host + st_bind_mounts[best].host_len;
++        if (*rest && !st_append(out, cap, rest)) return -ENAMETOOLONG;
++        return 0;
++    }
 +    if (!base || !st_root_len || !st_prefix(host, st_root) ||
 +        (host[st_root_len] != '/' && host[st_root_len] != '\0')) {
 +        return st_copy(out, cap, host) ? 0 : -ENAMETOOLONG;
