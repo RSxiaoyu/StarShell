@@ -89,12 +89,14 @@
 +#endif
 --- /dev/null	2026-12-01 22:25:33.409616352 +0800
 +++ b/linux-user/starshell_thunk.c	2026-12-01 22:25:34.676316338 +0800
-@@ -0,0 +1,893 @@
+@@ -0,0 +1,1110 @@
 +#include "qemu/osdep.h"
 +#include "qemu.h"
 +#include "user-internals.h"
++#include "exec/cpu-common.h"
 +#include "exec/translation-block.h"
 +#include "exec/helper-proto.h"
++#include "signal-common.h"
 +#include "starshell_thunk.h"
 +#include "starshell_host.h"
 +#include "user-mmap.h"
@@ -568,9 +570,83 @@
 +    g_free(shdrs);
 +}
 +
-+static inline void *tg2h(CPUState *cs, uint64_t addr)
++static G_NORETURN void thunk_sigsegv(CPUState *cs, uint64_t addr)
 +{
-+    return addr ? g2h(cs, addr) : NULL;
++    force_sig_fault(TARGET_SIGSEGV, TARGET_SEGV_MAPERR, (abi_ulong)addr);
++    cs->exception_index = EXCP_INTERRUPT;
++    cpu_loop_exit(cs);
++}
++
++static inline void *thunk_g2h_checked(CPUState *cs, uint64_t addr,
++                                      size_t len, int type)
++{
++    if (!addr || !access_ok(cs, type, (abi_ulong)addr, (abi_ulong)len)) {
++        thunk_sigsegv(cs, addr);
++    }
++    return g2h(cs, addr);
++}
++
++static inline void *thunk_g2h_opt(CPUState *cs, uint64_t addr,
++                                  size_t len, int type)
++{
++    if (!addr) {
++        return NULL;
++    }
++    if (!access_ok(cs, type, (abi_ulong)addr, (abi_ulong)len)) {
++        thunk_sigsegv(cs, addr);
++    }
++    return g2h(cs, addr);
++}
++
++static size_t thunk_guest_strnlen(CPUState *cs, uint64_t addr,
++                                  size_t maxlen, bool has_max)
++{
++    if (!addr) {
++        thunk_sigsegv(cs, addr);
++    }
++    size_t total = 0;
++    uint64_t cur = addr;
++    while (!has_max || total < maxlen) {
++        size_t page_rem = TARGET_PAGE_SIZE - (cur & (TARGET_PAGE_SIZE - 1));
++        size_t chunk = page_rem;
++        if (has_max && maxlen - total < chunk) {
++            chunk = maxlen - total;
++        }
++        if (!access_ok(cs, VERIFY_READ, (abi_ulong)cur, (abi_ulong)chunk)) {
++            thunk_sigsegv(cs, cur);
++        }
++        const char *p = (const char *)g2h(cs, cur);
++        const char *nul = (const char *)memchr(p, '\0', chunk);
++        if (nul) {
++            return total + (size_t)(nul - p);
++        }
++        total += chunk;
++        cur += chunk;
++    }
++    return total;
++}
++
++static uint64_t thunk_guest_rawmemchr(CPUState *cs, uint64_t addr, uint8_t ch)
++{
++    if (!addr) {
++        thunk_sigsegv(cs, addr);
++    }
++    if (ch == 0) {
++        return addr + (uint64_t)thunk_guest_strnlen(cs, addr, 0, false);
++    }
++    uint64_t cur = addr;
++    for (;;) {
++        size_t page_rem = TARGET_PAGE_SIZE - (cur & (TARGET_PAGE_SIZE - 1));
++        if (!access_ok(cs, VERIFY_READ, (abi_ulong)cur, (abi_ulong)page_rem)) {
++            thunk_sigsegv(cs, cur);
++        }
++        const char *p = (const char *)g2h(cs, cur);
++        const char *hit = (const char *)memchr(p, ch, page_rem);
++        if (hit) {
++            return cur + (uint64_t)(hit - p);
++        }
++        cur += page_rem;
++    }
 +}
 +
 +static inline uint64_t th2g(const void *p)
@@ -608,95 +684,134 @@
 +    /* ---- Batch 1: libc.so.6 ---- */
 +    case THUNK_MEMCPY:
 +        if (x[2] != 0) {
-+            memcpy(g2h(cs, x[0]), g2h(cs, x[1]), (size_t)x[2]);
++            void *dst = thunk_g2h_checked(cs, x[0], (size_t)x[2], VERIFY_WRITE);
++            const void *src = thunk_g2h_checked(cs, x[1], (size_t)x[2], VERIFY_READ);
++            memcpy(dst, src, (size_t)x[2]);
 +        }
 +        break;
 +    case THUNK_MEMMOVE:
 +        if (x[2] != 0) {
-+            memmove(g2h(cs, x[0]), g2h(cs, x[1]), (size_t)x[2]);
++            void *dst = thunk_g2h_checked(cs, x[0], (size_t)x[2], VERIFY_WRITE);
++            const void *src = thunk_g2h_checked(cs, x[1], (size_t)x[2], VERIFY_READ);
++            memmove(dst, src, (size_t)x[2]);
 +        }
 +        break;
 +    case THUNK_MEMSET:
 +        if (x[2] != 0) {
-+            memset(g2h(cs, x[0]), (int)x[1], (size_t)x[2]);
++            void *dst = thunk_g2h_checked(cs, x[0], (size_t)x[2], VERIFY_WRITE);
++            memset(dst, (int)x[1], (size_t)x[2]);
 +        }
 +        break;
 +    case THUNK_MEMCMP:
 +    case THUNK_BCMP:
-+        x[0] = (x[2] == 0) ? 0
-+             : (uint64_t)(int64_t)memcmp(g2h(cs, x[0]), g2h(cs, x[1]), (size_t)x[2]);
++        if (x[2] == 0) {
++            x[0] = 0;
++        } else {
++            const void *s1 = thunk_g2h_checked(cs, x[0], (size_t)x[2], VERIFY_READ);
++            const void *s2 = thunk_g2h_checked(cs, x[1], (size_t)x[2], VERIFY_READ);
++            x[0] = (uint64_t)(int64_t)memcmp(s1, s2, (size_t)x[2]);
++        }
 +        break;
 +    case THUNK_MEMCHR:
-+        x[0] = (x[2] == 0) ? 0
-+             : th2g(memchr(g2h(cs, x[0]), (int)x[1], (size_t)x[2]));
++        if (x[2] == 0) {
++            x[0] = 0;
++        } else {
++            const void *s = thunk_g2h_checked(cs, x[0], (size_t)x[2], VERIFY_READ);
++            x[0] = th2g(memchr(s, (int)x[1], (size_t)x[2]));
++        }
 +        break;
 +    case THUNK_STRLEN:
-+        x[0] = (uint64_t)strlen((const char *)g2h(cs, x[0]));
++        x[0] = (uint64_t)thunk_guest_strnlen(cs, x[0], 0, false);
 +        break;
 +    case THUNK_STRNLEN:
 +        x[0] = (x[1] == 0) ? 0
-+             : (uint64_t)strnlen((const char *)g2h(cs, x[0]), (size_t)x[1]);
++             : (uint64_t)thunk_guest_strnlen(cs, x[0], (size_t)x[1], true);
 +        break;
 +    case THUNK_STRCMP:
++        (void)thunk_guest_strnlen(cs, x[0], 0, false);
++        (void)thunk_guest_strnlen(cs, x[1], 0, false);
 +        x[0] = (uint64_t)(int64_t)strcmp((const char *)g2h(cs, x[0]),
 +                                         (const char *)g2h(cs, x[1]));
 +        break;
 +    case THUNK_STRNCMP:
-+        x[0] = (x[2] == 0) ? 0
-+             : (uint64_t)(int64_t)strncmp((const char *)g2h(cs, x[0]),
-+                                          (const char *)g2h(cs, x[1]),
-+                                          (size_t)x[2]);
++        if (x[2] == 0) {
++            x[0] = 0;
++        } else {
++            (void)thunk_guest_strnlen(cs, x[0], (size_t)x[2], true);
++            (void)thunk_guest_strnlen(cs, x[1], (size_t)x[2], true);
++            x[0] = (uint64_t)(int64_t)strncmp((const char *)g2h(cs, x[0]),
++                                              (const char *)g2h(cs, x[1]),
++                                              (size_t)x[2]);
++        }
 +        break;
 +    case THUNK_STRCHR:
++        (void)thunk_guest_strnlen(cs, x[0], 0, false);
 +        x[0] = th2g(strchr((const char *)g2h(cs, x[0]), (int)x[1]));
 +        break;
 +    case THUNK_STRSTR:
++        (void)thunk_guest_strnlen(cs, x[0], 0, false);
++        (void)thunk_guest_strnlen(cs, x[1], 0, false);
 +        x[0] = th2g(strstr((const char *)g2h(cs, x[0]),
 +                           (const char *)g2h(cs, x[1])));
 +        break;
 +    case THUNK_MEMMEM:
-+        x[0] = (x[3] == 0) ? x[0]
-+             : (x[1] < x[3] ? 0
-+                            : th2g(memmem(g2h(cs, x[0]), (size_t)x[1],
-+                                          g2h(cs, x[2]), (size_t)x[3])));
++        if (x[3] == 0) {
++            x[0] = x[0];
++        } else if (x[1] < x[3]) {
++            x[0] = 0;
++        } else {
++            const void *hs = thunk_g2h_checked(cs, x[0], (size_t)x[1], VERIFY_READ);
++            const void *nd = thunk_g2h_checked(cs, x[2], (size_t)x[3], VERIFY_READ);
++            x[0] = th2g(memmem(hs, (size_t)x[1], nd, (size_t)x[3]));
++        }
 +        break;
 +    case THUNK_STRRCHR:
++        (void)thunk_guest_strnlen(cs, x[0], 0, false);
 +        x[0] = th2g(strrchr((const char *)g2h(cs, x[0]), (int)x[1]));
 +        break;
 +    case THUNK_MEMRCHR:
-+        x[0] = (x[2] == 0) ? 0
-+             : th2g(memrchr(g2h(cs, x[0]), (int)x[1], (size_t)x[2]));
-+        break;
-+    case THUNK_RAWMEMCHR: {
-+        const char *s = (const char *)g2h(cs, x[0]);
-+        if ((uint8_t)x[1] == 0) {
-+            x[0] = x[0] + (uint64_t)strlen(s);
++        if (x[2] == 0) {
++            x[0] = 0;
 +        } else {
-+            x[0] = th2g(memchr(s, (int)x[1], 0x7fffffffUL));
++            const void *s = thunk_g2h_checked(cs, x[0], (size_t)x[2], VERIFY_READ);
++            x[0] = th2g(memrchr(s, (int)x[1], (size_t)x[2]));
 +        }
 +        break;
-+    }
++    case THUNK_RAWMEMCHR:
++        x[0] = thunk_guest_rawmemchr(cs, x[0], (uint8_t)x[1]);
++        break;
 +    case THUNK_STRSPN:
++        (void)thunk_guest_strnlen(cs, x[0], 0, false);
++        (void)thunk_guest_strnlen(cs, x[1], 0, false);
 +        x[0] = (uint64_t)strspn((const char *)g2h(cs, x[0]),
 +                                (const char *)g2h(cs, x[1]));
 +        break;
 +    case THUNK_STRCSPN:
++        (void)thunk_guest_strnlen(cs, x[0], 0, false);
++        (void)thunk_guest_strnlen(cs, x[1], 0, false);
 +        x[0] = (uint64_t)strcspn((const char *)g2h(cs, x[0]),
 +                                 (const char *)g2h(cs, x[1]));
 +        break;
-+    case THUNK_STRCPY:
-+        strcpy((char *)g2h(cs, x[0]), (const char *)g2h(cs, x[1]));
++    case THUNK_STRCPY: {
++        size_t slen = thunk_guest_strnlen(cs, x[1], 0, false);
++        void *dst = thunk_g2h_checked(cs, x[0], slen + 1, VERIFY_WRITE);
++        memcpy(dst, g2h(cs, x[1]), slen + 1);
 +        break;
++    }
 +    case THUNK_STRNCPY:
 +        if (x[2] != 0) {
-+            strncpy((char *)g2h(cs, x[0]), (const char *)g2h(cs, x[1]),
-+                    (size_t)x[2]);
++            (void)thunk_guest_strnlen(cs, x[1], (size_t)x[2], true);
++            char *dst = (char *)thunk_g2h_checked(cs, x[0], (size_t)x[2], VERIFY_WRITE);
++            strncpy(dst, (const char *)g2h(cs, x[1]), (size_t)x[2]);
 +        }
 +        break;
-+    case THUNK_STPCPY:
-+        x[0] = th2g(stpcpy((char *)g2h(cs, x[0]),
-+                           (const char *)g2h(cs, x[1])));
++    case THUNK_STPCPY: {
++        size_t slen = thunk_guest_strnlen(cs, x[1], 0, false);
++        void *dst = thunk_g2h_checked(cs, x[0], slen + 1, VERIFY_WRITE);
++        memcpy(dst, g2h(cs, x[1]), slen + 1);
++        x[0] = x[0] + (uint64_t)slen;
 +        break;
++    }
 +
 +    /* ---- Batch 1b: libm.so.6 scalar math ---- */
 +    case THUNK_M_SIN:   td_set(env, sin(td_get(env, 0))); break;
@@ -720,59 +835,98 @@
 +    case THUNK_M_ROUND: td_set(env, round(td_get(env, 0))); break;
 +
 +    /* ---- Batch 2: libz.so.1 ---- */
-+    case THUNK_Z_CRC32:
-+        x[0] = (uint64_t)crc32((uLong)x[0], (const Bytef *)tg2h(cs, x[1]), (uInt)x[2]);
++    case THUNK_Z_CRC32: {
++        const Bytef *buf = (x[2] == 0) ? NULL
++            : (const Bytef *)thunk_g2h_opt(cs, x[1], (size_t)(uInt)x[2], VERIFY_READ);
++        x[0] = (uint64_t)crc32((uLong)x[0], buf, (uInt)x[2]);
 +        break;
-+    case THUNK_Z_CRC32_Z:
-+        x[0] = (uint64_t)crc32_z((uLong)x[0], (const Bytef *)tg2h(cs, x[1]), (z_size_t)x[2]);
++    }
++    case THUNK_Z_CRC32_Z: {
++        const Bytef *buf = (x[2] == 0) ? NULL
++            : (const Bytef *)thunk_g2h_opt(cs, x[1], (size_t)x[2], VERIFY_READ);
++        x[0] = (uint64_t)crc32_z((uLong)x[0], buf, (z_size_t)x[2]);
 +        break;
-+    case THUNK_Z_ADLER32:
-+        x[0] = (uint64_t)adler32((uLong)x[0], (const Bytef *)tg2h(cs, x[1]), (uInt)x[2]);
++    }
++    case THUNK_Z_ADLER32: {
++        const Bytef *buf = (x[2] == 0) ? NULL
++            : (const Bytef *)thunk_g2h_opt(cs, x[1], (size_t)(uInt)x[2], VERIFY_READ);
++        x[0] = (uint64_t)adler32((uLong)x[0], buf, (uInt)x[2]);
 +        break;
-+    case THUNK_Z_ADLER32_Z:
-+        x[0] = (uint64_t)adler32_z((uLong)x[0], (const Bytef *)tg2h(cs, x[1]), (z_size_t)x[2]);
++    }
++    case THUNK_Z_ADLER32_Z: {
++        const Bytef *buf = (x[2] == 0) ? NULL
++            : (const Bytef *)thunk_g2h_opt(cs, x[1], (size_t)x[2], VERIFY_READ);
++        x[0] = (uint64_t)adler32_z((uLong)x[0], buf, (z_size_t)x[2]);
 +        break;
-+    case THUNK_Z_UNCOMPRESS:
-+        x[0] = (uint64_t)(int64_t)uncompress(
-+            (Bytef *)tg2h(cs, x[0]), (uLongf *)tg2h(cs, x[1]),
-+            (const Bytef *)tg2h(cs, x[2]), (uLong)x[3]);
++    }
++    case THUNK_Z_UNCOMPRESS: {
++        uLongf *dlen = (uLongf *)thunk_g2h_checked(
++            cs, x[1], sizeof(*dlen), VERIFY_READ | VERIFY_WRITE);
++        Bytef *dst = (Bytef *)thunk_g2h_checked(cs, x[0], (size_t)*dlen, VERIFY_WRITE);
++        const Bytef *src = (x[3] == 0) ? NULL
++            : (const Bytef *)thunk_g2h_checked(cs, x[2], (size_t)(uLong)x[3], VERIFY_READ);
++        x[0] = (uint64_t)(int64_t)uncompress(dst, dlen, src, (uLong)x[3]);
 +        break;
-+    case THUNK_Z_COMPRESS:
-+        x[0] = (uint64_t)(int64_t)compress(
-+            (Bytef *)tg2h(cs, x[0]), (uLongf *)tg2h(cs, x[1]),
-+            (const Bytef *)tg2h(cs, x[2]), (uLong)x[3]);
++    }
++    case THUNK_Z_COMPRESS: {
++        uLongf *dlen = (uLongf *)thunk_g2h_checked(
++            cs, x[1], sizeof(*dlen), VERIFY_READ | VERIFY_WRITE);
++        Bytef *dst = (Bytef *)thunk_g2h_checked(cs, x[0], (size_t)*dlen, VERIFY_WRITE);
++        const Bytef *src = (x[3] == 0) ? NULL
++            : (const Bytef *)thunk_g2h_checked(cs, x[2], (size_t)(uLong)x[3], VERIFY_READ);
++        x[0] = (uint64_t)(int64_t)compress(dst, dlen, src, (uLong)x[3]);
 +        break;
-+    case THUNK_Z_COMPRESS2:
-+        x[0] = (uint64_t)(int64_t)compress2(
-+            (Bytef *)tg2h(cs, x[0]), (uLongf *)tg2h(cs, x[1]),
-+            (const Bytef *)tg2h(cs, x[2]), (uLong)x[3], (int)x[4]);
++    }
++    case THUNK_Z_COMPRESS2: {
++        uLongf *dlen = (uLongf *)thunk_g2h_checked(
++            cs, x[1], sizeof(*dlen), VERIFY_READ | VERIFY_WRITE);
++        Bytef *dst = (Bytef *)thunk_g2h_checked(cs, x[0], (size_t)*dlen, VERIFY_WRITE);
++        const Bytef *src = (x[3] == 0) ? NULL
++            : (const Bytef *)thunk_g2h_checked(cs, x[2], (size_t)(uLong)x[3], VERIFY_READ);
++        x[0] = (uint64_t)(int64_t)compress2(dst, dlen, src, (uLong)x[3], (int)x[4]);
 +        break;
++    }
 +    case THUNK_Z_INFLATE_INIT: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
++        const char *ver = NULL;
++        if (x[1]) {
++            (void)thunk_guest_strnlen(cs, x[1], 0, false);
++            ver = (const char *)g2h(cs, x[1]);
++        }
 +        strm->zalloc = NULL;
 +        strm->zfree = NULL;
 +        strm->opaque = NULL;
-+        x[0] = (uint64_t)(int64_t)inflateInit_(
-+            strm, (const char *)tg2h(cs, x[1]), (int)x[2]);
++        x[0] = (uint64_t)(int64_t)inflateInit_(strm, ver, (int)x[2]);
 +        strm->msg = NULL;
 +        break;
 +    }
 +    case THUNK_Z_INFLATE_INIT2: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
++        const char *ver = NULL;
++        if (x[2]) {
++            (void)thunk_guest_strnlen(cs, x[2], 0, false);
++            ver = (const char *)g2h(cs, x[2]);
++        }
 +        strm->zalloc = NULL;
 +        strm->zfree = NULL;
 +        strm->opaque = NULL;
-+        x[0] = (uint64_t)(int64_t)inflateInit2_(
-+            strm, (int)x[1], (const char *)tg2h(cs, x[2]), (int)x[3]);
++        x[0] = (uint64_t)(int64_t)inflateInit2_(strm, (int)x[1], ver, (int)x[3]);
 +        strm->msg = NULL;
 +        break;
 +    }
 +    case THUNK_Z_INFLATE: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
-+        Bytef *gin = strm->next_in;
-+        Bytef *gout = strm->next_out;
-+        strm->next_in = (Bytef *)tg2h(cs, (uint64_t)(uintptr_t)gin);
-+        strm->next_out = (Bytef *)tg2h(cs, (uint64_t)(uintptr_t)gout);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
++        uint64_t gin = (uint64_t)(uintptr_t)strm->next_in;
++        uint64_t gout = (uint64_t)(uintptr_t)strm->next_out;
++        strm->next_in = (strm->avail_in == 0)
++            ? (Bytef *)(gin ? g2h(cs, gin) : NULL)
++            : (Bytef *)thunk_g2h_opt(cs, gin, (size_t)strm->avail_in, VERIFY_READ);
++        strm->next_out = (strm->avail_out == 0)
++            ? (Bytef *)(gout ? g2h(cs, gout) : NULL)
++            : (Bytef *)thunk_g2h_opt(cs, gout, (size_t)strm->avail_out, VERIFY_WRITE);
 +        int r = inflate(strm, (int)x[1]);
 +        strm->next_in = (Bytef *)(uintptr_t)th2g(strm->next_in);
 +        strm->next_out = (Bytef *)(uintptr_t)th2g(strm->next_out);
@@ -781,50 +935,69 @@
 +        break;
 +    }
 +    case THUNK_Z_INFLATE_END: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
 +        x[0] = (uint64_t)(int64_t)inflateEnd(strm);
 +        strm->msg = NULL;
 +        break;
 +    }
 +    case THUNK_Z_INFLATE_RESET: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
 +        x[0] = (uint64_t)(int64_t)inflateReset(strm);
 +        strm->msg = NULL;
 +        break;
 +    }
 +    case THUNK_Z_INFLATE_RESET2: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
 +        x[0] = (uint64_t)(int64_t)inflateReset2(strm, (int)x[1]);
 +        strm->msg = NULL;
 +        break;
 +    }
 +    case THUNK_Z_DEFLATE_INIT: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
++        const char *ver = NULL;
++        if (x[2]) {
++            (void)thunk_guest_strnlen(cs, x[2], 0, false);
++            ver = (const char *)g2h(cs, x[2]);
++        }
 +        strm->zalloc = NULL;
 +        strm->zfree = NULL;
 +        strm->opaque = NULL;
-+        x[0] = (uint64_t)(int64_t)deflateInit_(
-+            strm, (int)x[1], (const char *)tg2h(cs, x[2]), (int)x[3]);
++        x[0] = (uint64_t)(int64_t)deflateInit_(strm, (int)x[1], ver, (int)x[3]);
 +        strm->msg = NULL;
 +        break;
 +    }
 +    case THUNK_Z_DEFLATE_INIT2: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
++        const char *ver = NULL;
++        if (x[6]) {
++            (void)thunk_guest_strnlen(cs, x[6], 0, false);
++            ver = (const char *)g2h(cs, x[6]);
++        }
 +        strm->zalloc = NULL;
 +        strm->zfree = NULL;
 +        strm->opaque = NULL;
 +        x[0] = (uint64_t)(int64_t)deflateInit2_(
 +            strm, (int)x[1], (int)x[2], (int)x[3], (int)x[4], (int)x[5],
-+            (const char *)tg2h(cs, x[6]), (int)x[7]);
++            ver, (int)x[7]);
 +        strm->msg = NULL;
 +        break;
 +    }
 +    case THUNK_Z_DEFLATE: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
-+        Bytef *gin = strm->next_in;
-+        Bytef *gout = strm->next_out;
-+        strm->next_in = (Bytef *)tg2h(cs, (uint64_t)(uintptr_t)gin);
-+        strm->next_out = (Bytef *)tg2h(cs, (uint64_t)(uintptr_t)gout);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
++        uint64_t gin = (uint64_t)(uintptr_t)strm->next_in;
++        uint64_t gout = (uint64_t)(uintptr_t)strm->next_out;
++        strm->next_in = (strm->avail_in == 0)
++            ? (Bytef *)(gin ? g2h(cs, gin) : NULL)
++            : (Bytef *)thunk_g2h_opt(cs, gin, (size_t)strm->avail_in, VERIFY_READ);
++        strm->next_out = (strm->avail_out == 0)
++            ? (Bytef *)(gout ? g2h(cs, gout) : NULL)
++            : (Bytef *)thunk_g2h_opt(cs, gout, (size_t)strm->avail_out, VERIFY_WRITE);
 +        int r = deflate(strm, (int)x[1]);
 +        strm->next_in = (Bytef *)(uintptr_t)th2g(strm->next_in);
 +        strm->next_out = (Bytef *)(uintptr_t)th2g(strm->next_out);
@@ -833,13 +1006,15 @@
 +        break;
 +    }
 +    case THUNK_Z_DEFLATE_END: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
 +        x[0] = (uint64_t)(int64_t)deflateEnd(strm);
 +        strm->msg = NULL;
 +        break;
 +    }
 +    case THUNK_Z_DEFLATE_RESET: {
-+        z_streamp strm = (z_streamp)tg2h(cs, x[0]);
++        z_streamp strm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
 +        x[0] = (uint64_t)(int64_t)deflateReset(strm);
 +        strm->msg = NULL;
 +        break;
@@ -850,55 +1025,81 @@
 +        if (x[2] != 0) {
 +            x[0] = LZMA_OPTIONS_ERROR;
 +        } else {
++            uint64_t *memlimit = (uint64_t *)thunk_g2h_checked(
++                cs, x[0], sizeof(*memlimit), VERIFY_READ | VERIFY_WRITE);
++            size_t *in_pos = (size_t *)thunk_g2h_checked(
++                cs, x[4], sizeof(*in_pos), VERIFY_READ | VERIFY_WRITE);
++            size_t *out_pos = (size_t *)thunk_g2h_checked(
++                cs, x[7], sizeof(*out_pos), VERIFY_READ | VERIFY_WRITE);
++            const uint64_t *out_size_p = (const uint64_t *)thunk_g2h_checked(
++                cs, x[31], sizeof(*out_size_p), VERIFY_READ);
++            size_t in_size = (size_t)x[5];
++            size_t out_size = (size_t)*out_size_p;
++            const uint8_t *in = (in_size == 0) ? NULL
++                : (const uint8_t *)thunk_g2h_checked(cs, x[3], in_size, VERIFY_READ);
++            uint8_t *out = (out_size == 0) ? NULL
++                : (uint8_t *)thunk_g2h_checked(cs, x[6], out_size, VERIFY_WRITE);
 +            x[0] = (uint64_t)lzma_stream_buffer_decode(
-+                (uint64_t *)tg2h(cs, x[0]), (uint32_t)x[1], NULL,
-+                (const uint8_t *)tg2h(cs, x[3]), (size_t *)tg2h(cs, x[4]),
-+                (size_t)x[5], (uint8_t *)tg2h(cs, x[6]),
-+                (size_t *)tg2h(cs, x[7]), (size_t)(*(const uint64_t *)g2h(cs, x[31])));
++                memlimit, (uint32_t)x[1], NULL,
++                in, in_pos, in_size, out, out_pos, out_size);
 +        }
 +        break;
 +    case THUNK_L_EASY_BUF_ENCODE:
 +        if (x[2] != 0) {
 +            x[0] = LZMA_OPTIONS_ERROR;
 +        } else {
++            size_t *out_pos = (size_t *)thunk_g2h_checked(
++                cs, x[6], sizeof(*out_pos), VERIFY_READ | VERIFY_WRITE);
++            size_t in_size = (size_t)x[4];
++            size_t out_size = (size_t)x[7];
++            const uint8_t *in = (in_size == 0) ? NULL
++                : (const uint8_t *)thunk_g2h_checked(cs, x[3], in_size, VERIFY_READ);
++            uint8_t *out = (out_size == 0) ? NULL
++                : (uint8_t *)thunk_g2h_checked(cs, x[5], out_size, VERIFY_WRITE);
 +            x[0] = (uint64_t)lzma_easy_buffer_encode(
 +                (uint32_t)x[0], (lzma_check)x[1], NULL,
-+                (const uint8_t *)tg2h(cs, x[3]), (size_t)x[4],
-+                (uint8_t *)tg2h(cs, x[5]), (size_t *)tg2h(cs, x[6]),
-+                (size_t)x[7]);
++                in, in_size, out, out_pos, out_size);
 +        }
 +        break;
 +    case THUNK_L_STREAM_DECODER: {
-+        lzma_stream *strm = (lzma_stream *)tg2h(cs, x[0]);
++        lzma_stream *strm = (lzma_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
 +        x[0] = (strm->allocator != NULL)
 +             ? LZMA_OPTIONS_ERROR
 +             : (uint64_t)lzma_stream_decoder(strm, (uint64_t)x[1], (uint32_t)x[2]);
 +        break;
 +    }
 +    case THUNK_L_AUTO_DECODER: {
-+        lzma_stream *strm = (lzma_stream *)tg2h(cs, x[0]);
++        lzma_stream *strm = (lzma_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
 +        x[0] = (strm->allocator != NULL)
 +             ? LZMA_OPTIONS_ERROR
 +             : (uint64_t)lzma_auto_decoder(strm, (uint64_t)x[1], (uint32_t)x[2]);
 +        break;
 +    }
 +    case THUNK_L_ALONE_DECODER: {
-+        lzma_stream *strm = (lzma_stream *)tg2h(cs, x[0]);
++        lzma_stream *strm = (lzma_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
 +        x[0] = (strm->allocator != NULL)
 +             ? LZMA_OPTIONS_ERROR
 +             : (uint64_t)lzma_alone_decoder(strm, (uint64_t)x[1]);
 +        break;
 +    }
 +    case THUNK_L_CODE: {
-+        lzma_stream *strm = (lzma_stream *)tg2h(cs, x[0]);
++        lzma_stream *strm = (lzma_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
 +        if (strm->allocator != NULL) {
 +            x[0] = LZMA_OPTIONS_ERROR;
 +            break;
 +        }
-+        const uint8_t *gin = strm->next_in;
-+        uint8_t *gout = strm->next_out;
-+        strm->next_in = (const uint8_t *)tg2h(cs, (uint64_t)(uintptr_t)gin);
-+        strm->next_out = (uint8_t *)tg2h(cs, (uint64_t)(uintptr_t)gout);
++        uint64_t gin = (uint64_t)(uintptr_t)strm->next_in;
++        uint64_t gout = (uint64_t)(uintptr_t)strm->next_out;
++        strm->next_in = (strm->avail_in == 0)
++            ? (const uint8_t *)(gin ? g2h(cs, gin) : NULL)
++            : (const uint8_t *)thunk_g2h_opt(cs, gin, strm->avail_in, VERIFY_READ);
++        strm->next_out = (strm->avail_out == 0)
++            ? (uint8_t *)(gout ? g2h(cs, gout) : NULL)
++            : (uint8_t *)thunk_g2h_opt(cs, gout, strm->avail_out, VERIFY_WRITE);
 +        lzma_ret r = lzma_code(strm, (lzma_action)x[1]);
 +        strm->next_in = (const uint8_t *)(uintptr_t)th2g(strm->next_in);
 +        strm->next_out = (uint8_t *)(uintptr_t)th2g(strm->next_out);
@@ -906,7 +1107,8 @@
 +        break;
 +    }
 +    case THUNK_L_END: {
-+        lzma_stream *strm = (lzma_stream *)tg2h(cs, x[0]);
++        lzma_stream *strm = (lzma_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
 +        if (strm->allocator == NULL) {
 +            lzma_end(strm);
 +        }
@@ -914,16 +1116,22 @@
 +    }
 +
 +    /* ---- Batch 2c: libzstd.so.1 ---- */
-+    case THUNK_ZS_COMPRESS:
-+        x[0] = (uint64_t)ZSTD_compress(
-+            tg2h(cs, x[0]), (size_t)x[1],
-+            tg2h(cs, x[2]), (size_t)x[3], (int)x[4]);
++    case THUNK_ZS_COMPRESS: {
++        void *dst = (x[1] == 0) ? NULL
++            : thunk_g2h_checked(cs, x[0], (size_t)x[1], VERIFY_WRITE);
++        const void *src = (x[3] == 0) ? NULL
++            : thunk_g2h_checked(cs, x[2], (size_t)x[3], VERIFY_READ);
++        x[0] = (uint64_t)ZSTD_compress(dst, (size_t)x[1], src, (size_t)x[3], (int)x[4]);
 +        break;
-+    case THUNK_ZS_DECOMPRESS:
-+        x[0] = (uint64_t)ZSTD_decompress(
-+            tg2h(cs, x[0]), (size_t)x[1],
-+            tg2h(cs, x[2]), (size_t)x[3]);
++    }
++    case THUNK_ZS_DECOMPRESS: {
++        void *dst = (x[1] == 0) ? NULL
++            : thunk_g2h_checked(cs, x[0], (size_t)x[1], VERIFY_WRITE);
++        const void *src = (x[3] == 0) ? NULL
++            : thunk_g2h_checked(cs, x[2], (size_t)x[3], VERIFY_READ);
++        x[0] = (uint64_t)ZSTD_decompress(dst, (size_t)x[1], src, (size_t)x[3]);
 +        break;
++    }
 +    case THUNK_ZS_CREATE_DCTX:
 +        x[0] = zstd_alloc_handle(ZSTD_createDCtx());
 +        break;
@@ -934,10 +1142,15 @@
 +    }
 +    case THUNK_ZS_DECOMPRESS_DCTX: {
 +        ZSTD_DCtx *ctx = zstd_lookup_handle(x[0]);
-+        x[0] = ctx ? (uint64_t)ZSTD_decompressDCtx(
-+                         ctx, tg2h(cs, x[1]), (size_t)x[2],
-+                         tg2h(cs, x[3]), (size_t)x[4])
-+                   : (uint64_t)(-(int64_t)1);
++        if (!ctx) {
++            x[0] = (uint64_t)(-(int64_t)1);
++            break;
++        }
++        void *dst = (x[2] == 0) ? NULL
++            : thunk_g2h_checked(cs, x[1], (size_t)x[2], VERIFY_WRITE);
++        const void *src = (x[4] == 0) ? NULL
++            : thunk_g2h_checked(cs, x[3], (size_t)x[4], VERIFY_READ);
++        x[0] = (uint64_t)ZSTD_decompressDCtx(ctx, dst, (size_t)x[2], src, (size_t)x[4]);
 +        break;
 +    }
 +    case THUNK_ZS_CREATE_DSTREAM:
@@ -955,18 +1168,22 @@
 +    }
 +    case THUNK_ZS_DECOMPRESS_STREAM: {
 +        ZSTD_DStream *zds = zstd_lookup_handle(x[0]);
-+        ZSTD_outBuffer *gout = (ZSTD_outBuffer *)tg2h(cs, x[1]);
-+        ZSTD_inBuffer *gin = (ZSTD_inBuffer *)tg2h(cs, x[2]);
-+        if (!zds || !gout || !gin) {
++        if (!zds) {
 +            x[0] = (uint64_t)(-(int64_t)1);
 +            break;
 +        }
-+        ZSTD_outBuffer hout = {
-+            tg2h(cs, (uint64_t)(uintptr_t)gout->dst), gout->size, gout->pos
-+        };
-+        ZSTD_inBuffer hin = {
-+            tg2h(cs, (uint64_t)(uintptr_t)gin->src), gin->size, gin->pos
-+        };
++        ZSTD_outBuffer *gout = (ZSTD_outBuffer *)thunk_g2h_checked(
++            cs, x[1], sizeof(*gout), VERIFY_READ | VERIFY_WRITE);
++        ZSTD_inBuffer *gin = (ZSTD_inBuffer *)thunk_g2h_checked(
++            cs, x[2], sizeof(*gin), VERIFY_READ | VERIFY_WRITE);
++        void *dst = (gout->size == 0) ? NULL
++            : thunk_g2h_checked(cs, (uint64_t)(uintptr_t)gout->dst,
++                                gout->size, VERIFY_WRITE);
++        const void *src = (gin->size == 0) ? NULL
++            : thunk_g2h_checked(cs, (uint64_t)(uintptr_t)gin->src,
++                                gin->size, VERIFY_READ);
++        ZSTD_outBuffer hout = { dst, gout->size, gout->pos };
++        ZSTD_inBuffer hin = { src, gin->size, gin->pos };
 +        size_t r = ZSTD_decompressStream(zds, &hout, &hin);
 +        gout->pos = hout.pos;
 +        gin->pos = hin.pos;

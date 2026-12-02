@@ -27,6 +27,7 @@ const ABI_X86_64: string = 'x86_64';
 const ROOTFS_MIN_BYTES: number = 28000000;
 const STAGE_TIMEOUT_MS: number = 180000;
 const STAGE_POLL_MS: number = 400;
+const ENABLE_STATIC_SELFTEST: boolean = false;
 
 export type ResetStatusSink = (status: string) => void;
 
@@ -139,16 +140,22 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
       await fileIo.rename(tmpDest, dest);
     };
     await installRaw('ssl/cacert.pem', `${sysroot}/etc/ssl/certs/ca-certificates.crt`, true);
-    await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);
-    await installRaw('scripts/e2e_journey.sh', `${sysroot}/usr/local/bin/e2e_journey.sh`, true);
-    await installRaw('scripts/vt_visual_check.sh', `${sysroot}/usr/local/bin/vt_visual_check.sh`, true);
-    // Static svc-gate regression assets (experiment builds only).
     try {
-      await installRaw('tests/static-gate/starcheck.sh', `${sysroot}/usr/local/bin/starcheck.sh`, true);
-      await installRaw('tests/static-gate/staticgate-go', `${sysroot}/usr/local/bin/staticgate-go`, true);
-      await installRaw('tests/static-gate/staticgate-asm', `${sysroot}/usr/local/bin/staticgate-asm`, true);
+      await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, true);
+      await installRaw('scripts/e2e_journey.sh', `${sysroot}/usr/local/bin/e2e_journey.sh`, true);
+      await installRaw('scripts/vt_visual_check.sh', `${sysroot}/usr/local/bin/vt_visual_check.sh`, true);
     } catch (_err) {
-      hilog.info(DOMAIN, TAG, 'static-gate assets absent from rawfile');
+      hilog.info(DOMAIN, TAG, 'debug scripts absent from rawfile');
+    }
+    // Static svc-gate regression assets (explicitly enabled debug builds only).
+    if (ENABLE_STATIC_SELFTEST) {
+      try {
+        await installRaw('tests/static-gate/starcheck.sh', `${sysroot}/usr/local/bin/starcheck.sh`, true);
+        await installRaw('tests/static-gate/staticgate-go', `${sysroot}/usr/local/bin/staticgate-go`, true);
+        await installRaw('tests/static-gate/staticgate-asm', `${sysroot}/usr/local/bin/staticgate-asm`, true);
+      } catch (_err) {
+        hilog.info(DOMAIN, TAG, 'static-gate assets absent from rawfile');
+      }
     }
     if (isX86(abi)) {
       // The emulator runs the stock Ubuntu glibc; only the libc-level fs shim
@@ -207,17 +214,92 @@ async function waitForRootfsStage(): Promise<void> {
   throw new Error('rootfs 解包超时');
 }
 
+/**
+ * Transactional rootfs replacement: protects /root, atomically parks the old
+ * sysroot for rollback, extracts & verifies the bundled rootfs, restores /root
+ * and runtime libraries, and only then deletes the parked old sysroot.
+ */
+async function replaceSysrootTransactionalAsync(ctx: common.UIAbilityContext, abi: string,
+  preserveRoot: boolean, removeStaleArchive: boolean, onStatus?: ResetStatusSink): Promise<void> {
+  const filesDir = ctx.filesDir;
+  const sysroot = `${filesDir}/sysroot`;
+  const stamp = Date.now();
+  const oldSysroot = `${filesDir}/sysroot.old-${stamp}`;
+  const preservedRoot = `${filesDir}/root-preserved-${stamp}`;
+  let movedRoot = false;
+  let movedSysroot = false;
+
+  try {
+    if (preserveRoot && (await exists(`${sysroot}/root`))) {
+      onStatus?.('正在保护 /root 个人目录…');
+      await fileIo.rename(`${sysroot}/root`, preservedRoot);
+      movedRoot = true;
+    }
+    onStatus?.('正在备份旧环境…');
+    if (await exists(sysroot)) {
+      await fileIo.rename(sysroot, oldSysroot);
+      movedSysroot = true;
+    }
+    if (removeStaleArchive) {
+      const archive = `${filesDir}/rootfs-${abi}.tar.gz`;
+      if (await exists(archive)) {
+        await fileIo.unlink(archive);
+      }
+    }
+
+    onStatus?.('正在解包内置 Ubuntu rootfs…');
+    termBridge.prepareRuntimeAbi(sysroot, abi);
+    const archive = await ensureRootfsArchiveAsync(ctx, abi);
+    if (!termBridge.startRootfsStage(archive, sysroot)) {
+      throw new Error('rootfs 解包启动失败（可能已有解包任务在运行）');
+    }
+    await waitForRootfsStage();
+    await writeText(`${sysroot}/.starshell-rootfs-version`, `${ROOTFS_VERSION}\n`);
+
+    if (movedRoot) {
+      onStatus?.('正在恢复 /root 个人目录…');
+      await removePath(`${sysroot}/root`);
+      await fileIo.rename(preservedRoot, `${sysroot}/root`);
+      movedRoot = false;
+    }
+    onStatus?.('正在恢复运行库与脚本…');
+    await stageRuntimeAsync(ctx, abi);
+    runtimeState().rootfsError = '';
+    runtimeState().rootfsStaged = true;
+    if (movedSysroot) {
+      fileIo.rmdir(oldSysroot).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'async rmdir old sysroot failed: %{public}s', JSON.stringify(err));
+      });
+    }
+  } catch (err) {
+    hilog.error(DOMAIN, TAG, 'transactional rootfs replace failed: %{public}s', JSON.stringify(err));
+    onStatus?.('操作失败，正在回退旧环境…');
+    await removePath(sysroot);
+    if (movedSysroot && (await exists(oldSysroot))) {
+      try {
+        await fileIo.rename(oldSysroot, sysroot);
+      } catch (renameErr) {
+        hilog.error(DOMAIN, TAG, 'restore old sysroot failed: %{public}s', JSON.stringify(renameErr));
+      }
+    }
+    if (movedRoot && (await exists(preservedRoot)) && (await exists(`${sysroot}/root`))) {
+      await removePath(`${sysroot}/root`);
+    }
+    if (movedRoot && (await exists(preservedRoot)) && (await exists(sysroot))) {
+      try {
+        await fileIo.rename(preservedRoot, `${sysroot}/root`);
+      } catch (restoreErr) {
+        hilog.error(DOMAIN, TAG, 'restore /root failed: %{public}s', JSON.stringify(restoreErr));
+      }
+    }
+    throw err as Error;
+  }
+}
+
 /** Initial startup path: version bump handling + async staging. */
 export async function initRuntimeAsync(ctx: common.UIAbilityContext, abi: string): Promise<void> {
   const filesDir = ctx.filesDir;
   const sysroot = `${filesDir}/sysroot`;
-  try {
-    if (!termBridge.prepareRuntimeAbi(sysroot, abi)) {
-      hilog.error(DOMAIN, TAG, 'prepareRuntimeAbi failed for %{public}s', abi);
-    }
-  } catch (err) {
-    hilog.error(DOMAIN, TAG, 'prepareRuntimeAbi threw: %{public}s', JSON.stringify(err));
-  }
   const versionPath = `${sysroot}/.starshell-rootfs-version`;
   let versionMatch = false;
   try {
@@ -227,32 +309,33 @@ export async function initRuntimeAsync(ctx: common.UIAbilityContext, abi: string
   } catch (_err) {
     versionMatch = false;
   }
-  if (!versionMatch) {
-    const oldSysroot = `${filesDir}/sysroot.old-${Date.now()}`;
+
+  if (!versionMatch && (await exists(`${sysroot}/.starshell-rootfs`))) {
+    hilog.info(DOMAIN, TAG, 'upgrading existing sysroot -> %{public}s (preserving /root)', ROOTFS_VERSION);
     try {
-      if (await fileIo.access(sysroot)) {
-        await fileIo.rename(sysroot, oldSysroot);
-        hilog.info(DOMAIN, TAG, 'moved old sysroot for rootfs upgrade -> %{public}s', ROOTFS_VERSION);
-        fileIo.rmdir(oldSysroot).catch((err: Error) => {
-          hilog.warn(DOMAIN, TAG, 'async rmdir old sysroot failed: %{public}s', JSON.stringify(err));
-        });
-      }
+      await replaceSysrootTransactionalAsync(ctx, abi, true, true);
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'move old sysroot failed: %{public}s', JSON.stringify(err));
+      hilog.error(DOMAIN, TAG, 'rootfs upgrade rolled back: %{public}s', JSON.stringify(err));
+      runtimeState().rootfsError = 'rootfs 升级失败，已回退旧环境';
     }
-    const archive = `${filesDir}/rootfs-${abi}.tar.gz`;
-    try {
-      if (await fileIo.access(archive)) {
-        await fileIo.unlink(archive);
-      }
-    } catch (_err) {
-      // Ignore if archive does not exist.
+    if (ENABLE_STATIC_SELFTEST) {
+      maybeRunStaticSelftest(ctx);
     }
-    termBridge.prepareRuntimeAbi(sysroot, abi);
+    return;
+  }
+
+  try {
+    if (!termBridge.prepareRuntimeAbi(sysroot, abi)) {
+      hilog.error(DOMAIN, TAG, 'prepareRuntimeAbi failed for %{public}s', abi);
+    }
+  } catch (err) {
+    hilog.error(DOMAIN, TAG, 'prepareRuntimeAbi threw: %{public}s', JSON.stringify(err));
   }
   await stageRuntimeAsync(ctx, abi);
   await ensureRootfsAsync(ctx, abi);
-  maybeRunStaticSelftest(ctx);
+  if (ENABLE_STATIC_SELFTEST) {
+    maybeRunStaticSelftest(ctx);
+  }
 }
 
 /** Regression scaffolding: run the staged guest self-check once (experiment assets only). */
@@ -316,14 +399,6 @@ export async function ensureRootfsAsync(ctx: common.UIAbilityContext, abi: strin
  */
 export async function resetLinuxEnvironment(ctx: common.UIAbilityContext, abi: string,
   preserveRoot: boolean, onStatus: ResetStatusSink): Promise<void> {
-  const filesDir = ctx.filesDir;
-  const sysroot = `${filesDir}/sysroot`;
-  const stamp = Date.now();
-  const oldSysroot = `${filesDir}/sysroot.old-${stamp}`;
-  const preservedRoot = `${filesDir}/root-preserved-${stamp}`;
-  let movedRoot = false;
-  let movedSysroot = false;
-
   onStatus('正在关闭全部会话…');
   termBridge.closeAllSessions();
   for (let i = 0; i < 20; i++) {
@@ -337,72 +412,7 @@ export async function resetLinuxEnvironment(ctx: common.UIAbilityContext, abi: s
     }
   }
 
-  try {
-    if (preserveRoot && (await exists(`${sysroot}/root`))) {
-      onStatus('正在保护 /root 个人目录…');
-      await fileIo.rename(`${sysroot}/root`, preservedRoot);
-      movedRoot = true;
-    }
-    onStatus('正在备份旧环境…');
-    if (await exists(sysroot)) {
-      await fileIo.rename(sysroot, oldSysroot);
-      movedSysroot = true;
-    }
-    // The renamed old sysroot is the rollback source; it must survive until the
-    // replacement is fully extracted, restored and staged.
-
-    onStatus('正在解包内置 Ubuntu rootfs…');
-    termBridge.prepareRuntimeAbi(sysroot, abi);
-    const archive = await ensureRootfsArchiveAsync(ctx, abi);
-    if (!termBridge.startRootfsStage(archive, sysroot)) {
-      throw new Error('rootfs 解包启动失败（可能已有解包任务在运行）');
-    }
-    await waitForRootfsStage();
-    // Only a verified extraction may claim the bundled version; writing it
-    // earlier would make the next launch treat a half-written sysroot as done.
-    await writeText(`${sysroot}/.starshell-rootfs-version`, `${ROOTFS_VERSION}\n`);
-
-    if (movedRoot) {
-      onStatus('正在恢复 /root 个人目录…');
-      await removePath(`${sysroot}/root`);
-      await fileIo.rename(preservedRoot, `${sysroot}/root`);
-      movedRoot = false;
-    }
-    onStatus('正在恢复运行库与脚本…');
-    await stageRuntimeAsync(ctx, abi);
-    runtimeState().rootfsError = '';
-    runtimeState().rootfsStaged = true;
-    // The replacement environment is complete, so the parked old sysroot can be
-    // collected now; until this point it was kept for rollback.
-    if (movedSysroot) {
-      fileIo.rmdir(oldSysroot).catch((err: Error) => {
-        hilog.warn(DOMAIN, TAG, 'async rmdir old sysroot failed: %{public}s', JSON.stringify(err));
-      });
-    }
-
-    onStatus('正在启动新会话…');
-    termBridge.createTab();
-  } catch (err) {
-    hilog.error(DOMAIN, TAG, 'reset Linux environment failed: %{public}s', JSON.stringify(err));
-    onStatus('重置失败，正在回退旧环境…');
-    await removePath(sysroot);
-    if (movedSysroot && (await exists(oldSysroot))) {
-      try {
-        await fileIo.rename(oldSysroot, sysroot);
-      } catch (renameErr) {
-        hilog.error(DOMAIN, TAG, 'restore old sysroot failed: %{public}s', JSON.stringify(renameErr));
-      }
-    }
-    if (movedRoot && (await exists(preservedRoot)) && (await exists(`${sysroot}/root`))) {
-      await removePath(`${sysroot}/root`);
-    }
-    if (movedRoot && (await exists(preservedRoot)) && (await exists(sysroot))) {
-      try {
-        await fileIo.rename(preservedRoot, `${sysroot}/root`);
-      } catch (restoreErr) {
-        hilog.error(DOMAIN, TAG, 'restore /root failed: %{public}s', JSON.stringify(restoreErr));
-      }
-    }
-    throw err as Error;
-  }
+  await replaceSysrootTransactionalAsync(ctx, abi, preserveRoot, false, onStatus);
+  onStatus('正在启动新会话…');
+  termBridge.createTab();
 }

@@ -56,53 +56,24 @@ static void selftest_install_seccomp(void) {
     (void)prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
 }
 
-static void selftest_setenv(const char *key, const char *value) {
-    if (value && *value) setenv(key, value, 1);
-}
-
-/* Child: identical guest environment to a normal session, stdio on the pipe. */
-static void selftest_child(const char *files_dir, const char *sysroot,
-                           const char *bash_host, const char *script_guest,
-                           int wfd) {
+/* Child: identical guest environment to a normal session, stdio on the pipe.
+ * Runs in a post-fork child of a multi-threaded process: async-signal-safe
+ * calls only (no setenv, malloc, stdio, or snprintf). */
+static void selftest_child(const char *sysroot, const char *bash_host,
+                           const char *script_guest, int wfd,
+                           char *const envp[]) {
     (void)setsid();
     if (dup2(wfd, STDOUT_FILENO) < 0 || dup2(wfd, STDERR_FILENO) < 0) _exit(120);
     if (wfd > STDERR_FILENO) close(wfd);
 
-    char path[PATH_MAX];
-    selftest_setenv("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-    selftest_setenv("HOME", "/root");
-    selftest_setenv("PWD", "/root");
-    selftest_setenv("TMPDIR", "/tmp");
-    selftest_setenv("SHELL", "/bin/bash");
-    selftest_setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
-    selftest_setenv("LANG", "C.UTF-8");
-    selftest_setenv("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
-    selftest_setenv("TERM", "xterm-256color");
-    selftest_setenv("COLUMNS", "120");
-    selftest_setenv("LINES", "30");
-    selftest_setenv("STARSHELL_SYSROOT", sysroot);
-    selftest_setenv("STARSHELL_FAKE_ROOT", "1");
-    selftest_setenv("STARSHELL_STATIC_GATE_DBG", "1");
-
-    snprintf(path, sizeof(path), "%s/glibc-ohos", files_dir);
-    selftest_setenv("STARSHELL_GLIBC_DIR", path);
-    {
-        char ld_path[PATH_MAX * 4];
-        snprintf(ld_path, sizeof(ld_path),
-                 "%s:%s/lib:%s/lib64:%s/lib/aarch64-linux-gnu:%s/usr/lib:%s/usr/lib/aarch64-linux-gnu",
-                 path, sysroot, sysroot, sysroot, sysroot, sysroot);
-        selftest_setenv("LD_LIBRARY_PATH", ld_path);
-        char preload[PATH_MAX];
-        snprintf(preload, sizeof(preload), "%s/libfs_shim_glibc.so", path);
-        selftest_setenv("LD_PRELOAD", preload);
-    }
     (void)chdir(sysroot);
     syscall(SYS_prctl, 0x6a6974L, 0, 0, 0, 0);
     selftest_install_seccomp();
 
     char *argv[] = {"/bin/bash", (char *)script_guest, NULL};
-    int rc = starshell_elf_load_and_exec(bash_host, 2, argv, environ);
-    dprintf(STDERR_FILENO, "[selftest] ELF loader failed rc=%d errno=%d\n", rc, errno);
+    (void)starshell_elf_load_and_exec(bash_host, 2, argv, envp);
+    static const char fail_msg[] = "[selftest] ELF loader failed\n";
+    (void)write(STDERR_FILENO, fail_msg, sizeof(fail_msg) - 1);
     _exit(126);
 }
 
@@ -123,6 +94,39 @@ int starshell_selftest_run(const char *files_dir, const char *sysroot) {
     (void)chmod(script_host, 0755);
     (void)chmod(go_host, 0755);
 
+    /* Build guest envp in the parent before fork() to keep child async-signal-safe. */
+    char env_sysroot[PATH_MAX + 32];
+    char env_glibc[PATH_MAX + 32];
+    char env_ld[PATH_MAX * 4 + 32];
+    char env_preload[PATH_MAX + 48];
+    snprintf(env_sysroot, sizeof(env_sysroot), "STARSHELL_SYSROOT=%s", sysroot);
+    snprintf(env_glibc, sizeof(env_glibc), "STARSHELL_GLIBC_DIR=%s/glibc-ohos", files_dir);
+    snprintf(env_ld, sizeof(env_ld),
+             "LD_LIBRARY_PATH=%s/glibc-ohos:%s/lib:%s/lib64:%s/lib/aarch64-linux-gnu:%s/usr/lib:%s/usr/lib/aarch64-linux-gnu",
+             files_dir, sysroot, sysroot, sysroot, sysroot, sysroot);
+    snprintf(env_preload, sizeof(env_preload), "LD_PRELOAD=%s/glibc-ohos/libfs_shim_glibc.so", files_dir);
+
+    char *const envp[] = {
+        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME=/root",
+        "PWD=/root",
+        "TMPDIR=/tmp",
+        "SHELL=/bin/bash",
+        "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+        "LANG=C.UTF-8",
+        "GLIBC_TUNABLES=glibc.pthread.rseq=0",
+        "TERM=xterm-256color",
+        "COLUMNS=120",
+        "LINES=30",
+        "STARSHELL_FAKE_ROOT=1",
+        "STARSHELL_STATIC_GATE_DBG=1",
+        env_sysroot,
+        env_glibc,
+        env_ld,
+        env_preload,
+        NULL,
+    };
+
     int pfd[2];
     if (pipe(pfd) != 0) return -errno;
     pid_t pid = fork();
@@ -134,7 +138,7 @@ int starshell_selftest_run(const char *files_dir, const char *sysroot) {
     }
     if (pid == 0) {
         close(pfd[0]);
-        selftest_child(files_dir, sysroot, bash_host, "/usr/local/bin/starcheck.sh", pfd[1]);
+        selftest_child(sysroot, bash_host, "/usr/local/bin/starcheck.sh", pfd[1], envp);
     }
     close(pfd[1]);
 

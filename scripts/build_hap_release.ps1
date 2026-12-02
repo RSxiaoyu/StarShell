@@ -21,9 +21,16 @@ $parkedRootfs = Join-Path $root "entry\rawfile-x86_64-parked"
 # The x86_64 guest glibc shim (~160 KiB) is dead weight in an arm64-only HAP.
 $x86Glibc = Join-Path $root "entry\src\main\resources\rawfile\glibc-x86_64"
 $parkedGlibc = Join-Path $root "entry\rawfile-glibc-x86_64-parked"
+# Static-gate test binaries (~1.63 MiB) and debug scripts are excluded from release HAPs.
+$rawTests = Join-Path $root "entry\src\main\resources\rawfile\tests"
+$parkedTests = Join-Path $root "entry\rawfile-tests-parked"
+$rawScripts = Join-Path $root "entry\src\main\resources\rawfile\scripts"
+$parkedScripts = Join-Path $root "entry\rawfile-scripts-parked"
 $restored = $false
 $restoredRootfs = $false
 $restoredGlibc = $false
+$restoredTests = $false
+$restoredScripts = $false
 try {
     if (Test-Path $x86) {
         if (Test-Path $parked) { Remove-Item -Recurse -Force $parked }
@@ -39,6 +46,16 @@ try {
         if (Test-Path $parkedGlibc) { Remove-Item -Recurse -Force $parkedGlibc }
         Move-Item $x86Glibc $parkedGlibc
         Write-Host "==> parked x86_64 guest glibc shim for release packaging" -ForegroundColor Yellow
+    }
+    if (Test-Path $rawTests) {
+        if (Test-Path $parkedTests) { Remove-Item -Recurse -Force $parkedTests }
+        Move-Item $rawTests $parkedTests
+        Write-Host "==> parked rawfile/tests for release packaging" -ForegroundColor Yellow
+    }
+    if (Test-Path $rawScripts) {
+        if (Test-Path $parkedScripts) { Remove-Item -Recurse -Force $parkedScripts }
+        Move-Item $rawScripts $parkedScripts
+        Write-Host "==> parked rawfile/scripts for release packaging" -ForegroundColor Yellow
     }
     Write-Host "==> clean + assemble release HAP" -ForegroundColor Cyan
     & devecocli build clean
@@ -58,9 +75,17 @@ finally {
         Move-Item $parkedGlibc $x86Glibc
         $restoredGlibc = $true
     }
+    if ((Test-Path $parkedTests) -and -not (Test-Path $rawTests)) {
+        Move-Item $parkedTests $rawTests
+        $restoredTests = $true
+    }
+    if ((Test-Path $parkedScripts) -and -not (Test-Path $rawScripts)) {
+        Move-Item $parkedScripts $rawScripts
+        $restoredScripts = $true
+    }
 }
 
 $hap = Join-Path $root "entry\build\default\outputs\default\entry-default-signed.hap"
 if (-not (Test-Path $hap)) { throw "signed HAP not found: $hap" }
 $size = [math]::Round((Get-Item $hap).Length / 1MB, 2)
-Write-Host ("==> release HAP: {0} ({1} MiB, x86_64 libs {2}, x86_64 rootfs {3}, x86_64 guest glibc {4})" -f $hap, $size, $(if ($restored) { "excluded" } else { "included" }), $(if ($restoredRootfs) { "excluded" } else { "included" }), $(if ($restoredGlibc) { "excluded" } else { "included" })) -ForegroundColor Green
+Write-Host ("==> release HAP: {0} ({1} MiB, x86_64 libs {2}, x86_64 rootfs {3}, x86_64 guest glibc {4}, tests {5}, scripts {6})" -f $hap, $size, $(if ($restored) { "excluded" } else { "included" }), $(if ($restoredRootfs) { "excluded" } else { "included" }), $(if ($restoredGlibc) { "excluded" } else { "included" }), $(if ($restoredTests) { "excluded" } else { "included" }), $(if ($restoredScripts) { "excluded" } else { "included" })) -ForegroundColor Green

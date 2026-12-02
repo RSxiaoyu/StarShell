@@ -144,7 +144,7 @@ if [ ! -d "$SRC/qemu/linux-user" ]; then
   for p in "$HERE"/patches/upstream/*.patch "$HERE"/patches/*.patch; do
     [ -e "$p" ] || continue
     echo "==> apply $(basename "$p")"
-    ( cd "$SRC/qemu" && patch -p1 -s < "$p" )
+    ( cd "$SRC/qemu" && tr -d '\r' < "$p" | patch -p1 -s )
   done
 fi
 
