@@ -166,9 +166,9 @@ PGO_CFLAGS=""
 PGO_LDFLAGS=""
 case "${QEMU_PGO_MODE:-none}" in
   gen)
-    PGO_DIR="${QEMU_PGO_DIR:-/data/storage/el2/base/haps/entry/cache/qemu-pgo/%m_%p.profraw}"
+    PGO_DIR="${QEMU_PGO_DIR:-/data/storage/el2/base/haps/entry/cache/qemu-pgo}"
     PGO_CFLAGS=" -fprofile-generate=$PGO_DIR"
-    PGO_LDFLAGS=" -fprofile-generate=$PGO_DIR"
+    PGO_LDFLAGS=" -fprofile-generate=$PGO_DIR -Wl,-u,__llvm_profile_write_file"
     echo "==> QEMU PGO instrumentation enabled (dir=$PGO_DIR)"
     ;;
   use)

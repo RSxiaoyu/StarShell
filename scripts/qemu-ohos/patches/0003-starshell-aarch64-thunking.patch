@@ -89,7 +89,7 @@
 +#endif
 --- /dev/null	2026-12-01 22:25:33.409616352 +0800
 +++ b/linux-user/starshell_thunk.c	2026-12-01 22:25:34.676316338 +0800
-@@ -0,0 +1,2278 @@
+@@ -0,0 +1,2431 @@
 +#include "qemu/osdep.h"
 +#include "qemu.h"
 +#include "user-internals.h"
@@ -1090,6 +1090,68 @@
 +    }
 +}
 +
++#define THUNK_MMAP_CACHE_SLOTS 16
++#define THUNK_MAX_CACHED_PHDRS 16
++
++typedef struct {
++    uint64_t st_value;
++    uint64_t st_size;
++    uint16_t tid;
++    uint8_t is_ifunc;
++} thunk_cached_sym_t;
++
++typedef struct {
++    bool valid;
++    uint64_t dev;
++    uint64_t ino;
++    uint64_t size;
++    int64_t mtime_sec;
++    int64_t mtime_nsec;
++    uint16_t nphdrs;
++    struct {
++        uint64_t p_offset;
++        uint64_t p_filesz;
++        uint64_t p_vaddr;
++    } phdrs[THUNK_MAX_CACHED_PHDRS];
++    uint32_t nsyms;
++    thunk_cached_sym_t *syms;
++} thunk_mmap_cache_entry_t;
++
++static thunk_mmap_cache_entry_t g_mmap_cache[THUNK_MMAP_CACHE_SLOTS];
++
++static void thunk_patch_cached_entry(const thunk_mmap_cache_entry_t *entry,
++                                     off_t offset, abi_ulong len,
++                                     abi_ulong mapped_va)
++{
++    bool found_seg = false;
++    uint64_t seg_vaddr_at_off = 0;
++    for (uint16_t i = 0; i < entry->nphdrs; i++) {
++        if ((uint64_t)offset >= entry->phdrs[i].p_offset &&
++            (uint64_t)offset < entry->phdrs[i].p_offset + entry->phdrs[i].p_filesz) {
++            seg_vaddr_at_off = entry->phdrs[i].p_vaddr +
++                               ((uint64_t)offset - entry->phdrs[i].p_offset);
++            found_seg = true;
++            break;
++        }
++    }
++    if (!found_seg) {
++        return;
++    }
++    uint64_t load_bias = (uint64_t)mapped_va - seg_vaddr_at_off;
++    for (uint32_t i = 0; i < entry->nsyms; i++) {
++        const thunk_cached_sym_t *cs = &entry->syms[i];
++        uint64_t guest_va = load_bias + cs->st_value;
++        if ((cs->st_size == 0 || cs->st_size >= 8) &&
++            guest_va >= (uint64_t)mapped_va &&
++            guest_va + 8 <= (uint64_t)mapped_va + (uint64_t)len) {
++            uint16_t imm = cs->is_ifunc
++                               ? (THUNK_MAGIC_IFUNC_BASE + cs->tid)
++                               : (THUNK_MAGIC_CALL_BASE + cs->tid);
++            patch_guest_entry((abi_ulong)guest_va, A64_HLT(imm), A64_INSN_RET);
++        }
++    }
++}
++
 +void starshell_thunk_on_mmap(int fd, off_t offset, abi_ulong len,
 +                             abi_ulong mapped_va)
 +{
@@ -1098,9 +1160,38 @@
 +    ssize_t plen;
 +    const char *base;
 +    const thunk_sym_t *table = NULL;
++    struct stat st;
++    bool have_stat;
 +
 +    if (!starshell_active() || fd < 0 || len < 8) {
 +        return;
++    }
++    have_stat = (fstat(fd, &st) == 0);
++    if (have_stat) {
++        const thunk_mmap_cache_entry_t *hit = NULL;
++        abi_ulong stub_page = 0;
++        pthread_mutex_lock(&g_thunk_lock);
++        for (int i = 0; i < THUNK_MMAP_CACHE_SLOTS; i++) {
++            if (!g_mmap_cache[i].valid) {
++                break;
++            }
++            if (g_mmap_cache[i].dev == (uint64_t)st.st_dev &&
++                g_mmap_cache[i].ino == (uint64_t)st.st_ino &&
++                g_mmap_cache[i].size == (uint64_t)st.st_size &&
++                g_mmap_cache[i].mtime_sec == (int64_t)st.st_mtim.tv_sec &&
++                g_mmap_cache[i].mtime_nsec == (int64_t)st.st_mtim.tv_nsec) {
++                hit = &g_mmap_cache[i];
++                stub_page = ensure_stub_page_locked();
++                break;
++            }
++        }
++        pthread_mutex_unlock(&g_thunk_lock);
++        if (hit) {
++            if (stub_page) {
++                thunk_patch_cached_entry(hit, offset, len, mapped_va);
++            }
++            return;
++        }
 +    }
 +    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
 +    plen = readlink(fd_path, host_path, sizeof(host_path) - 1);
@@ -1153,13 +1244,26 @@
 +
 +    bool found_seg = false;
 +    uint64_t seg_vaddr_at_off = 0;
++    uint16_t cached_nphdrs = 0;
++    struct {
++        uint64_t p_offset;
++        uint64_t p_filesz;
++        uint64_t p_vaddr;
++    } cached_phdrs[THUNK_MAX_CACHED_PHDRS];
 +    for (int i = 0; i < ehdr.e_phnum; i++) {
-+        if (phdrs[i].p_type == PT_LOAD &&
-+            (uint64_t)offset >= phdrs[i].p_offset &&
-+            (uint64_t)offset < phdrs[i].p_offset + phdrs[i].p_filesz) {
-+            seg_vaddr_at_off = phdrs[i].p_vaddr + ((uint64_t)offset - phdrs[i].p_offset);
-+            found_seg = true;
-+            break;
++        if (phdrs[i].p_type == PT_LOAD) {
++            if (cached_nphdrs < THUNK_MAX_CACHED_PHDRS) {
++                cached_phdrs[cached_nphdrs].p_offset = phdrs[i].p_offset;
++                cached_phdrs[cached_nphdrs].p_filesz = phdrs[i].p_filesz;
++                cached_phdrs[cached_nphdrs].p_vaddr = phdrs[i].p_vaddr;
++                cached_nphdrs++;
++            }
++            if (!found_seg &&
++                (uint64_t)offset >= phdrs[i].p_offset &&
++                (uint64_t)offset < phdrs[i].p_offset + phdrs[i].p_filesz) {
++                seg_vaddr_at_off = phdrs[i].p_vaddr + ((uint64_t)offset - phdrs[i].p_offset);
++                found_seg = true;
++            }
 +        }
 +    }
 +    g_free(phdrs);
@@ -1215,6 +1319,9 @@
 +        return;
 +    }
 +
++    thunk_cached_sym_t *csyms = g_new0(thunk_cached_sym_t, THUNK_COUNT + 64);
++    uint32_t ncsyms = 0;
++    uint32_t csy_cap = THUNK_COUNT + 64;
 +    for (size_t i = 0; i < nsyms; i++) {
 +        uint8_t st_type = ELF64_ST_TYPE(syms[i].st_info);
 +        if (syms[i].st_shndx == SHN_UNDEF || syms[i].st_value == 0) {
@@ -1237,6 +1344,15 @@
 +        if (!tid) {
 +            continue;
 +        }
++        if (ncsyms >= csy_cap) {
++            csy_cap *= 2;
++            csyms = g_renew(thunk_cached_sym_t, csyms, csy_cap);
++        }
++        csyms[ncsyms].st_value = syms[i].st_value;
++        csyms[ncsyms].st_size = syms[i].st_size;
++        csyms[ncsyms].tid = tid;
++        csyms[ncsyms].is_ifunc = (st_type == STT_GNU_IFUNC) ? 1 : 0;
++        ncsyms++;
 +        uint64_t guest_va = load_bias + syms[i].st_value;
 +        if ((syms[i].st_size == 0 || syms[i].st_size >= 8) &&
 +            guest_va >= (uint64_t)mapped_va &&
@@ -1246,6 +1362,43 @@
 +                               : (THUNK_MAGIC_CALL_BASE + tid);
 +            patch_guest_entry((abi_ulong)guest_va, A64_HLT(imm), A64_INSN_RET);
 +        }
++    }
++
++    if (have_stat && cached_nphdrs > 0) {
++        bool stored = false;
++        pthread_mutex_lock(&g_thunk_lock);
++        for (int i = 0; i < THUNK_MMAP_CACHE_SLOTS; i++) {
++            if (g_mmap_cache[i].valid &&
++                g_mmap_cache[i].dev == (uint64_t)st.st_dev &&
++                g_mmap_cache[i].ino == (uint64_t)st.st_ino &&
++                g_mmap_cache[i].size == (uint64_t)st.st_size &&
++                g_mmap_cache[i].mtime_sec == (int64_t)st.st_mtim.tv_sec &&
++                g_mmap_cache[i].mtime_nsec == (int64_t)st.st_mtim.tv_nsec) {
++                stored = true;
++                break;
++            }
++            if (!g_mmap_cache[i].valid) {
++                g_mmap_cache[i].valid = true;
++                g_mmap_cache[i].dev = (uint64_t)st.st_dev;
++                g_mmap_cache[i].ino = (uint64_t)st.st_ino;
++                g_mmap_cache[i].size = (uint64_t)st.st_size;
++                g_mmap_cache[i].mtime_sec = (int64_t)st.st_mtim.tv_sec;
++                g_mmap_cache[i].mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
++                g_mmap_cache[i].nphdrs = cached_nphdrs;
++                memcpy(g_mmap_cache[i].phdrs, cached_phdrs,
++                       cached_nphdrs * sizeof(cached_phdrs[0]));
++                g_mmap_cache[i].nsyms = ncsyms;
++                g_mmap_cache[i].syms = csyms;
++                stored = true;
++                break;
++            }
++        }
++        pthread_mutex_unlock(&g_thunk_lock);
++        if (!stored) {
++            g_free(csyms);
++        }
++    } else {
++        g_free(csyms);
 +    }
 +
 +    g_free(syms);
