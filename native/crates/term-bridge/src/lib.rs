@@ -1073,6 +1073,8 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
         surface_valid: true,
         known_kitty_images: HashMap::new(),
         last_error,
+        pump_buf: vec![0u8; 65536],
+        pump_norm: Vec::with_capacity(65536 + 256),
     })
 }
 

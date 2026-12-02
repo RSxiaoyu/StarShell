@@ -196,6 +196,8 @@ pub struct AppState {
     pub surface_valid: bool,
     pub known_kitty_images: HashMap<u32, (u64, u32, u32)>,
     pub last_error: Option<String>,
+    pub pump_buf: Vec<u8>,
+    pub pump_norm: Vec<u8>,
 }
 
 impl AppState {
@@ -261,8 +263,11 @@ impl AppState {
 
     pub fn pump_all_tabs(&mut self) -> bool {
         let mut has_more = false;
-        let mut buf = vec![0u8; 65536];
-        let mut normalized = Vec::with_capacity(65536 + 256);
+        if self.pump_buf.len() < 65536 {
+            self.pump_buf.resize(65536, 0);
+        }
+        let buf = &mut self.pump_buf;
+        let normalized = &mut self.pump_norm;
         for idx in 0..self.tabs.len() {
             if self.tabs[idx].dead {
                 continue;
@@ -277,7 +282,7 @@ impl AppState {
                         has_more = true;
                         break;
                     }
-                    match driver.read_output(&mut buf) {
+                    match driver.read_output(buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             total_read += n;
