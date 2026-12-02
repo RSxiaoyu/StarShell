@@ -303,6 +303,112 @@ static unsigned detect_go_static(int fd, const Elf64_Ehdr *ehdr, uint64_t file_s
     return found;
 }
 
+/* Checks whether every VMA in /proc/self/maps overlapping [req_lo, req_hi) is
+ * an anonymous PROT_NONE reservation (---p, inode 0, no path) such as an
+ * appspawn guard/reservation region.  Fails closed (returns 0) on any I/O or
+ * parse ambiguity or if no overlapping VMA is found. */
+static int can_overwrite_exec_range(uintptr_t req_lo, uintptr_t req_hi) {
+    if (req_hi <= req_lo) return 0;
+    long mfd = ss_syscall4(SYS_openat, AT_FDCWD, (long)"/proc/self/maps",
+                           O_RDONLY | O_CLOEXEC, 0);
+    if (mfd < 0) return 0;
+
+    char buf[4096];
+    size_t have = 0;
+    int saw_overlap = 0;
+    int ok = 1;
+
+    for (;;) {
+        long r = ss_syscall3(SYS_read, mfd, (long)(buf + have),
+                             (long)(sizeof(buf) - 1 - have));
+        if (r < 0) {
+            if (r == -EINTR) continue;
+            ok = 0;
+            break;
+        }
+        size_t total = have + (size_t)r;
+        buf[total] = '\0';
+        size_t pos = 0;
+
+        for (;;) {
+            char *nl = NULL;
+            for (size_t i = pos; i < total; i++) {
+                if (buf[i] == '\n') { nl = &buf[i]; break; }
+            }
+            if (!nl) {
+                if (r == 0 && pos < total) {
+                    nl = buf + total;
+                } else {
+                    break;
+                }
+            }
+            *nl = '\0';
+            const char *p = buf + pos;
+
+            uintptr_t vma_lo = 0, vma_hi = 0;
+            int d1 = 0, d2 = 0;
+            while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
+                uintptr_t v = (*p >= 'a') ? (uintptr_t)(*p - 'a' + 10)
+                            : (*p >= 'A') ? (uintptr_t)(*p - 'A' + 10)
+                                          : (uintptr_t)(*p - '0');
+                vma_lo = (vma_lo << 4) | v;
+                d1 = 1;
+                p++;
+            }
+            if (!d1 || *p != '-') { ok = 0; break; }
+            p++;
+            while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
+                uintptr_t v = (*p >= 'a') ? (uintptr_t)(*p - 'a' + 10)
+                            : (*p >= 'A') ? (uintptr_t)(*p - 'A' + 10)
+                                          : (uintptr_t)(*p - '0');
+                vma_hi = (vma_hi << 4) | v;
+                d2 = 1;
+                p++;
+            }
+            if (!d2 || *p != ' ') { ok = 0; break; }
+            p++;
+
+            if (vma_hi > req_lo && vma_lo < req_hi) {
+                saw_overlap = 1;
+                int is_none = (p[0] == '-' && p[1] == '-' && p[2] == '-' && p[3] == 'p');
+                int is_large_rw = (p[0] == 'r' && p[1] == 'w' && p[2] == '-' && p[3] == 'p' &&
+                                   (vma_hi - vma_lo) >= (64UL << 20));
+                if ((!is_none && !is_large_rw) || p[4] != ' ') {
+                    ok = 0;
+                    break;
+                }
+                p += 5;
+                /* Skip offset and dev tokens */
+                while (*p == ' ') p++;
+                while (*p && *p != ' ') p++;
+                while (*p == ' ') p++;
+                while (*p && *p != ' ') p++;
+                while (*p == ' ') p++;
+                /* Inode must be exactly "0" with no trailing pathname */
+                if (*p != '0') { ok = 0; break; }
+                p++;
+                if (*p != '\0' && *p != ' ' && *p != '\t') { ok = 0; break; }
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p != '\0') { ok = 0; break; }
+            }
+
+            if (nl == buf + total) {
+                pos = total;
+                break;
+            }
+            pos = (size_t)(nl - buf) + 1;
+        }
+        if (!ok) break;
+        have = total - pos;
+        if (have >= sizeof(buf) - 1) { ok = 0; break; }
+        if (have > 0 && pos > 0) ss_memcpy(buf, buf + pos, have);
+        if (r == 0) break;
+    }
+
+    el_close(mfd);
+    return (ok && saw_overlap) ? 1 : 0;
+}
+
 static int load_elf_image(const char *path,
                           starshell_elf_info_t *out,
                           char *interp_path,
@@ -381,6 +487,11 @@ static int load_elf_image(const char *path,
     if (ehdr.e_type == ET_EXEC) map_flags |= MAP_FIXED_NOREPLACE;
 
     long base_raw = el_mmap_raw(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+    if (ss_sys_err(base_raw) && base_raw == -EEXIST && ehdr.e_type == ET_EXEC &&
+        can_overwrite_exec_range(PAGE_DOWN(min_vaddr), PAGE_UP(max_vaddr))) {
+        map_flags = (map_flags & ~MAP_FIXED_NOREPLACE) | MAP_FIXED;
+        base_raw = el_mmap_raw(hint, total_span, PROT_READ | PROT_WRITE, map_flags, -1, 0);
+    }
     if (ss_sys_err(base_raw)) {
         el_log_str_rc("[elfloader] image mmap failed: ", path, base_raw);
         xunmap(phdrs, ph_bytes);
