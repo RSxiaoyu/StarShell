@@ -134,7 +134,7 @@ static void sync_tty_flags(const struct termios *t) {
     st.cc[4] = (uint8_t)t->c_cc[VSUSP];
     st.cc[5] = (uint8_t)t->c_cc[VKILL];
     int tfd = (int)syscall(SYS_openat, AT_FDCWD, tty_file,
-                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                           O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (tfd >= 0) {
         (void)write(tfd, &st, sizeof(st));
         close(tfd);

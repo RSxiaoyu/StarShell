@@ -463,7 +463,7 @@ static void sg_sync_tty_flags(const struct termios *t) {
     st.cc[4] = (uint8_t)t->c_cc[VSUSP];
     st.cc[5] = (uint8_t)t->c_cc[VKILL];
     long tfd = RAW_SVC4(__NR_openat, AT_FDCWD, (long)tty_file,
-                        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                        O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (tfd >= 0) {
         (void)RAW_SVC3(__NR_write, tfd, (long)&st, (long)sizeof(st));
         RAW_SVC1(__NR_close, tfd);

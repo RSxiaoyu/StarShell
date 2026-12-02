@@ -73,6 +73,12 @@ starshell_static_gate_entry:
     b.eq    .Lgate_raw_bypass
     cmp     x8, #113                   /* clock_gettime */
     b.eq    .Lgate_raw_bypass
+    cmp     x8, #178                   /* gettid */
+    b.eq    .Lgate_raw_bypass
+    cmp     x8, #233                   /* madvise */
+    b.eq    .Lgate_raw_bypass
+    cmp     x8, #21                    /* epoll_ctl */
+    b.eq    .Lgate_raw_bypass
     /* clone(220): the child comes back with sp = child stack and x0 = 0.  It
      * must not pop anything that belongs to the parent, so handle it before
      * touching any gate stack. */

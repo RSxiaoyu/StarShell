@@ -151,11 +151,30 @@ fi
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
 export CC CXX AR RANLIB STRIP
 export PATH="$NDK/llvm/bin:$PATH"
+PGO_CFLAGS=""
+PGO_LDFLAGS=""
+case "${QEMU_PGO_MODE:-none}" in
+  gen)
+    PGO_DIR="${QEMU_PGO_DIR:-/data/local/tmp/qemu-pgo}"
+    PGO_CFLAGS=" -fprofile-generate=$PGO_DIR"
+    PGO_LDFLAGS=" -fprofile-generate=$PGO_DIR"
+    echo "==> QEMU PGO instrumentation enabled (dir=$PGO_DIR)"
+    ;;
+  use)
+    if [ -z "${QEMU_PGO_PROFDATA:-}" ] || [ ! -f "$QEMU_PGO_PROFDATA" ]; then
+      echo "error: QEMU_PGO_MODE=use requires QEMU_PGO_PROFDATA pointing to a .profdata file" >&2
+      exit 1
+    fi
+    PGO_CFLAGS=" -fprofile-use=$QEMU_PGO_PROFDATA -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"
+    PGO_LDFLAGS=" -fprofile-use=$QEMU_PGO_PROFDATA"
+    echo "==> QEMU PGO profile-guided optimization enabled ($QEMU_PGO_PROFDATA)"
+    ;;
+esac
 rm -rf "$WORK/obj" && mkdir -p "$WORK/obj"
 ( cd "$WORK/obj" && \
   "$SRC/qemu/configure" --target-list=aarch64-linux-user --cross-prefix= --host-cc=cc \
-    --extra-cflags="-O3 -flto=thin -fomit-frame-pointer -fzero-call-used-regs=skip -march=armv8.2-a -I$PREFIX/include -D__user= -D_LINUX_SYSINFO_H" \
-    --extra-ldflags="-flto=thin -L$PREFIX/lib -llzma -lzstd" \
+    --extra-cflags="-O3 -flto=thin -fomit-frame-pointer -fzero-call-used-regs=skip -march=armv8.2-a -I$PREFIX/include -D__user= -D_LINUX_SYSINFO_H$PGO_CFLAGS" \
+    --extra-ldflags="-flto=thin -L$PREFIX/lib -llzma -lzstd$PGO_LDFLAGS" \
     --disable-system --disable-tools --disable-docs --disable-guest-agent --disable-plugins \
     --disable-brlapi --disable-curl --disable-gcrypt --disable-gnutls --disable-nettle \
     --disable-opengl --disable-seccomp --disable-vnc --disable-curses --disable-gtk \

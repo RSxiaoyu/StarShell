@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -82,6 +83,8 @@ struct starshell_session {
     uint16_t rows;
     char winsize_file[PATH_MAX];
     char tty_file[PATH_MAX];
+    volatile uint16_t *ws_shm;
+    volatile struct starshell_tty_state *tty_shm;
     /* Host-side n_tty state. */
     uint8_t echo_buf[4096];
     size_t echo_len;
@@ -252,21 +255,33 @@ static void make_winsize_file(const char *files_dir, char *out, size_t cap, uint
     static unsigned int ws_seq = 0;
     unsigned int seq = __atomic_add_fetch(&ws_seq, 1, __ATOMIC_RELAXED);
     snprintf(out, cap, "%s/tmp/starshell_ws_%d_%u", files_dir, (int)getpid(), seq);
-    int wfd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int wfd = open(out, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (wfd >= 0) {
+        (void)ftruncate(wfd, 4096);
         uint16_t dims[2] = {cols, rows};
         (void)write(wfd, dims, sizeof(dims));
         close(wfd);
     }
     char tty_path[PATH_MAX];
     snprintf(tty_path, sizeof(tty_path), "%s.tty", out);
-    int tfd = open(tty_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int tfd = open(tty_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (tfd >= 0) {
+        (void)ftruncate(tfd, 4096);
         /* Default cooked mode: ICANON(1) | ECHO(2) | ISIG(4) | ICRNL(8) */
-        uint32_t default_flags = 1u | 2u | 4u | 8u;
-        (void)write(tfd, &default_flags, sizeof(default_flags));
+        struct starshell_tty_state def;
+        starshell_tty_defaults(&def);
+        (void)write(tfd, &def, sizeof(def));
         close(tfd);
     }
+}
+
+static void *map_sidecar_shm(const char *path) {
+    if (!path || !*path) return NULL;
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    return (p == MAP_FAILED) ? NULL : p;
 }
 
 /* Parent side: make the master fd pollable and wrap it in a session handle. */
@@ -296,6 +311,8 @@ static starshell_session_t *session_parent_adopt(int master_fd, int event_fd, pi
     sess->rows = rows;
     snprintf(sess->winsize_file, sizeof(sess->winsize_file), "%s", ws_file);
     snprintf(sess->tty_file, sizeof(sess->tty_file), "%s.tty", ws_file);
+    sess->ws_shm = (volatile uint16_t *)map_sidecar_shm(sess->winsize_file);
+    sess->tty_shm = (volatile struct starshell_tty_state *)map_sidecar_shm(sess->tty_file);
     return sess;
 }
 
@@ -570,7 +587,15 @@ ssize_t starshell_session_read(starshell_session_t *sess, uint8_t *buf, size_t c
    struct; a short legacy 4-byte file still yields valid flags. */
 static void tty_read_state(starshell_session_t *sess, struct starshell_tty_state *st) {
     starshell_tty_defaults(st);
-    if (!sess || !sess->tty_file[0]) return;
+    if (!sess) return;
+    if (sess->tty_shm) {
+        st->flags = __atomic_load_n(&sess->tty_shm->flags, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < sizeof(st->cc); i++) {
+            st->cc[i] = __atomic_load_n(&sess->tty_shm->cc[i], __ATOMIC_RELAXED);
+        }
+        return;
+    }
+    if (!sess->tty_file[0]) return;
     int tfd = open(sess->tty_file, O_RDONLY | O_CLOEXEC);
     if (tfd < 0) return;
     struct starshell_tty_state v;
@@ -859,8 +884,11 @@ int starshell_session_resize(starshell_session_t *sess, uint16_t cols, uint16_t 
     }
     sess->cols = cols;
     sess->rows = rows;
-    if (sess->winsize_file[0]) {
-        int wfd = open(sess->winsize_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (sess->ws_shm) {
+        __atomic_store_n(&sess->ws_shm[0], cols, __ATOMIC_RELAXED);
+        __atomic_store_n(&sess->ws_shm[1], rows, __ATOMIC_RELAXED);
+    } else if (sess->winsize_file[0]) {
+        int wfd = open(sess->winsize_file, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
         if (wfd >= 0) {
             uint16_t dims[2] = {cols, rows};
             (void)write(wfd, dims, sizeof(dims));
@@ -938,6 +966,14 @@ void starshell_session_close(starshell_session_t *sess) {
             }
             sess->child_pid = -1;
         }
+    }
+    if (sess->ws_shm) {
+        munmap((void *)sess->ws_shm, 4096);
+        sess->ws_shm = NULL;
+    }
+    if (sess->tty_shm) {
+        munmap((void *)sess->tty_shm, 4096);
+        sess->tty_shm = NULL;
     }
     if (sess->winsize_file[0]) {
         unlink(sess->winsize_file);

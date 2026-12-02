@@ -40,6 +40,10 @@ STARSHELL_REWRITE_VIS int starshell_rewrite_range(uintptr_t start, uintptr_t end
  * [start, end). */
 STARSHELL_REWRITE_VIS void starshell_rewrite_on_munmap(uintptr_t start, uintptr_t end);
 
+/* Sets the host sysroot path used to persist per-inode `svc #0` offset caches
+ * under <sysroot>/tmp/. */
+STARSHELL_REWRITE_VIS void starshell_static_rewrite_set_sysroot(const char *sysroot);
+
 #ifdef __cplusplus
 }
 #endif

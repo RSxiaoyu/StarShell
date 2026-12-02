@@ -607,21 +607,41 @@ sg_strncmp (const char *a, const char *b, size_t n)
   return 0;
 }
 
+typedef uint64_t __attribute__((may_alias, aligned(1))) sg_u64_ua;
+
 static void
 sg_memcpy (void *dst, const void *src, size_t n)
 {
   unsigned char *d = (unsigned char *)dst;
   const unsigned char *s = (const unsigned char *)src;
-  for (size_t i = 0; i < n; i++)
-    d[i] = s[i];
+  while (n >= 8)
+    {
+      *(sg_u64_ua *)d = *(const sg_u64_ua *)s;
+      d += 8;
+      s += 8;
+      n -= 8;
+    }
+  while (n--)
+    *d++ = *s++;
 }
 
 static void
 sg_memset (void *dst, int c, size_t n)
 {
   unsigned char *d = (unsigned char *)dst;
-  for (size_t i = 0; i < n; i++)
-    d[i] = (unsigned char)c;
+  unsigned char b = (unsigned char)c;
+  if (n >= 8)
+    {
+      uint64_t w = (uint64_t)b * 0x0101010101010101ULL;
+      while (n >= 8)
+        {
+          *(sg_u64_ua *)d = w;
+          d += 8;
+          n -= 8;
+        }
+    }
+  while (n--)
+    *d++ = b;
 }
 
 static size_t

@@ -5,7 +5,7 @@
 //! grid under the state lock, and shapes only rows whose revision changed.
 
 use term_render_vk::{CellInstance, RowInstanceCache};
-use term_text::{TextEngine, snap_shaped_columns};
+use term_text::{CachedGlyph, TextEngine, snap_shaped_columns};
 use term_vt::{VtCell, cell_flags};
 
 use crate::render_loop::{AtlasPayload, FrameBuild, OwnedQuad};
@@ -24,7 +24,7 @@ pub struct FramePlan {
     pub font_px: f32,
     pub cols: usize,
     pub rows: usize,
-    pub cells: Vec<VtCell>,
+    pub dirty_cells: Vec<VtCell>,
     pub revisions: Vec<u64>,
     pub dirty_rows: Vec<usize>,
     pub cursor_pos: Option<(usize, usize)>,
@@ -47,6 +47,10 @@ pub struct RenderEngine {
     force_full: bool,
     cursor_key: Option<u64>,
     images_present: bool,
+    ascii_cache_font_px: f32,
+    ascii_cache: [Option<CachedGlyph>; 96],
+    run_cols_scratch: Vec<usize>,
+    run_text_scratch: String,
 }
 
 impl RenderEngine {
@@ -58,6 +62,10 @@ impl RenderEngine {
             force_full: true,
             cursor_key: None,
             images_present: false,
+            ascii_cache_font_px: 0.0,
+            ascii_cache: [None; 96],
+            run_cols_scratch: Vec::with_capacity(256),
+            run_text_scratch: String::with_capacity(256),
         }
     }
 
@@ -66,6 +74,7 @@ impl RenderEngine {
         self.force_full = true;
         self.layout_key = None;
         self.cursor_key = None;
+        self.ascii_cache = [None; 96];
         self.rows.invalidate_all();
     }
 
@@ -125,11 +134,29 @@ impl RenderEngine {
         }
         self.text.atlas_reset_happened = false;
 
-        for &row in &plan.dirty_rows {
+        if (self.ascii_cache_font_px - plan.font_px).abs() > f32::EPSILON {
+            self.ascii_cache_font_px = plan.font_px;
+            self.ascii_cache = [None; 96];
+        }
+
+        for (dirty_idx, &row) in plan.dirty_rows.iter().enumerate() {
             if row >= plan.rows {
                 continue;
             }
-            let (bg, glyph, color) = build_row_instances(&mut self.text, &plan, row);
+            let start = dirty_idx * plan.cols;
+            let end = start + plan.cols;
+            let Some(row_cells) = plan.dirty_cells.get(start..end) else {
+                continue;
+            };
+            let (bg, glyph, color) = build_row_instances(
+                &mut self.text,
+                &mut self.ascii_cache,
+                &mut self.run_cols_scratch,
+                &mut self.run_text_scratch,
+                &plan,
+                row,
+                row_cells,
+            );
             let revision = plan.revisions.get(row).copied().unwrap_or(0);
             self.rows.set_row(row, revision, bg, glyph, color);
         }
@@ -197,38 +224,44 @@ fn pack_atlas(
     })
 }
 
+#[inline]
+fn is_fast_non_ligature_ascii(ch: char) -> bool {
+    let b = ch as u32;
+    if !(0x21..=0x7e).contains(&b) {
+        return false;
+    }
+    !matches!(
+        ch,
+        '!' | '=' | '<' | '>' | '-' | '+' | '*' | '/' | ':' | '.' | '&' | '|' | '~' | '^' | '?'
+            | '#' | '%' | '@' | '$' | '\\' | '_'
+    )
+}
+
 fn build_row_instances(
     text: &mut TextEngine,
+    ascii_cache: &mut [Option<CachedGlyph>; 96],
+    run_cols: &mut Vec<usize>,
+    run_text: &mut String,
     plan: &FramePlan,
     row: usize,
+    row_cells: &[VtCell],
 ) -> (Vec<CellInstance>, Vec<CellInstance>, Vec<CellInstance>) {
     let cols = plan.cols;
-    let base = row * cols;
-    if plan.cells.len() < base.saturating_add(cols) {
-        crate::shell_log!(
-            crate::LOG_WARN,
-            "build_row_instances: cells={} need={} row={}",
-            plan.cells.len(),
-            base.saturating_add(cols),
-            row
-        );
+    if row_cells.len() < cols {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let w_f = plan.width.max(1) as f32;
     let h_f = plan.height.max(1) as f32;
-    let mut bg = Vec::with_capacity(cols + 4);
+    let mut bg = Vec::with_capacity(cols / 4 + 4);
     let mut glyph = Vec::with_capacity(cols);
     let mut color = Vec::with_capacity(8);
-    let mut run_cols: Vec<usize> = Vec::new();
     let row_y_px = TOP_PAD_PX + (row as f32) * plan.cell_h_px;
+    let ndc_y = -1.0 + (row_y_px / h_f) * 2.0;
+    let ndc_h = (plan.cell_h_px / h_f) * 2.0;
 
-    for c in 0..cols {
-        let cell = plan.cells[base + c];
-        let cell_x_px = SIDE_PAD_PX + (c as f32) * plan.cell_w_px;
-        let ndc_x = -1.0 + (cell_x_px / w_f) * 2.0;
-        let ndc_y = -1.0 + (row_y_px / h_f) * 2.0;
-        let ndc_w = (plan.cell_w_px / w_f) * 2.0;
-        let ndc_h = (plan.cell_h_px / h_f) * 2.0;
+    // Run-length merge consecutive cells with identical background color & flags.
+    let mut bg_run: Option<(usize, usize, u32, u32, u32)> = None;
+    for (c, &cell) in row_cells.iter().take(cols).enumerate() {
         let is_inverse = (cell.flags & cell_flags::INVERSE) != 0;
         let (fg_u32, bg_u32, has_bg) = if is_inverse {
             (cell.bg.to_u32(), cell.fg.to_u32(), true)
@@ -245,17 +278,54 @@ fn build_row_instances(
         } else {
             (fg_u32, bg_u32, has_bg)
         };
+        let bg_flags = cell.flags & !cell_flags::CURSOR;
         if has_bg {
+            match bg_run {
+                Some((start_c, len, r_fg, r_bg, r_flags))
+                    if r_bg == bg_u32 && r_flags == bg_flags && start_c + len == c =>
+                {
+                    bg_run = Some((start_c, len + 1, r_fg, r_bg, r_flags));
+                }
+                _ => {
+                    if let Some((start_c, len, r_fg, r_bg, r_flags)) = bg_run.take() {
+                        let rx_px = SIDE_PAD_PX + (start_c as f32) * plan.cell_w_px;
+                        bg.push(CellInstance {
+                            rect: [
+                                -1.0 + (rx_px / w_f) * 2.0,
+                                ndc_y,
+                                ((len as f32) * plan.cell_w_px / w_f) * 2.0,
+                                ndc_h,
+                            ],
+                            uv: [0.0; 4],
+                            fg: r_fg,
+                            bg: r_bg,
+                            flags: r_flags,
+                            _pad: 0,
+                        });
+                    }
+                    bg_run = Some((c, 1, fg_u32, bg_u32, bg_flags));
+                }
+            }
+        } else if let Some((start_c, len, r_fg, r_bg, r_flags)) = bg_run.take() {
+            let rx_px = SIDE_PAD_PX + (start_c as f32) * plan.cell_w_px;
             bg.push(CellInstance {
-                rect: [ndc_x, ndc_y, ndc_w, ndc_h],
+                rect: [
+                    -1.0 + (rx_px / w_f) * 2.0,
+                    ndc_y,
+                    ((len as f32) * plan.cell_w_px / w_f) * 2.0,
+                    ndc_h,
+                ],
                 uv: [0.0; 4],
-                fg: fg_u32,
-                bg: bg_u32,
-                flags: cell.flags & !cell_flags::CURSOR,
+                fg: r_fg,
+                bg: r_bg,
+                flags: r_flags,
                 _pad: 0,
             });
         }
         if (cell.flags & (cell_flags::UNDERLINE | cell_flags::CURLY_UNDERLINE)) != 0 {
+            let cell_x_px = SIDE_PAD_PX + (c as f32) * plan.cell_w_px;
+            let ndc_x = -1.0 + (cell_x_px / w_f) * 2.0;
+            let ndc_w = (plan.cell_w_px / w_f) * 2.0;
             let line_h = (2.0_f32 / h_f) * 2.0;
             bg.push(CellInstance {
                 rect: [ndc_x, ndc_y + ndc_h - line_h, ndc_w, line_h],
@@ -267,6 +337,9 @@ fn build_row_instances(
             });
         }
         if (cell.flags & cell_flags::STRIKETHROUGH) != 0 {
+            let cell_x_px = SIDE_PAD_PX + (c as f32) * plan.cell_w_px;
+            let ndc_x = -1.0 + (cell_x_px / w_f) * 2.0;
+            let ndc_w = (plan.cell_w_px / w_f) * 2.0;
             let line_h = (2.0_f32 / h_f) * 2.0;
             bg.push(CellInstance {
                 rect: [ndc_x, ndc_y + (ndc_h - line_h) * 0.5, ndc_w, line_h],
@@ -278,10 +351,26 @@ fn build_row_instances(
             });
         }
     }
+    if let Some((start_c, len, r_fg, r_bg, r_flags)) = bg_run.take() {
+        let rx_px = SIDE_PAD_PX + (start_c as f32) * plan.cell_w_px;
+        bg.push(CellInstance {
+            rect: [
+                -1.0 + (rx_px / w_f) * 2.0,
+                ndc_y,
+                ((len as f32) * plan.cell_w_px / w_f) * 2.0,
+                ndc_h,
+            ],
+            uv: [0.0; 4],
+            fg: r_fg,
+            bg: r_bg,
+            flags: r_flags,
+            _pad: 0,
+        });
+    }
 
     let mut run_col = 0usize;
     while run_col < cols {
-        let cell = plan.cells[base + run_col];
+        let cell = row_cells[run_col];
         if (cell.flags & cell_flags::WIDE_CONTINUATION) != 0 {
             run_col += 1;
             continue;
@@ -299,16 +388,62 @@ fn build_row_instances(
             cell.fg.to_u32()
         };
         let bg_u32 = cell.bg.to_u32();
+
+        // O(1) fast path for non-ligature regular ASCII: bypasses String + cosmic_text/rustybuzz.
+        if !is_bold && !is_italic && is_fast_non_ligature_ascii(ch) {
+            let slot = (ch as usize) - 0x20;
+            let cached = match ascii_cache[slot] {
+                Some(g) => Some(g),
+                None => {
+                    let mut tmp = [0u8; 4];
+                    let s = ch.encode_utf8(&mut tmp);
+                    let shaped = text.shape_run(s, plan.font_px, false, false);
+                    let g = shaped.first().map(|sg| sg.glyph);
+                    if let Some(cg) = g {
+                        ascii_cache[slot] = Some(cg);
+                    }
+                    g
+                }
+            };
+            if let Some(g) = cached {
+                let gx_px = SIDE_PAD_PX + (run_col as f32) * plan.cell_w_px + g.left as f32;
+                let gy_px = row_y_px + plan.baseline_y_px - g.top as f32;
+                let inst = CellInstance {
+                    rect: [
+                        -1.0 + (gx_px / w_f) * 2.0,
+                        -1.0 + (gy_px / h_f) * 2.0,
+                        (g.width as f32 / w_f) * 2.0,
+                        (g.height as f32 / h_f) * 2.0,
+                    ],
+                    uv: [g.uv.u0, g.uv.v0, g.uv.u1, g.uv.v1],
+                    fg: fg_u32,
+                    bg: bg_u32,
+                    flags: cell.flags,
+                    _pad: 0,
+                };
+                if g.is_color {
+                    color.push(inst);
+                } else {
+                    glyph.push(inst);
+                }
+                run_col += 1;
+                continue;
+            }
+        }
+
         let start_col = run_col;
-        let mut run_text = String::new();
+        run_text.clear();
         if ch.is_ascii() {
             while run_col < cols {
-                let rc = plan.cells[base + run_col];
+                let rc = row_cells[run_col];
                 if (rc.flags & cell_flags::WIDE_CONTINUATION) != 0 {
                     break;
                 }
                 let rch = char::from_u32(rc.codepoint).unwrap_or(' ');
                 if !rch.is_ascii() || rch == ' ' || rch.is_control() {
+                    break;
+                }
+                if !is_bold && !is_italic && is_fast_non_ligature_ascii(rch) {
                     break;
                 }
                 let r_bold = (rc.flags & cell_flags::BOLD) != 0;
@@ -328,9 +463,9 @@ fn build_row_instances(
             run_text.push(ch);
             run_col += 1;
         }
-        let shaped = text.shape_run(&run_text, plan.font_px, is_bold, is_italic);
+        let shaped = text.shape_run(run_text, plan.font_px, is_bold, is_italic);
         let run_cells = if ch.is_ascii() { run_text.len() } else { 1 };
-        snap_shaped_columns(&run_text, start_col, run_cells, &shaped, &mut run_cols);
+        snap_shaped_columns(run_text, start_col, run_cells, &shaped, run_cols);
         for (sg, &col) in shaped.iter().zip(run_cols.iter()) {
             let gx_px = SIDE_PAD_PX + (col as f32) * plan.cell_w_px + sg.glyph.left as f32;
             let gy_px = row_y_px + plan.baseline_y_px - sg.glyph.top as f32 - sg.y_offset_px;

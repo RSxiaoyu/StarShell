@@ -397,6 +397,32 @@ static int load_elf_image(const char *path,
         if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
         uintptr_t seg_start = load_bias + phdrs[i].p_vaddr;
         if (phdrs[i].p_filesz > 0) {
+            /* Demand-page pure read-only segments (e.g. .rodata) via MAP_PRIVATE
+               file mmap when page-aligned and isolated from adjacent segments. */
+            uintptr_t seg_pg_lo = PAGE_DOWN(seg_start);
+            uintptr_t seg_pg_hi = PAGE_UP(seg_start + phdrs[i].p_filesz);
+            int can_mmap = ((phdrs[i].p_flags & (PF_W | PF_X)) == 0 &&
+                            phdrs[i].p_memsz == phdrs[i].p_filesz &&
+                            ((phdrs[i].p_vaddr ^ phdrs[i].p_offset) & (PAGE_SZ - 1)) == 0);
+            if (can_mmap) {
+                for (uint16_t j = 0; j < ehdr.e_phnum; j++) {
+                    if (j == i || phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
+                    uintptr_t o_lo = PAGE_DOWN(load_bias + phdrs[j].p_vaddr);
+                    uintptr_t o_hi = PAGE_UP(load_bias + phdrs[j].p_vaddr + phdrs[j].p_memsz);
+                    if (o_lo < seg_pg_hi && o_hi > seg_pg_lo) {
+                        can_mmap = 0;
+                        break;
+                    }
+                }
+            }
+            if (can_mmap) {
+                long fm = el_mmap_raw((void *)seg_pg_lo, seg_pg_hi - seg_pg_lo,
+                                      PROT_READ, MAP_PRIVATE | MAP_FIXED,
+                                      fd, (off_t)PAGE_DOWN(phdrs[i].p_offset));
+                if (!ss_sys_err(fm)) {
+                    continue;
+                }
+            }
             long got = el_pread(fd, (void *)seg_start, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset);
             if (got != (long)phdrs[i].p_filesz) {
                 xunmap(base, total_span);
@@ -540,33 +566,40 @@ static char *dup_str_mmap(const char *s) {
     return copy;
 }
 
+struct strv_arena {
+    size_t total_bytes;
+    size_t _pad;
+};
+
 static void free_strv(char **v) {
     if (!v) return;
-    size_t n = 0;
-    for (; v[n]; n++) {
-        if (v[n] != MAP_FAILED) xunmap(v[n], ss_strlen(v[n]) + 1);
-    }
-    xunmap(v, (n + 1) * sizeof(char *));
+    struct strv_arena *hdr = (struct strv_arena *)((char *)v - sizeof(*hdr));
+    xunmap(hdr, hdr->total_bytes);
 }
 
 static char **dup_strv(char *const src[], int *count) {
     int n = 0;
-    while (src && src[n]) n++;
-    char **copy = xmap(((size_t)n + 1) * sizeof(char *));
-    if (copy == MAP_FAILED) {
+    size_t str_bytes = 0;
+    while (src && src[n]) {
+        str_bytes += ss_strlen(src[n]) + 1;
+        n++;
+    }
+    size_t ptr_bytes = ((size_t)n + 1) * sizeof(char *);
+    size_t total_bytes = sizeof(struct strv_arena) + ptr_bytes + str_bytes;
+    struct strv_arena *hdr = (struct strv_arena *)xmap(total_bytes);
+    if (hdr == MAP_FAILED) {
         *count = -1;
         return NULL;
     }
+    hdr->total_bytes = total_bytes;
+    hdr->_pad = 0;
+    char **copy = (char **)(hdr + 1);
+    char *dst = (char *)copy + ptr_bytes;
     for (int i = 0; i < n; i++) {
         size_t len = ss_strlen(src[i]) + 1;
-        copy[i] = xmap(len);
-        if (copy[i] == MAP_FAILED) {
-            copy[i] = NULL;
-            free_strv(copy);
-            *count = -1;
-            return NULL;
-        }
-        ss_memcpy(copy[i], src[i], len);
+        ss_memcpy(dst, src[i], len);
+        copy[i] = dst;
+        dst += len;
     }
     copy[n] = NULL;
     *count = n;
@@ -697,6 +730,7 @@ int starshell_elf_load_and_exec(const char *elf_path,
 
     const char *full_env = env_lookup(envp, "STARSHELL_FULL_SVC_REWRITE=");
     const int full_svc_rewrite = (full_env && full_env[0] == '1') ? 1 : 0;
+    starshell_static_rewrite_set_sysroot(env_lookup(envp, "STARSHELL_SYSROOT="));
 
     /* Pure static images normally run through the svc gate (rewritten in
        load_elf_image).  Only when the gate cannot be installed fall back to the

@@ -36,6 +36,10 @@ void starshell_rewrite_on_munmap(uintptr_t start, uintptr_t end) {
     (void)start; (void)end;
 }
 
+void starshell_static_rewrite_set_sysroot(const char *sysroot) {
+    (void)sysroot;
+}
+
 #else
 
 #define SVC0_INSN        0xd4000001u
@@ -481,38 +485,156 @@ static int is_sigreturn_svc(uintptr_t site, uintptr_t range_start) {
     return prev == 0xd2801168u || prev == 0x52801168u;
 }
 
-static int rewrite_ranges_internal(const struct exec_range *ranges, unsigned nranges,
-                                   uintptr_t image_lo, uintptr_t image_hi,
-                                   int track_dyn, uintptr_t dyn_lo, uintptr_t dyn_hi) {
-    unsigned count = 0;
-    for (unsigned i = 0; i < nranges; i++) {
-        uintptr_t p = (ranges[i].start + 3u) & ~(uintptr_t)3u;
-        for (; p + 4 <= ranges[i].end; p += 4) {
-            if (*(volatile uint32_t *)p == SVC0_INSN &&
-                !is_sigreturn_svc(p, ranges[i].start)) {
-                count++;
-            }
-        }
-    }
-    if (count == 0) return 0;
-    if (count > MAX_SVC_SITES) return -ENOEXEC;
+#define SVC_CACHE_MAGIC  0x53564331u
 
-    long smem = sr_mmap(NULL, (size_t)count * sizeof(struct site_stub),
+struct svc_cache_hdr {
+    uint32_t magic;
+    uint32_t count;
+    uint64_t dev;
+    uint64_t ino;
+    int64_t  mtime_sec;
+    int64_t  mtime_nsec;
+    int64_t  size;
+};
+
+static char g_rewrite_sysroot[PATH_MAX];
+
+void starshell_static_rewrite_set_sysroot(const char *sysroot) {
+    if (!sysroot || !*sysroot) return;
+    size_t len = ss_strlen(sysroot);
+    if (len >= sizeof(g_rewrite_sysroot)) return;
+    ss_memcpy(g_rewrite_sysroot, sysroot, len + 1);
+}
+
+static int svc_cache_build_path(char *out, size_t cap, const struct stat *st) {
+    if (!g_rewrite_sysroot[0]) return -1;
+    size_t p = 0;
+    ss_buf_append(out, cap, &p, g_rewrite_sysroot);
+    ss_buf_append(out, cap, &p, "/tmp/.svc_cache_");
+    ss_buf_append_hex(out, cap, &p, (unsigned long)st->st_dev);
+    ss_buf_append(out, cap, &p, "_");
+    ss_buf_append_hex(out, cap, &p, (unsigned long)st->st_ino);
+    if (p + 1 >= cap) return -1;
+    out[p] = '\0';
+    return 0;
+}
+
+static int svc_cache_load(const char *path, const struct stat *st,
+                          uintptr_t load_bias, struct site_stub **sites_out,
+                          unsigned *count_out) {
+    long fd = ss_syscall4(SYS_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct svc_cache_hdr hdr;
+    long got = ss_syscall3(SYS_read, fd, (long)&hdr, (long)sizeof(hdr));
+    if (got != (long)sizeof(hdr) || hdr.magic != SVC_CACHE_MAGIC ||
+        hdr.dev != (uint64_t)st->st_dev || hdr.ino != (uint64_t)st->st_ino ||
+        hdr.mtime_sec != (int64_t)st->st_mtim.tv_sec ||
+        hdr.mtime_nsec != (int64_t)st->st_mtim.tv_nsec ||
+        hdr.size != (int64_t)st->st_size || hdr.count > MAX_SVC_SITES) {
+        ss_syscall1(SYS_close, fd);
+        return -1;
+    }
+    if (hdr.count == 0) {
+        ss_syscall1(SYS_close, fd);
+        *sites_out = NULL;
+        *count_out = 0;
+        return 0;
+    }
+    size_t obytes = (size_t)hdr.count * sizeof(uint64_t);
+    long omem = sr_mmap(NULL, obytes, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ss_sys_err(omem)) {
+        ss_syscall1(SYS_close, fd);
+        return -1;
+    }
+    uint64_t *offs = (uint64_t *)omem;
+    size_t total = 0;
+    while (total < obytes) {
+        long r = ss_syscall3(SYS_read, fd, (long)((char *)offs + total),
+                             (long)(obytes - total));
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    ss_syscall1(SYS_close, fd);
+    if (total != obytes) {
+        sr_munmap(offs, obytes);
+        return -1;
+    }
+    long smem = sr_mmap(NULL, (size_t)hdr.count * sizeof(struct site_stub),
                         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (ss_sys_err(smem)) return (int)smem;
+    if (ss_sys_err(smem)) {
+        sr_munmap(offs, obytes);
+        return -1;
+    }
     struct site_stub *sites = (struct site_stub *)smem;
-    unsigned n = 0;
-    for (unsigned i = 0; i < nranges; i++) {
-        uintptr_t p = (ranges[i].start + 3u) & ~(uintptr_t)3u;
-        for (; p + 4 <= ranges[i].end; p += 4) {
-            if (*(volatile uint32_t *)p == SVC0_INSN &&
-                !is_sigreturn_svc(p, ranges[i].start)) {
-                sites[n].site = p;
-                sites[n].stub = 0;
-                n++;
+    for (unsigned i = 0; i < hdr.count; i++) {
+        sites[i].site = load_bias + (uintptr_t)offs[i];
+        sites[i].stub = 0;
+    }
+    sr_munmap(offs, obytes);
+    *sites_out = sites;
+    *count_out = hdr.count;
+    return 0;
+}
+
+static void svc_cache_save(const char *path, const struct stat *st,
+                           uintptr_t load_bias, const struct site_stub *sites,
+                           unsigned count) {
+    char tmp[PATH_MAX];
+    size_t p = 0;
+    ss_buf_append(tmp, sizeof(tmp), &p, path);
+    ss_buf_append(tmp, sizeof(tmp), &p, ".tmp.");
+    ss_buf_append_dec(tmp, sizeof(tmp), &p, ss_syscall0(SYS_getpid));
+    if (p + 1 >= sizeof(tmp)) return;
+    tmp[p] = '\0';
+
+    long fd = ss_syscall4(SYS_openat, AT_FDCWD, (long)tmp,
+                          O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    struct svc_cache_hdr hdr = {
+        .magic = SVC_CACHE_MAGIC,
+        .count = count,
+        .dev = (uint64_t)st->st_dev,
+        .ino = (uint64_t)st->st_ino,
+        .mtime_sec = (int64_t)st->st_mtim.tv_sec,
+        .mtime_nsec = (int64_t)st->st_mtim.tv_nsec,
+        .size = (int64_t)st->st_size,
+    };
+    long wr = ss_syscall3(SYS_write, fd, (long)&hdr, (long)sizeof(hdr));
+    int ok = (wr == (long)sizeof(hdr));
+    if (ok && count > 0) {
+        size_t obytes = (size_t)count * sizeof(uint64_t);
+        long omem = sr_mmap(NULL, obytes, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ss_sys_err(omem)) {
+            ok = 0;
+        } else {
+            uint64_t *offs = (uint64_t *)omem;
+            for (unsigned i = 0; i < count; i++) {
+                offs[i] = (uint64_t)(sites[i].site - load_bias);
             }
+            size_t total = 0;
+            while (total < obytes) {
+                long w = ss_syscall3(SYS_write, fd, (long)((const char *)offs + total),
+                                     (long)(obytes - total));
+                if (w <= 0) { ok = 0; break; }
+                total += (size_t)w;
+            }
+            sr_munmap(offs, obytes);
         }
     }
+    ss_syscall1(SYS_close, fd);
+    if (ok) {
+        ss_syscall4(SYS_renameat, AT_FDCWD, (long)tmp, AT_FDCWD, (long)path);
+    } else {
+        ss_syscall3(SYS_unlinkat, AT_FDCWD, (long)tmp, 0);
+    }
+}
+
+static int rewrite_sites_internal(struct site_stub *sites, unsigned n,
+                                  const struct exec_range *ranges, unsigned nranges,
+                                  uintptr_t image_lo, uintptr_t image_hi,
+                                  int track_dyn, uintptr_t dyn_lo, uintptr_t dyn_hi) {
 
     struct stub_chunk chunks[MAX_CHUNKS];
     unsigned nchunks = 0;
@@ -572,6 +694,9 @@ static int rewrite_ranges_internal(const struct exec_range *ranges, unsigned nra
         for (unsigned i = 0; i < nranges; i++) {
             starshell_flush_icache(ranges[i].start, ranges[i].end - ranges[i].start);
         }
+        if (nranges == 0) {
+            starshell_flush_icache(image_lo, image_hi - image_lo);
+        }
         if (track_dyn) {
             dyn_lock();
             for (unsigned k = 0; k < nchunks; k++) {
@@ -592,8 +717,54 @@ static int rewrite_ranges_internal(const struct exec_range *ranges, unsigned nra
         for (unsigned k = 0; k < nchunks; k++) sr_munmap((void *)chunks[k].base, chunks[k].size);
     }
     maps_cache_free(&mc);
-    sr_munmap(sites, (size_t)count * sizeof(struct site_stub));
+    sr_munmap(sites, (size_t)n * sizeof(struct site_stub));
     return rc == 0 ? (int)n : rc;
+}
+
+static int rewrite_ranges_internal(const struct exec_range *ranges, unsigned nranges,
+                                   uintptr_t image_lo, uintptr_t image_hi,
+                                   int track_dyn, uintptr_t dyn_lo, uintptr_t dyn_hi,
+                                   struct site_stub **sites_out, unsigned *n_out) {
+    unsigned count = 0;
+    for (unsigned i = 0; i < nranges; i++) {
+        uintptr_t p = (ranges[i].start + 3u) & ~(uintptr_t)3u;
+        for (; p + 4 <= ranges[i].end; p += 4) {
+            if (*(volatile uint32_t *)p == SVC0_INSN &&
+                !is_sigreturn_svc(p, ranges[i].start)) {
+                count++;
+            }
+        }
+    }
+    if (count == 0) {
+        if (sites_out) *sites_out = NULL;
+        if (n_out) *n_out = 0;
+        return 0;
+    }
+    if (count > MAX_SVC_SITES) return -ENOEXEC;
+
+    long smem = sr_mmap(NULL, (size_t)count * sizeof(struct site_stub),
+                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ss_sys_err(smem)) return (int)smem;
+    struct site_stub *sites = (struct site_stub *)smem;
+    unsigned n = 0;
+    for (unsigned i = 0; i < nranges; i++) {
+        uintptr_t p = (ranges[i].start + 3u) & ~(uintptr_t)3u;
+        for (; p + 4 <= ranges[i].end; p += 4) {
+            if (*(volatile uint32_t *)p == SVC0_INSN &&
+                !is_sigreturn_svc(p, ranges[i].start)) {
+                sites[n].site = p;
+                sites[n].stub = 0;
+                n++;
+            }
+        }
+    }
+    if (sites_out && n_out) {
+        *sites_out = sites;
+        *n_out = n;
+        return 0;
+    }
+    return rewrite_sites_internal(sites, n, ranges, nranges,
+                                  image_lo, image_hi, track_dyn, dyn_lo, dyn_hi);
 }
 
 int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
@@ -605,6 +776,21 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
     if (!ehdr || !phdrs || fd < 0) return -EINVAL;
     uintptr_t image_lo = load_bias + min_vaddr;
     uintptr_t image_hi = load_bias + max_vaddr;
+
+    struct stat st;
+    int have_stat = (ss_syscall2(SYS_fstat, (long)fd, (long)&st) == 0);
+    char cache_path[PATH_MAX];
+    int have_cache_path = (have_stat && svc_cache_build_path(cache_path, sizeof(cache_path), &st) == 0);
+
+    struct site_stub *cached_sites = NULL;
+    unsigned cached_n = 0;
+    if (have_cache_path &&
+        svc_cache_load(cache_path, &st, load_bias, &cached_sites, &cached_n) == 0) {
+        if (cached_n == 0) return 0;
+        return rewrite_sites_internal(cached_sites, cached_n, NULL, 0,
+                                      image_lo, image_hi, 1, image_lo, image_hi);
+    }
+
     struct exec_range ranges[MAX_EXEC_RANGES];
     unsigned nranges = 0;
     if (collect_section_ranges(fd, ehdr, load_bias, min_vaddr, max_vaddr,
@@ -613,13 +799,26 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
     }
     if (nranges == 0) return 0;
     sort_ranges(ranges, nranges);
-    return rewrite_ranges_internal(ranges, nranges, image_lo, image_hi, 1, image_lo, image_hi);
+
+    if (have_cache_path) {
+        struct site_stub *sites = NULL;
+        unsigned n = 0;
+        int scan_rc = rewrite_ranges_internal(ranges, nranges, image_lo, image_hi,
+                                              1, image_lo, image_hi, &sites, &n);
+        if (scan_rc < 0) return scan_rc;
+        svc_cache_save(cache_path, &st, load_bias, sites, n);
+        if (n == 0) return 0;
+        return rewrite_sites_internal(sites, n, ranges, nranges,
+                                      image_lo, image_hi, 1, image_lo, image_hi);
+    }
+    return rewrite_ranges_internal(ranges, nranges, image_lo, image_hi,
+                                   1, image_lo, image_hi, NULL, NULL);
 }
 
 int starshell_rewrite_range(uintptr_t start, uintptr_t end) {
     if (end <= start || (end - start) < 4) return 0;
     struct exec_range r = { start, end };
-    return rewrite_ranges_internal(&r, 1, start, end, 1, start, end);
+    return rewrite_ranges_internal(&r, 1, start, end, 1, start, end, NULL, NULL);
 }
 
 void starshell_rewrite_on_munmap(uintptr_t start, uintptr_t end) {

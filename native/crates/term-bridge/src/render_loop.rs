@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use term_render_vk::{CellInstance, KittyDrawQuad, VkError, VkRenderer};
 use term_transport::SessionDriver;
-use term_vt::{VtTerminal, cell_flags};
+use term_vt::VtTerminal;
 
 use crate::render_engine::{BuildOutcome, FramePlan, RenderEngine, cursor_key, layout_key};
 
@@ -260,7 +260,8 @@ impl AppState {
 
     pub fn pump_all_tabs(&mut self) -> bool {
         let mut has_more = false;
-        let mut normalized = Vec::with_capacity(4096 + 32);
+        let mut buf = vec![0u8; 65536];
+        let mut normalized = Vec::with_capacity(65536 + 256);
         for idx in 0..self.tabs.len() {
             if self.tabs[idx].dead {
                 continue;
@@ -269,7 +270,6 @@ impl AppState {
             let mut exited = false;
             if let Some(driver) = tab.driver.as_mut() {
                 let vt = &mut tab.vt;
-                let mut buf = [0u8; 4096];
                 let mut prev_cr = false;
                 let mut total_read = 0usize;
                 loop {
@@ -281,15 +281,41 @@ impl AppState {
                         Ok(0) => break,
                         Ok(n) => {
                             total_read += n;
-                            normalized.clear();
-                            for &b in &buf[..n] {
-                                if b == b'\n' && !prev_cr {
-                                    normalized.push(b'\r');
+                            let chunk = &buf[..n];
+                            // Fast path: when there is no bare '\n', feed VT zero-copy.
+                            let mut pos = 0usize;
+                            let mut need_norm = false;
+                            while let Some(rel) = chunk[pos..].iter().position(|&b| b == b'\n') {
+                                let nl = pos + rel;
+                                let preceded_by_cr = if nl > 0 { chunk[nl - 1] == b'\r' } else { prev_cr };
+                                if !preceded_by_cr {
+                                    need_norm = true;
+                                    break;
                                 }
-                                normalized.push(b);
-                                prev_cr = b == b'\r';
+                                pos = nl + 1;
                             }
-                            vt.write_bytes(&normalized);
+                            if !need_norm {
+                                vt.write_bytes(chunk);
+                                prev_cr = chunk[n - 1] == b'\r';
+                            } else {
+                                normalized.clear();
+                                let mut cur = 0usize;
+                                while let Some(rel) = chunk[cur..].iter().position(|&b| b == b'\n') {
+                                    let nl = cur + rel;
+                                    let preceded_by_cr = if nl > 0 { chunk[nl - 1] == b'\r' } else { prev_cr };
+                                    normalized.extend_from_slice(&chunk[cur..nl]);
+                                    if !preceded_by_cr {
+                                        normalized.push(b'\r');
+                                    }
+                                    normalized.push(b'\n');
+                                    cur = nl + 1;
+                                }
+                                if cur < n {
+                                    normalized.extend_from_slice(&chunk[cur..n]);
+                                }
+                                prev_cr = chunk[n - 1] == b'\r';
+                                vt.write_bytes(&normalized);
+                            }
                         }
                         Err(err) => {
                             shell_log!(LOG_WARN, "session {} read failed: {err}", tab.id);
@@ -349,7 +375,7 @@ fn capture_frame_plan(state: &mut AppState, engine: &mut RenderEngine, force: bo
             font_px: BASE_FONT_PX,
             cols: 1,
             rows: 1,
-            cells: vec![term_vt::VtCell::default()],
+            dirty_cells: vec![term_vt::VtCell::default()],
             revisions: vec![0],
             dirty_rows: Vec::new(),
             cursor_pos: None,
@@ -413,13 +439,12 @@ fn capture_frame_plan(state: &mut AppState, engine: &mut RenderEngine, force: bo
             .filter_map(|(row, &rev)| (!engine.row_is_cached(row, rev)).then_some(row))
             .collect()
     };
-    let cursor_pos = tab
-        .vt
-        .cells()
-        .iter()
-        .position(|cell| (cell.flags & cell_flags::CURSOR) != 0)
-        .map(|index| (index % cols, index / cols));
-    let cursor_cell = cursor_pos.map(|(col, row)| tab.vt.cells()[row * cols + col]);
+    let cursor_pos = tab.vt.cursor_cell().map(|(c, r)| (c as usize, r as usize));
+    let cursor_cell = cursor_pos.and_then(|(col, row)| {
+        (row < rows && col < cols)
+            .then(|| tab.vt.cells().get(row * cols + col).copied())
+            .flatten()
+    });
     let ckey = cursor_key(cursor_pos, cursor_cell, cursor_visible, cursor_style);
     let cursor_changed = engine.cursor_key() != Some(ckey);
     engine.set_cursor_key(ckey);
@@ -446,7 +471,7 @@ fn capture_frame_plan(state: &mut AppState, engine: &mut RenderEngine, force: bo
             font_px,
             cols,
             rows,
-            cells: Vec::new(),
+            dirty_cells: Vec::new(),
             revisions,
             dirty_rows: Vec::new(),
             cursor_pos,
@@ -507,19 +532,19 @@ fn capture_frame_plan(state: &mut AppState, engine: &mut RenderEngine, force: bo
         font_px,
         cols,
         rows,
-        cells: {
-            let mut cells = tab.vt.cells().to_vec();
-            let want = rows * cols;
-            if cells.len() != want {
-                shell_log!(
-                    LOG_WARN,
-                    "capture_frame_plan: cells={} want={} (resized)",
-                    cells.len(),
-                    want
-                );
-                cells.resize(want, term_vt::VtCell::default());
+        dirty_cells: {
+            let all_cells = tab.vt.cells();
+            let mut dirty_cells = Vec::with_capacity(dirty_rows.len() * cols);
+            for &row in &dirty_rows {
+                let start = row * cols;
+                let end = start + cols;
+                if let Some(slice) = all_cells.get(start..end) {
+                    dirty_cells.extend_from_slice(slice);
+                } else {
+                    dirty_cells.resize(dirty_cells.len() + cols, term_vt::VtCell::default());
+                }
             }
-            cells
+            dirty_cells
         },
         revisions,
         dirty_rows,

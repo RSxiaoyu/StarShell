@@ -99,7 +99,7 @@ static void starshell_tty_state_store(const struct starshell_tty_state *st)
     int fd;
 
     if (!path || !*path) return;
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return;
     (void)write(fd, st, sizeof(*st));
     close(fd);
