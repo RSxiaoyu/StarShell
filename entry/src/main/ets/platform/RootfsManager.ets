@@ -20,7 +20,6 @@ import { RuntimeShellState } from '../state/AppShellState';
 const DOMAIN = 0x0000;
 const TAG = 'StarShell';
 
-export const GLIBC_BUILD_TAG: string = 'ohos-2.43-r9';
 export const ROOTFS_VERSION: string = 'ubuntu-26.04-r3';
 const ABI_ARM64: string = 'arm64-v8a';
 const ABI_X86_64: string = 'x86_64';
@@ -99,7 +98,8 @@ async function removePath(path: string): Promise<void> {
 }
 
 /** Installs the runtime files that live inside the sysroot (certs, scripts, locale). */
-export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: string): Promise<void> {
+export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: string,
+  forceRefresh: boolean = false): Promise<void> {
   try {
     const filesDir = ctx.filesDir;
     const sysroot = `${filesDir}/sysroot`;
@@ -114,16 +114,26 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
       }
     }
     const rm = ctx.resourceManager;
-    const expectedTag = `${GLIBC_BUILD_TAG}:${abi}`;
-    const buildTagPath = `${glibcDir}/.glibc-build`;
-    let refreshGlibc = true;
+    let expectedHash = '';
     try {
-      if (await fileIo.access(buildTagPath)) {
-        const currentTag = (await fileIo.readText(buildTagPath)).trim();
-        refreshGlibc = currentTag !== expectedTag;
+      const rawHash = await rm.getRawFileContent('glibc/.manifest-hash');
+      expectedHash = util.TextDecoder.create('utf-8').decodeToString(rawHash).trim();
+    } catch (_err) {
+      expectedHash = '';
+    }
+    const manifestPath = `${glibcDir}/.manifest-hash`;
+    let refreshGlibc = forceRefresh || expectedHash.length === 0;
+    if (!refreshGlibc) {
+      try {
+        if (await fileIo.access(manifestPath)) {
+          const currentHash = (await fileIo.readText(manifestPath)).trim();
+          refreshGlibc = currentHash !== `${expectedHash}:${abi}`;
+        } else {
+          refreshGlibc = true;
+        }
+      } catch (_err) {
+        refreshGlibc = true;
       }
-    } catch (err) {
-      refreshGlibc = true;
     }
     const installRaw = async (rawPath: string, dest: string, force: boolean = false): Promise<void> => {
       if (!force && (await fileIo.access(dest))) {
@@ -173,16 +183,19 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
         await installRaw(`glibc/${lib}`, `${glibcDir}/${lib}`, refreshGlibc);
       }
     }
-    if (refreshGlibc) {
-      await writeText(buildTagPath, expectedTag);
-      hilog.info(DOMAIN, TAG, 'runtime build refreshed: %{public}s', expectedTag);
+    if (refreshGlibc && expectedHash.length > 0) {
+      await writeText(manifestPath, `${expectedHash}:${abi}\n`);
+      hilog.info(DOMAIN, TAG, 'runtime build refreshed: %{public}s:%{public}s', expectedHash, abi);
     }
     for (const lc of ['LC_ADDRESS', 'LC_COLLATE', 'LC_CTYPE', 'LC_IDENTIFICATION', 'LC_MEASUREMENT',
       'LC_MONETARY', 'LC_NAME', 'LC_NUMERIC', 'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME']) {
       await installRaw(`locale/C.utf8/${lc}`, `${localeDir}/${lc}`);
     }
+    // Re-apply 0755 permissions on staged svc/* binaries (systemctl, journalctl, policy-rc.d).
+    termBridge.prepareRuntimeAbi(sysroot, abi);
   } catch (err) {
     hilog.error(DOMAIN, TAG, 'Failed to stage runtime: %{public}s', JSON.stringify(err));
+    throw err as Error;
   }
 }
 
@@ -266,7 +279,7 @@ async function replaceSysrootTransactionalAsync(ctx: common.UIAbilityContext, ab
       movedRoot = false;
     }
     onStatus?.('正在恢复运行库与脚本…');
-    await stageRuntimeAsync(ctx, abi);
+    await stageRuntimeAsync(ctx, abi, true);
     runtimeState().rootfsError = '';
     runtimeState().rootfsStaged = true;
     if (movedSysroot) {
@@ -415,7 +428,16 @@ export async function resetLinuxEnvironment(ctx: common.UIAbilityContext, abi: s
     }
   }
 
-  await replaceSysrootTransactionalAsync(ctx, abi, preserveRoot, false, onStatus);
-  onStatus('正在启动新会话…');
-  termBridge.createTab();
+  try {
+    await replaceSysrootTransactionalAsync(ctx, abi, preserveRoot, false, onStatus);
+  } finally {
+    try {
+      if (termBridge.listTabs().length === 0) {
+        onStatus('正在启动新会话…');
+        termBridge.createTab();
+      }
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'recreate session after reset failed: %{public}s', JSON.stringify(err));
+    }
+  }
 }

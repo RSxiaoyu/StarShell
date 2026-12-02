@@ -86,6 +86,34 @@ try {
 } finally { Pop-Location }
 Show-Hash $glibcShim
 
+Write-Step 'rawfile runtime manifest hash'
+$rawRoot = Join-Path $root 'entry\src\main\resources\rawfile'
+$manifestTargets = @(
+    (Join-Path $rawRoot 'glibc'),
+    (Join-Path $rawRoot 'glibc-x86_64'),
+    (Join-Path $rawRoot 'svc')
+)
+$manifestFiles = foreach ($dir in $manifestTargets) {
+    if (Test-Path -LiteralPath $dir -PathType Container) {
+        Get-ChildItem -LiteralPath $dir -File -Recurse | Where-Object { $_.Name -ne '.manifest-hash' }
+    }
+}
+$manifestLines = $manifestFiles | Sort-Object FullName | ForEach-Object {
+    $rel = $_.FullName.Substring($rawRoot.Length + 1).Replace('\', '/')
+    $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower()
+    "$rel`:$sha"
+}
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($manifestLines -join "`n"))
+    $manifestHash = -join ($sha256.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+} finally {
+    $sha256.Dispose()
+}
+$manifestPath = Join-Path $rawRoot 'glibc\.manifest-hash'
+[System.IO.File]::WriteAllText($manifestPath, "$manifestHash`n", [System.Text.UTF8Encoding]::new($false))
+Show-Hash $manifestPath
+
 Write-Step "procmgr + elfloader static library (NDK clang, $Arch)"
 $procDir = Join-Path $root 'native\c-runtime\procmgr'
 $procBuild = Join-Path $procDir "build\$Arch"
