@@ -871,7 +871,21 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
     } else if (build_text(guest_path, sizeof(guest_path), "%s", elf_path) != 0) {
         prep_ok = 0;
     }
+    int force_full_svc = 0;
     if (!global_mode) {
+        const char *full_env = getenv("STARSHELL_FULL_SVC_REWRITE");
+        if (full_env && full_env[0] == '1') {
+            force_full_svc = 1;
+        } else if (sysroot_dir && *sysroot_dir) {
+            char flag_path[PATH_MAX];
+            if (snprintf(flag_path, sizeof(flag_path),
+                         "%s/tmp/.force-full-svc", sysroot_dir) < (int)sizeof(flag_path) &&
+                access(flag_path, F_OK) == 0) {
+                force_full_svc = 1;
+            }
+        }
+    }
+    if (!global_mode && !force_full_svc) {
         if (build_text(glibc_dir, sizeof(glibc_dir), "%s/glibc-ohos", files_dir) != 0 ||
             build_text(glibc_env, sizeof(glibc_env),
                        "STARSHELL_GLIBC_DIR=%s", glibc_dir) != 0 ||
@@ -886,6 +900,16 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
                        "%s/libfs_shim_glibc.so", glibc_dir) != 0 ||
             build_text(ld_preload_env, sizeof(ld_preload_env),
                        "LD_PRELOAD=%s", ld_preload) != 0) {
+            prep_ok = 0;
+        }
+    } else if (!global_mode && force_full_svc) {
+        if (build_text(ld_path, sizeof(ld_path),
+                       "%s/lib:%s/lib64:%s/lib/aarch64-linux-gnu:%s/lib/x86_64-linux-gnu:"
+                       "%s/usr/lib:%s/usr/lib/aarch64-linux-gnu:%s/usr/lib/x86_64-linux-gnu",
+                       sysroot_dir, sysroot_dir, sysroot_dir, sysroot_dir,
+                       sysroot_dir, sysroot_dir, sysroot_dir) != 0 ||
+            build_text(ld_path_env, sizeof(ld_path_env),
+                       "LD_LIBRARY_PATH=%s", ld_path) != 0) {
             prep_ok = 0;
         }
     }
@@ -920,6 +944,9 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
            No glibc-ohos / LD_PRELOAD injection -- Ubuntu's own ld.so and
            libc run inside qemu, and execve images stay in-process. */
         overrides[nover++] = "NODE_OPTIONS=--jitless";
+    } else if (force_full_svc) {
+        overrides[nover++] = ld_path_env;
+        overrides[nover++] = "STARSHELL_FULL_SVC_REWRITE=1";
     } else {
         overrides[nover++] = glibc_env;
         overrides[nover++] = ld_path_env;

@@ -32,6 +32,12 @@ int starshell_rewrite_range(uintptr_t start, uintptr_t end) {
     return 0;
 }
 
+int starshell_rewrite_range_cached(int fd, off_t file_off,
+                                   uintptr_t start, size_t len) {
+    (void)fd; (void)file_off; (void)start; (void)len;
+    return 0;
+}
+
 void starshell_rewrite_on_munmap(uintptr_t start, uintptr_t end) {
     (void)start; (void)end;
 }
@@ -485,7 +491,7 @@ static int is_sigreturn_svc(uintptr_t site, uintptr_t range_start) {
     return prev == 0xd2801168u || prev == 0x52801168u;
 }
 
-#define SVC_CACHE_MAGIC  0x53564332u
+#define SVC_CACHE_MAGIC  0x53564333u
 
 struct svc_cache_hdr {
     uint32_t magic;
@@ -497,6 +503,8 @@ struct svc_cache_hdr {
     int64_t  mtime_sec;
     int64_t  mtime_nsec;
     int64_t  size;
+    uint64_t file_off;
+    uint64_t range_len;
 };
 
 static uint32_t svc_cache_checksum(const struct svc_cache_hdr *hdr,
@@ -527,7 +535,8 @@ void starshell_static_rewrite_set_sysroot(const char *sysroot) {
     ss_memcpy(g_rewrite_sysroot, sysroot, len + 1);
 }
 
-static int svc_cache_build_path(char *out, size_t cap, const struct stat *st) {
+static int svc_cache_build_path(char *out, size_t cap, const struct stat *st,
+                                uint64_t file_off, uint64_t range_len) {
     if (!g_rewrite_sysroot[0]) return -1;
     size_t slen = ss_strlen(g_rewrite_sysroot);
     size_t p = 0;
@@ -547,12 +556,19 @@ static int svc_cache_build_path(char *out, size_t cap, const struct stat *st) {
     ss_buf_append_hex(out, cap, &p, (unsigned long)st->st_dev);
     ss_buf_append(out, cap, &p, "_");
     ss_buf_append_hex(out, cap, &p, (unsigned long)st->st_ino);
+    if (range_len > 0 || file_off > 0) {
+        ss_buf_append(out, cap, &p, "_");
+        ss_buf_append_hex(out, cap, &p, (unsigned long)file_off);
+        ss_buf_append(out, cap, &p, "_");
+        ss_buf_append_hex(out, cap, &p, (unsigned long)range_len);
+    }
     if (p + 1 >= cap) return -1;
     out[p] = '\0';
     return 0;
 }
 
 static int svc_cache_load(const char *path, const struct stat *st,
+                          uint64_t file_off, uint64_t range_len,
                           uintptr_t load_bias, uintptr_t image_lo,
                           uintptr_t image_hi, struct site_stub **sites_out,
                           unsigned *count_out) {
@@ -565,7 +581,9 @@ static int svc_cache_load(const char *path, const struct stat *st,
         hdr.dev != (uint64_t)st->st_dev || hdr.ino != (uint64_t)st->st_ino ||
         hdr.mtime_sec != (int64_t)st->st_mtim.tv_sec ||
         hdr.mtime_nsec != (int64_t)st->st_mtim.tv_nsec ||
-        hdr.size != (int64_t)st->st_size || hdr.count > MAX_SVC_SITES) {
+        hdr.size != (int64_t)st->st_size ||
+        hdr.file_off != file_off || hdr.range_len != range_len ||
+        hdr.count > MAX_SVC_SITES) {
         ss_syscall1(SYS_close, fd);
         return -1;
     }
@@ -624,6 +642,7 @@ static int svc_cache_load(const char *path, const struct stat *st,
 }
 
 static void svc_cache_save(const char *path, const struct stat *st,
+                           uint64_t file_off, uint64_t range_len,
                            uintptr_t load_bias, const struct site_stub *sites,
                            unsigned count) {
     char tmp[PATH_MAX];
@@ -659,6 +678,8 @@ static void svc_cache_save(const char *path, const struct stat *st,
         .mtime_sec = (int64_t)st->st_mtim.tv_sec,
         .mtime_nsec = (int64_t)st->st_mtim.tv_nsec,
         .size = (int64_t)st->st_size,
+        .file_off = file_off,
+        .range_len = range_len,
     };
     hdr.checksum = svc_cache_checksum(&hdr, offs, count);
 
@@ -840,12 +861,13 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
     struct stat st;
     int have_stat = (ss_syscall2(SYS_fstat, (long)fd, (long)&st) == 0);
     char cache_path[PATH_MAX];
-    int have_cache_path = (have_stat && svc_cache_build_path(cache_path, sizeof(cache_path), &st) == 0);
+    int have_cache_path = (have_stat &&
+        svc_cache_build_path(cache_path, sizeof(cache_path), &st, 0, 0) == 0);
 
     struct site_stub *cached_sites = NULL;
     unsigned cached_n = 0;
     if (have_cache_path &&
-        svc_cache_load(cache_path, &st, load_bias, image_lo, image_hi,
+        svc_cache_load(cache_path, &st, 0, 0, load_bias, image_lo, image_hi,
                        &cached_sites, &cached_n) == 0) {
         if (cached_n == 0) return 0;
         return rewrite_sites_internal(cached_sites, cached_n, NULL, 0,
@@ -867,7 +889,7 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
         int scan_rc = rewrite_ranges_internal(ranges, nranges, image_lo, image_hi,
                                               1, image_lo, image_hi, &sites, &n);
         if (scan_rc < 0) return scan_rc;
-        svc_cache_save(cache_path, &st, load_bias, sites, n);
+        svc_cache_save(cache_path, &st, 0, 0, load_bias, sites, n);
         if (n == 0) return 0;
         return rewrite_sites_internal(sites, n, ranges, nranges,
                                       image_lo, image_hi, 1, image_lo, image_hi);
@@ -879,6 +901,47 @@ int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehdr,
 int starshell_rewrite_range(uintptr_t start, uintptr_t end) {
     if (end <= start || (end - start) < 4) return 0;
     struct exec_range r = { start, end };
+    return rewrite_ranges_internal(&r, 1, start, end, 1, start, end, NULL, NULL);
+}
+
+int starshell_rewrite_range_cached(int fd, off_t file_off,
+                                   uintptr_t start, size_t len) {
+    if (len < 4) return 0;
+    uintptr_t end = start + len;
+    if (end <= start) return -EINVAL;
+    if (fd < 0 || file_off < 0) {
+        return starshell_rewrite_range(start, end);
+    }
+
+    struct stat st;
+    int have_stat = (ss_syscall2(SYS_fstat, (long)fd, (long)&st) == 0);
+    char cache_path[PATH_MAX];
+    int have_cache_path = (have_stat &&
+        svc_cache_build_path(cache_path, sizeof(cache_path), &st,
+                             (uint64_t)file_off, (uint64_t)len) == 0);
+
+    struct site_stub *cached_sites = NULL;
+    unsigned cached_n = 0;
+    if (have_cache_path &&
+        svc_cache_load(cache_path, &st, (uint64_t)file_off, (uint64_t)len,
+                       start, start, end, &cached_sites, &cached_n) == 0) {
+        if (cached_n == 0) return 0;
+        return rewrite_sites_internal(cached_sites, cached_n, NULL, 0,
+                                      start, end, 1, start, end);
+    }
+
+    struct exec_range r = { start, end };
+    if (have_cache_path) {
+        struct site_stub *sites = NULL;
+        unsigned n = 0;
+        int scan_rc = rewrite_ranges_internal(&r, 1, start, end,
+                                              1, start, end, &sites, &n);
+        if (scan_rc < 0) return scan_rc;
+        svc_cache_save(cache_path, &st, (uint64_t)file_off, (uint64_t)len,
+                       start, sites, n);
+        if (n == 0) return 0;
+        return rewrite_sites_internal(sites, n, &r, 1, start, end, 1, start, end);
+    }
     return rewrite_ranges_internal(&r, 1, start, end, 1, start, end, NULL, NULL);
 }
 

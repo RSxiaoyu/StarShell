@@ -206,12 +206,11 @@ static long sg_full_mmap(void *addr, size_t len, int prot, int flags, int fd, of
             done += (size_t)r;
         }
 
-        int rrc = starshell_rewrite_range((uintptr_t)anon, (uintptr_t)anon + (uintptr_t)len);
+        int rrc = starshell_rewrite_range_cached(fd, off, (uintptr_t)anon, len);
         if (rrc < 0) {
             RAW_SVC2(__NR_munmap, anon, (long)len_al);
             return rrc;
         }
-        starshell_flush_icache((uintptr_t)anon, len_al);
         RAW_SVC5(__NR_prctl, SG_PRCTL_JIT, 0, 0, 0, 0);
         long mrc = RAW_SVC3(__NR_mprotect, anon, (long)len_al, clean_prot);
         if (mrc != 0 && (clean_prot & PROT_WRITE)) {
@@ -825,7 +824,16 @@ int starshell_static_gate_init(void) {
         __atomic_store_n(&g_gate_init_lock, 0, __ATOMIC_RELEASE);
         return 0;
     }
-    if ((ss_getauxval(AT_HWCAP) & HWCAP_ATOMICS) == 0) {
+    unsigned long hwcap = ss_getauxval(AT_HWCAP);
+    int has_atomics = (hwcap & HWCAP_ATOMICS) != 0;
+    if (!has_atomics && hwcap == 0) {
+        /* /proc/self/auxv may be unreadable in app sandboxes; fall back to
+           the kernel-emulated EL0 ID_AA64ISAR0_EL1.Atomic field [23:20]. */
+        uint64_t isar0 = 0;
+        __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+        has_atomics = (((isar0 >> 20) & 0xfu) >= 2u);
+    }
+    if (!has_atomics) {
         __atomic_store_n(&g_gate_init_lock, 0, __ATOMIC_RELEASE);
         return -ENOSYS;
     }

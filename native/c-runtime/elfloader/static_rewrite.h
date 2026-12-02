@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <elf.h>
 
 #ifdef __cplusplus
@@ -35,6 +36,12 @@ STARSHELL_REWRITE_VIS int starshell_static_rewrite(int fd, const Elf64_Ehdr *ehd
  * and tracks the allocated stub chunks under [start, end) for munmap cleanup.
  * Returns >= 0 (patched site count) or negative errno. */
 STARSHELL_REWRITE_VIS int starshell_rewrite_range(uintptr_t start, uintptr_t end);
+
+/* Cached variant of starshell_rewrite_range() for file-backed PROT_EXEC
+ * mappings at (fd, file_off) mapped into writable [start, start + len).
+ * Keys the persistent .svc_cache on (st_dev, st_ino, file_off, len). */
+STARSHELL_REWRITE_VIS int starshell_rewrite_range_cached(int fd, off_t file_off,
+                                                       uintptr_t start, size_t len);
 
 /* Releases any dynamic stub chunks whose owner range is fully unmapped by
  * [start, end). */
