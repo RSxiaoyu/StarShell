@@ -253,13 +253,14 @@ fn build_row_instances(
     let w_f = plan.width.max(1) as f32;
     let h_f = plan.height.max(1) as f32;
     let mut bg = Vec::with_capacity(cols / 4 + 4);
+    let mut decor: Vec<CellInstance> = Vec::with_capacity(8);
     let mut glyph = Vec::with_capacity(cols);
     let mut color = Vec::with_capacity(8);
     let row_y_px = TOP_PAD_PX + (row as f32) * plan.cell_h_px;
     let ndc_y = -1.0 + (row_y_px / h_f) * 2.0;
     let ndc_h = (plan.cell_h_px / h_f) * 2.0;
 
-    // Run-length merge consecutive cells with identical background color & flags.
+    // Run-length merge consecutive cells with identical background color (bg.frag only reads in_bg).
     let mut bg_run: Option<(usize, usize, u32, u32, u32)> = None;
     for (c, &cell) in row_cells.iter().take(cols).enumerate() {
         let is_inverse = (cell.flags & cell_flags::INVERSE) != 0;
@@ -282,7 +283,7 @@ fn build_row_instances(
         if has_bg {
             match bg_run {
                 Some((start_c, len, r_fg, r_bg, r_flags))
-                    if r_bg == bg_u32 && r_flags == bg_flags && start_c + len == c =>
+                    if r_bg == bg_u32 && start_c + len == c =>
                 {
                     bg_run = Some((start_c, len + 1, r_fg, r_bg, r_flags));
                 }
@@ -327,7 +328,7 @@ fn build_row_instances(
             let ndc_x = -1.0 + (cell_x_px / w_f) * 2.0;
             let ndc_w = (plan.cell_w_px / w_f) * 2.0;
             let line_h = (2.0_f32 / h_f) * 2.0;
-            bg.push(CellInstance {
+            decor.push(CellInstance {
                 rect: [ndc_x, ndc_y + ndc_h - line_h, ndc_w, line_h],
                 uv: [0.0; 4],
                 fg: fg_u32,
@@ -341,7 +342,7 @@ fn build_row_instances(
             let ndc_x = -1.0 + (cell_x_px / w_f) * 2.0;
             let ndc_w = (plan.cell_w_px / w_f) * 2.0;
             let line_h = (2.0_f32 / h_f) * 2.0;
-            bg.push(CellInstance {
+            decor.push(CellInstance {
                 rect: [ndc_x, ndc_y + (ndc_h - line_h) * 0.5, ndc_w, line_h],
                 uv: [0.0; 4],
                 fg: fg_u32,
@@ -367,6 +368,7 @@ fn build_row_instances(
             _pad: 0,
         });
     }
+    bg.extend(decor);
 
     let mut run_col = 0usize;
     while run_col < cols {
