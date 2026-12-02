@@ -25,14 +25,17 @@
 
 #include "../elfloader/elfloader.h"
 #include "../elfloader/qemu_host.h"
-#include "../tty_state.h"
+#include "../vsys_core.h"
 #include "caps.h"
 
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
 
 extern char **environ;
+
+static void launcher_ensure_started(void);
 
 static char g_files_dir[PATH_MAX] = {0};
 static char g_sysroot_dir[PATH_MAX] = {0};
@@ -43,6 +46,7 @@ void starshell_set_files_dir(const char *files_dir) {
     }
     snprintf(g_files_dir, sizeof(g_files_dir), "%s", files_dir);
     snprintf(g_sysroot_dir, sizeof(g_sysroot_dir), "%s/sysroot", files_dir);
+    launcher_ensure_started();
 }
 
 static const char *starshell_files_dir(void) {
@@ -85,6 +89,9 @@ struct starshell_session {
     char tty_file[PATH_MAX];
     volatile uint16_t *ws_shm;
     volatile struct starshell_tty_state *tty_shm;
+    volatile struct starshell_pty_shm *pty_shm;
+    int shm_fd;
+    int exit_fd;
     /* Host-side n_tty state. */
     uint8_t echo_buf[4096];
     size_t echo_len;
@@ -284,10 +291,360 @@ static void *map_sidecar_shm(const char *path) {
     return (p == MAP_FAILED) ? NULL : p;
 }
 
+static int create_pty_shm(const char *files_dir, uint16_t cols, uint16_t rows,
+                          volatile struct starshell_pty_shm **shm_out) {
+    static unsigned int shm_seq = 0;
+    *shm_out = NULL;
+    int fd = -1;
+#ifdef SYS_memfd_create
+    fd = (int)syscall(SYS_memfd_create, "starshell_pty", 0);
+#endif
+    if (fd < 0 && files_dir && *files_dir) {
+        unsigned int seq = __atomic_add_fetch(&shm_seq, 1, __ATOMIC_RELAXED);
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/tmp/starshell_pty_%d_%u",
+                     files_dir, (int)getpid(), seq) < (int)sizeof(path)) {
+            fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+            if (fd >= 0) (void)unlink(path);
+        }
+    }
+    if (fd < 0) return -1;
+    if (ftruncate(fd, STARSHELL_PTY_SHM_SIZE) != 0) {
+        close(fd);
+        return -1;
+    }
+    void *p = mmap(NULL, STARSHELL_PTY_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) {
+        close(fd);
+        return -1;
+    }
+    volatile struct starshell_pty_shm *shm = (volatile struct starshell_pty_shm *)p;
+    vsys_pty_shm_init(shm, cols, rows);
+    *shm_out = shm;
+    return fd;
+}
+
+/* ---- Early single-threaded launcher helper process -----------------------
+ * Forked once before heavy session activity so subsequent session spawns fork
+ * from a clean, single-threaded address space without allocator/stdio lock
+ * pollution or VA fragmentation. */
+
+struct launcher_req_hdr {
+    int global_mode;
+    int seccomp_debug;
+    int jit;
+    int has_event_fd;
+    int has_shm_fd;
+    int argc;
+    int nenv;
+    uint32_t payload_bytes;
+};
+
+static pthread_mutex_t g_launcher_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_launcher_fd = -1;
+static pid_t g_launcher_pid = -1;
+
+static int sock_read_full(int fd, void *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, (char *)buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n == 0) {
+            return -1;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int sock_write_full(int fd, const void *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, (const char *)buf + off, len - off, MSG_NOSIGNAL);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void launcher_loop(int cmd_fd) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sa.sa_flags = SA_NOCLDWAIT;
+    (void)sigaction(SIGCHLD, &sa, NULL);
+
+    for (;;) {
+        struct launcher_req_hdr hdr;
+        int fds[4] = {-1, -1, -1, -1}; /* master_fd, exit_wfd, [event_fd], [shm_fd] */
+        char cbuf[CMSG_SPACE(sizeof(fds))];
+        struct iovec iov = { .iov_base = &hdr, .iov_len = sizeof(hdr) };
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+
+        ssize_t got;
+        do {
+            got = recvmsg(cmd_fd, &msg, MSG_CMSG_CLOEXEC);
+        } while (got < 0 && errno == EINTR);
+        if (got <= 0) break;
+
+        int nfds = 0;
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                size_t bytes = cm->cmsg_len - CMSG_LEN(0);
+                nfds = (int)(bytes / sizeof(int));
+                if (nfds > 4) nfds = 4;
+                memcpy(fds, CMSG_DATA(cm), (size_t)nfds * sizeof(int));
+                break;
+            }
+        }
+        if ((size_t)got != sizeof(hdr) || nfds < 2 ||
+            hdr.payload_bytes == 0 || hdr.payload_bytes > (4u << 20)) {
+            for (int i = 0; i < nfds; i++) if (fds[i] >= 0) close(fds[i]);
+            pid_t err_pid = -1;
+            (void)sock_write_full(cmd_fd, &err_pid, sizeof(err_pid));
+            continue;
+        }
+
+        char *payload = (char *)malloc(hdr.payload_bytes);
+        if (!payload || sock_read_full(cmd_fd, payload, hdr.payload_bytes) != 0) {
+            free(payload);
+            for (int i = 0; i < nfds; i++) if (fds[i] >= 0) close(fds[i]);
+            pid_t err_pid = -1;
+            (void)sock_write_full(cmd_fd, &err_pid, sizeof(err_pid));
+            continue;
+        }
+
+        /* Unpack strings: elf_path, guest_path, root_dir, argc*argv, nenv*envp. */
+        const char *cur = payload;
+        const char *end = payload + hdr.payload_bytes;
+        const char *elf_path = cur;
+        cur += strnlen(cur, (size_t)(end - cur)) + 1;
+        const char *guest_path = (cur < end) ? cur : "";
+        if (cur < end) cur += strnlen(cur, (size_t)(end - cur)) + 1;
+        const char *root_dir = (cur < end) ? cur : "/";
+        if (cur < end) cur += strnlen(cur, (size_t)(end - cur)) + 1;
+
+        char **argv = (char **)calloc((size_t)hdr.argc + 1, sizeof(char *));
+        char **envp = (char **)calloc((size_t)hdr.nenv + 1, sizeof(char *));
+        if (!argv || !envp) {
+            free(argv); free(envp); free(payload);
+            for (int i = 0; i < nfds; i++) if (fds[i] >= 0) close(fds[i]);
+            pid_t err_pid = -1;
+            (void)sock_write_full(cmd_fd, &err_pid, sizeof(err_pid));
+            continue;
+        }
+        for (int i = 0; i < hdr.argc && cur < end; i++) {
+            argv[i] = (char *)cur;
+            cur += strnlen(cur, (size_t)(end - cur)) + 1;
+        }
+        for (int i = 0; i < hdr.nenv && cur < end; i++) {
+            envp[i] = (char *)cur;
+            cur += strnlen(cur, (size_t)(end - cur)) + 1;
+        }
+
+        int master_fd = fds[0];
+        int exit_wfd  = fds[1];
+        int idx = 2;
+        int event_fd  = (hdr.has_event_fd && idx < nfds) ? fds[idx++] : -1;
+        int shm_fd    = (hdr.has_shm_fd && idx < nfds) ? fds[idx++] : -1;
+
+        /* Ensure event_fd and shm_fd keep the exact fd numbers expected in envp,
+           or update nothing if they already do; actually child inherits fds[2..3]
+           at arbitrary numbers unless dup2'd to the envp numbers, so let's keep
+           FD_CLOEXEC cleared and let envp match? Wait: dup2 in child! */
+        pid_t cpid = fork();
+        if (cpid == 0) {
+            close(cmd_fd);
+            /* exit_wfd must stay open (no FD_CLOEXEC) until the guest exits. */
+            (void)fcntl(exit_wfd, F_SETFD, 0);
+            if (event_fd >= 0) {
+                (void)fcntl(event_fd, F_SETFD, 0);
+                if (hdr.has_event_fd > 0 && event_fd != hdr.has_event_fd) {
+                    (void)dup2(event_fd, hdr.has_event_fd);
+                    if (event_fd > STDERR_FILENO) close(event_fd);
+                }
+            }
+            if (shm_fd >= 0) {
+                (void)fcntl(shm_fd, F_SETFD, 0);
+                if (hdr.has_shm_fd > 0 && shm_fd != hdr.has_shm_fd) {
+                    (void)dup2(shm_fd, hdr.has_shm_fd);
+                    if (shm_fd > STDERR_FILENO) close(shm_fd);
+                }
+            }
+            struct starshell_child_launch launch = {
+                .master_fd = master_fd,
+                .close_a = -1,
+                .close_b = -1,
+                .close_c = -1,
+                .global_mode = hdr.global_mode,
+                .seccomp_debug = hdr.seccomp_debug,
+                .jit = hdr.jit,
+                .argc = hdr.argc,
+                .argv = argv,
+                .envp = envp,
+                .elf_path = elf_path,
+                .guest_path = guest_path,
+                .root_dir = root_dir,
+            };
+            session_child_exec(&launch);
+            _exit(126);
+        }
+
+        for (int i = 0; i < nfds; i++) if (fds[i] >= 0) close(fds[i]);
+        free(argv);
+        free(envp);
+        free(payload);
+        (void)sock_write_full(cmd_fd, &cpid, sizeof(cpid));
+    }
+    _exit(0);
+}
+
+static void launcher_ensure_started(void) {
+    if (__atomic_load_n(&g_launcher_fd, __ATOMIC_ACQUIRE) >= 0) return;
+    pthread_mutex_lock(&g_launcher_lock);
+    if (g_launcher_fd < 0) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                close(sv[0]);
+                launcher_loop(sv[1]);
+                _exit(0);
+            }
+            close(sv[1]);
+            if (pid > 0) {
+                g_launcher_pid = pid;
+                __atomic_store_n(&g_launcher_fd, sv[0], __ATOMIC_RELEASE);
+            } else {
+                close(sv[0]);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_launcher_lock);
+}
+
+static pid_t launcher_spawn_remote(const struct starshell_child_launch *launch,
+                                   int event_fd, int shm_fd, int exit_wfd) {
+    pthread_mutex_lock(&g_launcher_lock);
+    int lfd = g_launcher_fd;
+    if (lfd < 0) {
+        pthread_mutex_unlock(&g_launcher_lock);
+        return -1;
+    }
+
+    int nenv = 0;
+    while (launch->envp && launch->envp[nenv]) nenv++;
+    size_t bytes = strlen(launch->elf_path) + 1 +
+                   strlen(launch->guest_path) + 1 +
+                   strlen(launch->root_dir) + 1;
+    for (int i = 0; i < launch->argc; i++) {
+        bytes += strlen(launch->argv[i]) + 1;
+    }
+    for (int i = 0; i < nenv; i++) {
+        bytes += strlen(launch->envp[i]) + 1;
+    }
+    if (bytes > (4u << 20)) {
+        pthread_mutex_unlock(&g_launcher_lock);
+        return -1;
+    }
+
+    char *payload = (char *)malloc(bytes);
+    if (!payload) {
+        pthread_mutex_unlock(&g_launcher_lock);
+        return -1;
+    }
+    char *p = payload;
+    {
+        size_t l = strlen(launch->elf_path) + 1;
+        memcpy(p, launch->elf_path, l); p += l;
+        l = strlen(launch->guest_path) + 1;
+        memcpy(p, launch->guest_path, l); p += l;
+        l = strlen(launch->root_dir) + 1;
+        memcpy(p, launch->root_dir, l); p += l;
+        for (int i = 0; i < launch->argc; i++) {
+            l = strlen(launch->argv[i]) + 1;
+            memcpy(p, launch->argv[i], l); p += l;
+        }
+        for (int i = 0; i < nenv; i++) {
+            l = strlen(launch->envp[i]) + 1;
+            memcpy(p, launch->envp[i], l); p += l;
+        }
+    }
+
+    struct launcher_req_hdr hdr = {
+        .global_mode = launch->global_mode,
+        .seccomp_debug = launch->seccomp_debug,
+        .jit = launch->jit,
+        .has_event_fd = event_fd > STDERR_FILENO ? event_fd : 0,
+        .has_shm_fd = shm_fd > STDERR_FILENO ? shm_fd : 0,
+        .argc = launch->argc,
+        .nenv = nenv,
+        .payload_bytes = (uint32_t)bytes,
+    };
+
+    int fds[4];
+    int nfds = 0;
+    fds[nfds++] = launch->master_fd;
+    fds[nfds++] = exit_wfd;
+    if (event_fd > STDERR_FILENO) fds[nfds++] = event_fd;
+    if (shm_fd > STDERR_FILENO) fds[nfds++] = shm_fd;
+
+    char cbuf[CMSG_SPACE(sizeof(fds))];
+    memset(cbuf, 0, sizeof(cbuf));
+    struct iovec iov = { .iov_base = &hdr, .iov_len = sizeof(hdr) };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = CMSG_LEN((size_t)nfds * sizeof(int));
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN((size_t)nfds * sizeof(int));
+    memcpy(CMSG_DATA(cm), fds, (size_t)nfds * sizeof(int));
+
+    ssize_t sent;
+    do {
+        sent = sendmsg(lfd, &msg, MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+
+    pid_t child_pid = -1;
+    if (sent == (ssize_t)sizeof(hdr) &&
+        sock_write_full(lfd, payload, bytes) == 0 &&
+        sock_read_full(lfd, &child_pid, sizeof(child_pid)) == 0) {
+        free(payload);
+        pthread_mutex_unlock(&g_launcher_lock);
+        return child_pid;
+    }
+
+    free(payload);
+    close(lfd);
+    g_launcher_fd = -1;
+    pthread_mutex_unlock(&g_launcher_lock);
+    return -1;
+}
+
 /* Parent side: make the master fd pollable and wrap it in a session handle. */
 static starshell_session_t *session_parent_adopt(int master_fd, int event_fd, pid_t pid,
                                                  uint16_t cols, uint16_t rows,
-                                                 const char *ws_file) {
+                                                 const char *ws_file,
+                                                 volatile struct starshell_pty_shm *pty_shm,
+                                                 int exit_fd) {
     int flags = fcntl(master_fd, F_GETFL, 0);
     if (flags >= 0) {
         fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
@@ -299,9 +656,13 @@ static starshell_session_t *session_parent_adopt(int master_fd, int event_fd, pi
         if (event_fd >= 0) {
             close(event_fd);
         }
+        if (exit_fd >= 0) {
+            close(exit_fd);
+        }
+        if (pty_shm) munmap((void *)pty_shm, STARSHELL_PTY_SHM_SIZE);
         cleanup_ws_files(ws_file);
         kill(-pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+        if (exit_fd < 0) waitpid(pid, NULL, 0);
         return NULL;
     }
     sess->master_fd = master_fd;
@@ -309,10 +670,15 @@ static starshell_session_t *session_parent_adopt(int master_fd, int event_fd, pi
     sess->child_pid = pid;
     sess->cols = cols;
     sess->rows = rows;
+    sess->shm_fd = -1;
+    sess->exit_fd = exit_fd;
+    sess->pty_shm = pty_shm;
     snprintf(sess->winsize_file, sizeof(sess->winsize_file), "%s", ws_file);
     snprintf(sess->tty_file, sizeof(sess->tty_file), "%s.tty", ws_file);
-    sess->ws_shm = (volatile uint16_t *)map_sidecar_shm(sess->winsize_file);
-    sess->tty_shm = (volatile struct starshell_tty_state *)map_sidecar_shm(sess->tty_file);
+    if (!pty_shm) {
+        sess->ws_shm = (volatile uint16_t *)map_sidecar_shm(sess->winsize_file);
+        sess->tty_shm = (volatile struct starshell_tty_state *)map_sidecar_shm(sess->tty_file);
+    }
     return sess;
 }
 
@@ -339,6 +705,26 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         close(sv[0]);
         close(sv[1]);
         return NULL;
+    }
+
+    /* 4 KiB shared control page (2-fd SoftPTY: sv[1] + pty_shm). */
+    volatile struct starshell_pty_shm *pty_shm = NULL;
+    int shm_fd = create_pty_shm(files_dir, cols, rows, &pty_shm);
+    int child_shm_fd = -1;
+    char shm_env[32] = {0};
+    if (shm_fd >= 0) {
+        if (shm_fd > STDERR_FILENO) {
+            child_shm_fd = shm_fd;
+        } else {
+            child_shm_fd = fcntl(shm_fd, F_DUPFD, 10);
+            close(shm_fd);
+            shm_fd = child_shm_fd;
+        }
+        if (child_shm_fd > STDERR_FILENO) {
+            (void)fcntl(child_shm_fd, F_SETFD, 0);
+            (void)build_text(shm_env, sizeof(shm_env),
+                             "STARSHELL_PTY_SHM_FD=%d", child_shm_fd);
+        }
     }
 
     char ws_file[PATH_MAX];
@@ -463,6 +849,7 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
     overrides[nover++] = rows_env;
     if (tty_env[0]) overrides[nover++] = tty_env;
     if (event_env[0]) overrides[nover++] = event_env;
+    if (shm_env[0]) overrides[nover++] = shm_env;
     overrides[nover++] = sysroot_env;
     overrides[nover++] = "STARSHELL_FAKE_ROOT=1";
     overrides[nover++] = winsize_env;
@@ -486,6 +873,8 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         close(ev[1]);
         if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
             close(child_event_fd);
+        if (child_shm_fd >= 0) close(child_shm_fd);
+        if (pty_shm) munmap((void *)pty_shm, STARSHELL_PTY_SHM_SIZE);
         cleanup_ws_files(ws_file);
         return NULL;
     }
@@ -502,6 +891,8 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         close(ev[1]);
         if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
             close(child_event_fd);
+        if (child_shm_fd >= 0) close(child_shm_fd);
+        if (pty_shm) munmap((void *)pty_shm, STARSHELL_PTY_SHM_SIZE);
         cleanup_ws_files(ws_file);
         return NULL;
     }
@@ -515,37 +906,56 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
         child_envp[n] = NULL;
     }
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        free(child_envp);
-        close(sv[0]);
-        close(sv[1]);
-        close(ev[0]);
-        close(ev[1]);
-        if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
-            close(child_event_fd);
-        cleanup_ws_files(ws_file);
-        return NULL;
+    launcher_ensure_started();
+
+    struct starshell_child_launch launch = {
+        .master_fd = sv[1],
+        .close_a = sv[0] > STDERR_FILENO ? sv[0] : -1,
+        .close_b = ev[0] > STDERR_FILENO ? ev[0] : -1,
+        .close_c = child_drop_ev1 > STDERR_FILENO ? child_drop_ev1 : -1,
+        .global_mode = global_mode,
+        .seccomp_debug = seccomp_debug,
+        .jit = !global_mode,
+        .argc = argc,
+        .argv = (char *const *)argv,
+        .envp = child_envp,
+        .elf_path = elf_path,
+        .guest_path = guest_path,
+        .root_dir = root_dir,
+    };
+
+    int exit_pipe[2] = {-1, -1};
+    int exit_fd = -1;
+    pid_t pid = -1;
+    if (pipe2(exit_pipe, O_CLOEXEC) == 0) {
+        pid = launcher_spawn_remote(&launch, child_event_fd, child_shm_fd, exit_pipe[1]);
+        close(exit_pipe[1]);
+        if (pid > 0) {
+            exit_fd = exit_pipe[0];
+        } else {
+            close(exit_pipe[0]);
+        }
     }
 
-    if (pid == 0) {
-        struct starshell_child_launch launch = {
-            .master_fd = sv[1],
-            .close_a = sv[0] > STDERR_FILENO ? sv[0] : -1,
-            .close_b = ev[0] > STDERR_FILENO ? ev[0] : -1,
-            .close_c = child_drop_ev1 > STDERR_FILENO ? child_drop_ev1 : -1,
-            .global_mode = global_mode,
-            .seccomp_debug = seccomp_debug,
-            .jit = !global_mode,
-            .argc = argc,
-            .argv = (char *const *)argv,
-            .envp = child_envp,
-            .elf_path = elf_path,
-            .guest_path = guest_path,
-            .root_dir = root_dir,
-        };
-        session_child_exec(&launch);
-        _exit(126);
+    if (pid <= 0) {
+        pid = fork();
+        if (pid < 0) {
+            free(child_envp);
+            close(sv[0]);
+            close(sv[1]);
+            close(ev[0]);
+            close(ev[1]);
+            if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
+                close(child_event_fd);
+            if (child_shm_fd >= 0) close(child_shm_fd);
+            if (pty_shm) munmap((void *)pty_shm, STARSHELL_PTY_SHM_SIZE);
+            cleanup_ws_files(ws_file);
+            return NULL;
+        }
+        if (pid == 0) {
+            session_child_exec(&launch);
+            _exit(126);
+        }
     }
 
     free(child_envp);
@@ -553,7 +963,8 @@ starshell_session_t *starshell_session_spawn_elf(const char *elf_path,
     close(ev[1]);
     if (child_event_fd > STDERR_FILENO && child_event_fd != ev[1])
         close(child_event_fd);
-    return session_parent_adopt(sv[0], ev[0], pid, cols, rows, ws_file);
+    if (child_shm_fd >= 0) close(child_shm_fd);
+    return session_parent_adopt(sv[0], ev[0], pid, cols, rows, ws_file, pty_shm, exit_fd);
 }
 
 static int tty_out_flush(starshell_session_t *sess);
@@ -588,6 +999,13 @@ ssize_t starshell_session_read(starshell_session_t *sess, uint8_t *buf, size_t c
 static void tty_read_state(starshell_session_t *sess, struct starshell_tty_state *st) {
     starshell_tty_defaults(st);
     if (!sess) return;
+    if (sess->pty_shm) {
+        st->flags = __atomic_load_n(&sess->pty_shm->tty_flags, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < sizeof(st->cc); i++) {
+            st->cc[i] = __atomic_load_n(&sess->pty_shm->cc[i], __ATOMIC_RELAXED);
+        }
+        return;
+    }
     if (sess->tty_shm) {
         st->flags = __atomic_load_n(&sess->tty_shm->flags, __ATOMIC_RELAXED);
         for (size_t i = 0; i < sizeof(st->cc); i++) {
@@ -677,6 +1095,9 @@ static int tty_out_flush(starshell_session_t *sess) {
    SOCK_STREAM cannot express that, so the shim's read() polls this event fd
    and returns 0 once when a byte arrives (without closing the session). */
 static void tty_event_veof(starshell_session_t *sess) {
+    if (sess && sess->pty_shm) {
+        (void)__atomic_add_fetch(&sess->pty_shm->veof_seq, 1, __ATOMIC_RELAXED);
+    }
     if (!sess || sess->event_fd < 0) return;
     uint8_t ev = 1;
     ssize_t n;
@@ -884,7 +1305,10 @@ int starshell_session_resize(starshell_session_t *sess, uint16_t cols, uint16_t 
     }
     sess->cols = cols;
     sess->rows = rows;
-    if (sess->ws_shm) {
+    if (sess->pty_shm) {
+        __atomic_store_n(&sess->pty_shm->cols, cols, __ATOMIC_RELAXED);
+        __atomic_store_n(&sess->pty_shm->rows, rows, __ATOMIC_RELAXED);
+    } else if (sess->ws_shm) {
         __atomic_store_n(&sess->ws_shm[0], cols, __ATOMIC_RELAXED);
         __atomic_store_n(&sess->ws_shm[1], rows, __ATOMIC_RELAXED);
     } else if (sess->winsize_file[0]) {
@@ -915,6 +1339,17 @@ int starshell_session_fd(starshell_session_t *sess) {
 
 int starshell_session_reap(starshell_session_t *sess) {
     if (!sess || sess->child_pid <= 0) {
+        return 0;
+    }
+    if (sess->exit_fd >= 0) {
+        struct pollfd pfd = { .fd = sess->exit_fd, .events = POLLIN | POLLHUP };
+        int pr = poll(&pfd, 1, 0);
+        if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLIN))) {
+            close(sess->exit_fd);
+            sess->exit_fd = -1;
+            sess->child_pid = -1;
+            return 1;
+        }
         return 0;
     }
     int status = 0;
@@ -961,11 +1396,26 @@ void starshell_session_close(starshell_session_t *sess) {
         if (!reaped) {
             /* Escalate so we never leak a zombie or stray orphan process groups. */
             (void)signal_session(pid, SIGKILL);
-            int status = 0;
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            if (sess->exit_fd >= 0) {
+                struct pollfd pfd = { .fd = sess->exit_fd, .events = POLLHUP };
+                (void)poll(&pfd, 1, 500);
+                close(sess->exit_fd);
+                sess->exit_fd = -1;
+            } else {
+                int status = 0;
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+                }
             }
             sess->child_pid = -1;
         }
+    }
+    if (sess->exit_fd >= 0) {
+        close(sess->exit_fd);
+        sess->exit_fd = -1;
+    }
+    if (sess->pty_shm) {
+        munmap((void *)sess->pty_shm, STARSHELL_PTY_SHM_SIZE);
+        sess->pty_shm = NULL;
     }
     if (sess->ws_shm) {
         munmap((void *)sess->ws_shm, 4096);

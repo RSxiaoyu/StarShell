@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <termios.h>
+#include "../vsys_core.h"
 
 #if defined(__aarch64__)
 
@@ -447,9 +448,41 @@ static struct sg_vpty_slot *sg_vpty_find_locked(int pts_id) {
     return NULL;
 }
 
+static volatile struct starshell_pty_shm *g_pty_shm = NULL;
+static int g_pty_shm_inited = 0;
+
+static volatile struct starshell_pty_shm *sg_get_pty_shm(void) {
+    if (__atomic_load_n(&g_pty_shm_inited, __ATOMIC_ACQUIRE)) {
+        return g_pty_shm;
+    }
+    sg_spin_lock(&g_vpty_lock);
+    if (!g_pty_shm_inited) {
+        const char *env = sg_find_env("STARSHELL_PTY_SHM_FD=", 21);
+        if (env && *env) {
+            int fd = (int)ss_atoi(env);
+            if (fd > 2) {
+                long m = RAW_SVC6(__NR_mmap, 0, STARSHELL_PTY_SHM_SIZE,
+                                  PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (!ss_sys_err(m)) {
+                    volatile struct starshell_pty_shm *p =
+                        (volatile struct starshell_pty_shm *)m;
+                    if (p->magic == STARSHELL_PTY_SHM_MAGIC &&
+                        p->version == STARSHELL_PTY_SHM_VERSION) {
+                        g_pty_shm = p;
+                    } else {
+                        RAW_SVC2(__NR_munmap, m, STARSHELL_PTY_SHM_SIZE);
+                    }
+                }
+            }
+        }
+        __atomic_store_n(&g_pty_shm_inited, 1, __ATOMIC_RELEASE);
+    }
+    sg_spin_unlock(&g_vpty_lock);
+    return g_pty_shm;
+}
+
 static void sg_sync_tty_flags(const struct termios *t) {
-    const char *tty_file = sg_find_env("STARSHELL_TTY_FILE=", 19);
-    if (!tty_file || !*tty_file || !t) return;
+    if (!t) return;
     struct starshell_tty_state st;
     ss_memset(&st, 0, sizeof(st));
     if (t->c_lflag & ICANON) st.flags |= STARSHELL_TTY_ICANON;
@@ -462,6 +495,16 @@ static void sg_sync_tty_flags(const struct termios *t) {
     st.cc[3] = (uint8_t)t->c_cc[VQUIT];
     st.cc[4] = (uint8_t)t->c_cc[VSUSP];
     st.cc[5] = (uint8_t)t->c_cc[VKILL];
+    volatile struct starshell_pty_shm *shm = sg_get_pty_shm();
+    if (shm) {
+        __atomic_store_n(&shm->tty_flags, st.flags, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < 6; i++) {
+            __atomic_store_n(&shm->cc[i], st.cc[i], __ATOMIC_RELAXED);
+        }
+        return;
+    }
+    const char *tty_file = sg_find_env("STARSHELL_TTY_FILE=", 19);
+    if (!tty_file || !*tty_file) return;
     long tfd = RAW_SVC4(__NR_openat, AT_FDCWD, (long)tty_file,
                         O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (tfd >= 0) {
@@ -572,44 +615,6 @@ static long sg_tty_open_hook(const char *guest_path, int flags, mode_t mode, int
     return -ENOENT;
 }
 
-/* Kernel ABI layout of struct termios (linux/termios.h, NCCS == 19): 36 bytes.
- * TCGETS/TCSETS* exchange this 36-byte layout with the guest, whereas
- * struct termios in the host/libc headers is 60 bytes. */
-struct starshell_k_termios {
-    uint32_t c_iflag;
-    uint32_t c_oflag;
-    uint32_t c_cflag;
-    uint32_t c_lflag;
-    uint8_t c_line;
-    uint8_t c_cc[19];
-};
-
-_Static_assert(sizeof(struct starshell_k_termios) == 36,
-               "kernel termios ABI is 36 bytes");
-_Static_assert(NCCS >= 19, "termios must expose 19 kernel c_cc slots");
-
-static void sg_termios_to_k(const struct termios *g,
-                            struct starshell_k_termios *k) {
-    sg_memset(k, 0, sizeof(*k));
-    k->c_iflag = (uint32_t)g->c_iflag;
-    k->c_oflag = (uint32_t)g->c_oflag;
-    k->c_cflag = (uint32_t)g->c_cflag;
-    k->c_lflag = (uint32_t)g->c_lflag;
-    k->c_line = (uint8_t)g->c_line;
-    for (size_t i = 0; i < 19; i++) k->c_cc[i] = (uint8_t)g->c_cc[i];
-}
-
-static void sg_k_to_termios(const struct starshell_k_termios *k,
-                            struct termios *g) {
-    sg_memset(g, 0, sizeof(*g));
-    g->c_iflag = k->c_iflag;
-    g->c_oflag = k->c_oflag;
-    g->c_cflag = k->c_cflag;
-    g->c_lflag = k->c_lflag;
-    g->c_line = (cc_t)k->c_line;
-    for (size_t i = 0; i < 19; i++) g->c_cc[i] = (cc_t)k->c_cc[i];
-}
-
 static long sg_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled) {
     *handled = 0;
     if (req == FIONREAD) return 0;
@@ -627,14 +632,20 @@ static long sg_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
             return 0;
         }
         uint16_t dims[2] = {0, 0};
-        const char *ws_file = sg_find_env("STARSHELL_WINSIZE_FILE=", 23);
-        if (ws_file && *ws_file) {
-            long wfd = RAW_SVC4(__NR_openat, AT_FDCWD, (long)ws_file, O_RDONLY | O_CLOEXEC, 0);
-            if (wfd >= 0) {
-                if (RAW_SVC3(__NR_read, wfd, (long)dims, (long)sizeof(dims)) != (long)sizeof(dims)) {
-                    dims[0] = 0; dims[1] = 0;
+        volatile struct starshell_pty_shm *shm = sg_get_pty_shm();
+        if (shm) {
+            dims[0] = __atomic_load_n(&shm->cols, __ATOMIC_RELAXED);
+            dims[1] = __atomic_load_n(&shm->rows, __ATOMIC_RELAXED);
+        } else {
+            const char *ws_file = sg_find_env("STARSHELL_WINSIZE_FILE=", 23);
+            if (ws_file && *ws_file) {
+                long wfd = RAW_SVC4(__NR_openat, AT_FDCWD, (long)ws_file, O_RDONLY | O_CLOEXEC, 0);
+                if (wfd >= 0) {
+                    if (RAW_SVC3(__NR_read, wfd, (long)dims, (long)sizeof(dims)) != (long)sizeof(dims)) {
+                        dims[0] = 0; dims[1] = 0;
+                    }
+                    RAW_SVC1(__NR_close, wfd);
                 }
-                RAW_SVC1(__NR_close, wfd);
             }
         }
         const char *cols = sg_find_env("COLUMNS=", 8);
@@ -677,7 +688,7 @@ static long sg_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
         struct sg_vpty_slot *slot = (pid > 0) ? sg_vpty_find_locked(pid) : NULL;
         tmp = slot ? slot->term : g_sg_termios;
         sg_spin_unlock(&g_vpty_lock);
-        sg_termios_to_k(&tmp, kp);
+        vsys_termios_to_k(&tmp, kp);
         return 0;
     }
     if ((req == 0x5402 || req == 0x5403 || req == 0x5404) && arg) {
@@ -685,7 +696,7 @@ static long sg_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
         const struct starshell_k_termios *kp =
             (const struct starshell_k_termios *)arg;
         struct termios tmp;
-        sg_k_to_termios(kp, &tmp);
+        vsys_k_to_termios(kp, &tmp);
         if (pid > 0) {
             sg_spin_lock(&g_vpty_lock);
             struct sg_vpty_slot *slot = sg_vpty_find_locked(pid);

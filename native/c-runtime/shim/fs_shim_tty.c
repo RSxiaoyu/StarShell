@@ -7,30 +7,14 @@
 #include <poll.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <termios.h>
 
-#include "../tty_state.h"
+#include "../vsys_core.h"
 #include "../elfloader/qemu_host.h"
 
-/* Kernel ABI layout of struct termios (linux/termios.h, NCCS == 19): 36 bytes.
-   TCGETS/TCSETS* exchange exactly this layout with the kernel; glibc's public
-   struct termios is 60 bytes and must never be written through the kernel
-   pointer (the previous 24-byte stack/heap overflow).  Keep in sync with
-   starshell_tty_termios in native/c-runtime/elfloader/qemu_host.h and with
-   linux-user/starshell_host.h in the QEMU patch. */
-struct starshell_k_termios {
-    uint32_t c_iflag;
-    uint32_t c_oflag;
-    uint32_t c_cflag;
-    uint32_t c_lflag;
-    uint8_t c_line;
-    uint8_t c_cc[19];
-};
-
-_Static_assert(sizeof(struct starshell_k_termios) == 36,
-               "kernel termios ABI is 36 bytes");
 _Static_assert(sizeof(struct starshell_k_termios) ==
                    sizeof(struct starshell_tty_termios),
                "kernel termios layout must match qemu_host.h");
@@ -43,29 +27,6 @@ _Static_assert(offsetof(struct starshell_k_termios, c_cflag) ==
 _Static_assert(offsetof(struct starshell_k_termios, c_line) ==
                    offsetof(struct starshell_tty_termios, c_line),
                "kernel termios layout must match qemu_host.h");
-_Static_assert(NCCS >= 19, "glibc termios must expose the 19 kernel c_cc slots");
-
-static void k_termios_to_glibc(const struct starshell_k_termios *k,
-                               struct termios *g) {
-    memset(g, 0, sizeof(*g));
-    g->c_iflag = k->c_iflag;
-    g->c_oflag = k->c_oflag;
-    g->c_cflag = k->c_cflag;
-    g->c_lflag = k->c_lflag;
-    g->c_line = (cc_t)k->c_line;
-    for (size_t i = 0; i < 19; i++) g->c_cc[i] = k->c_cc[i];
-}
-
-static void glibc_to_k_termios(const struct termios *g,
-                               struct starshell_k_termios *k) {
-    memset(k, 0, sizeof(*k));
-    k->c_iflag = g->c_iflag;
-    k->c_oflag = g->c_oflag;
-    k->c_cflag = g->c_cflag;
-    k->c_lflag = g->c_lflag;
-    k->c_line = (uint8_t)g->c_line;
-    for (size_t i = 0; i < 19; i++) k->c_cc[i] = g->c_cc[i];
-}
 
 #ifndef TIOCGPTN
 #define TIOCGPTN 0x80045430UL
@@ -118,9 +79,38 @@ static struct termios g_glibc_termios = {
     },
 };
 
+static volatile struct starshell_pty_shm *shim_get_pty_shm(void) {
+    static volatile struct starshell_pty_shm *s_shm = NULL;
+    static int s_inited = 0;
+    if (__atomic_load_n(&s_inited, __ATOMIC_ACQUIRE)) return s_shm;
+    pthread_mutex_lock(&g_vpty_lock);
+    if (!s_inited) {
+        const char *env = getenv("STARSHELL_PTY_SHM_FD");
+        if (env && *env) {
+            int fd = atoi(env);
+            if (fd > 2) {
+                void *p = mmap(NULL, STARSHELL_PTY_SHM_SIZE,
+                               PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (p != MAP_FAILED) {
+                    volatile struct starshell_pty_shm *shm =
+                        (volatile struct starshell_pty_shm *)p;
+                    if (shm->magic == STARSHELL_PTY_SHM_MAGIC &&
+                        shm->version == STARSHELL_PTY_SHM_VERSION) {
+                        s_shm = shm;
+                    } else {
+                        munmap(p, STARSHELL_PTY_SHM_SIZE);
+                    }
+                }
+            }
+        }
+        __atomic_store_n(&s_inited, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_vpty_lock);
+    return s_shm;
+}
+
 static void sync_tty_flags(const struct termios *t) {
-    const char *tty_file = getenv("STARSHELL_TTY_FILE");
-    if (!tty_file || !*tty_file || !t) return;
+    if (!t) return;
     struct starshell_tty_state st;
     memset(&st, 0, sizeof(st));
     if (t->c_lflag & ICANON) st.flags |= STARSHELL_TTY_ICANON;
@@ -133,6 +123,16 @@ static void sync_tty_flags(const struct termios *t) {
     st.cc[3] = (uint8_t)t->c_cc[VQUIT];
     st.cc[4] = (uint8_t)t->c_cc[VSUSP];
     st.cc[5] = (uint8_t)t->c_cc[VKILL];
+    volatile struct starshell_pty_shm *shm = shim_get_pty_shm();
+    if (shm) {
+        __atomic_store_n(&shm->tty_flags, st.flags, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < 6; i++) {
+            __atomic_store_n(&shm->cc[i], st.cc[i], __ATOMIC_RELAXED);
+        }
+        return;
+    }
+    const char *tty_file = getenv("STARSHELL_TTY_FILE");
+    if (!tty_file || !*tty_file) return;
     int tfd = (int)syscall(SYS_openat, AT_FDCWD, tty_file,
                            O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (tfd >= 0) {
@@ -598,15 +598,21 @@ long starshell_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
             return 0;
         }
         uint16_t dims[2] = {0, 0};
-        const char *ws_file = getenv("STARSHELL_WINSIZE_FILE");
-        if (ws_file && *ws_file) {
-            int wfd = open(ws_file, O_RDONLY | O_CLOEXEC);
-            if (wfd >= 0) {
-                if (read(wfd, dims, sizeof(dims)) != (ssize_t)sizeof(dims)) {
-                    dims[0] = 0;
-                    dims[1] = 0;
+        volatile struct starshell_pty_shm *shm = shim_get_pty_shm();
+        if (shm) {
+            dims[0] = __atomic_load_n(&shm->cols, __ATOMIC_RELAXED);
+            dims[1] = __atomic_load_n(&shm->rows, __ATOMIC_RELAXED);
+        } else {
+            const char *ws_file = getenv("STARSHELL_WINSIZE_FILE");
+            if (ws_file && *ws_file) {
+                int wfd = open(ws_file, O_RDONLY | O_CLOEXEC);
+                if (wfd >= 0) {
+                    if (read(wfd, dims, sizeof(dims)) != (ssize_t)sizeof(dims)) {
+                        dims[0] = 0;
+                        dims[1] = 0;
+                    }
+                    close(wfd);
                 }
-                close(wfd);
             }
         }
         const char *cols = getenv("COLUMNS");
@@ -647,7 +653,7 @@ long starshell_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
         struct starshell_k_termios k;
         *handled = 1;
         if (tcgetattr(fd, &g) != 0) return -errno;
-        glibc_to_k_termios(&g, &k);
+        vsys_termios_to_k(&g, &k);
         memcpy(arg, &k, sizeof(k));
         return 0;
     }
@@ -657,7 +663,7 @@ long starshell_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
         struct termios g;
         *handled = 1;
         memcpy(&k, arg, sizeof(k));
-        k_termios_to_glibc(&k, &g);
+        vsys_k_to_termios(&k, &g);
         return tcsetattr(fd, 0, &g) == 0 ? 0 : -errno;
     }
     return 0;

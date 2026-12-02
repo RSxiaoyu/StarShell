@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <limits.h>
@@ -26,7 +27,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "../tty_state.h"
+#include "../vsys_core.h"
+
+_Static_assert(sizeof(struct starshell_k_termios) ==
+                   sizeof(struct starshell_tty_termios),
+               "qemu_host termios must match vsys_core kernel termios");
 
 /* Runs inside a posix_spawn/vfork child, so it must stay lock-free: plain
    write(2) instead of stdio (a parent thread may hold the stdio lock). */
@@ -75,12 +80,47 @@ static int starshell_qemu_library_load(void);
  * any guest-side tty shim, so termios/window-size ioctls must be answered by
  * the emulator.  The n_tty line discipline itself stays in procmgr, which reads
  * the same side-channel files before forwarding input. */
+static volatile struct starshell_pty_shm *qemu_get_pty_shm(void)
+{
+    static volatile struct starshell_pty_shm *s_shm = NULL;
+    static int s_inited = 0;
+    if (__atomic_load_n(&s_inited, __ATOMIC_ACQUIRE)) return s_shm;
+    const char *env = getenv("STARSHELL_PTY_SHM_FD");
+    if (env && *env) {
+        int fd = atoi(env);
+        if (fd > 2) {
+            void *p = mmap(NULL, STARSHELL_PTY_SHM_SIZE,
+                           PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (p != MAP_FAILED) {
+                volatile struct starshell_pty_shm *shm =
+                    (volatile struct starshell_pty_shm *)p;
+                if (shm->magic == STARSHELL_PTY_SHM_MAGIC &&
+                    shm->version == STARSHELL_PTY_SHM_VERSION) {
+                    s_shm = shm;
+                } else {
+                    munmap(p, STARSHELL_PTY_SHM_SIZE);
+                }
+            }
+        }
+    }
+    __atomic_store_n(&s_inited, 1, __ATOMIC_RELEASE);
+    return s_shm;
+}
+
 static void starshell_tty_state_load(struct starshell_tty_state *st)
 {
     const char *path;
     int fd;
 
     starshell_tty_defaults(st);
+    volatile struct starshell_pty_shm *shm = qemu_get_pty_shm();
+    if (shm) {
+        st->flags = __atomic_load_n(&shm->tty_flags, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < 6; i++) {
+            st->cc[i] = __atomic_load_n(&shm->cc[i], __ATOMIC_RELAXED);
+        }
+        return;
+    }
     path = getenv("STARSHELL_TTY_FILE");
     if (!path || !*path) return;
     fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -95,6 +135,14 @@ static void starshell_tty_state_load(struct starshell_tty_state *st)
 
 static void starshell_tty_state_store(const struct starshell_tty_state *st)
 {
+    volatile struct starshell_pty_shm *shm = qemu_get_pty_shm();
+    if (shm) {
+        __atomic_store_n(&shm->tty_flags, st->flags, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < 6; i++) {
+            __atomic_store_n(&shm->cc[i], st->cc[i], __ATOMIC_RELAXED);
+        }
+        return;
+    }
     const char *path = getenv("STARSHELL_TTY_FILE");
     int fd;
 
@@ -149,54 +197,30 @@ static int starshell_tty_ioctl(int fd, unsigned long request, void *arg)
     switch (request) {
     case 0x5401: { /* TCGETS */
         struct starshell_tty_state st;
-        struct starshell_tty_termios *t = arg;
-        memset(t, 0, sizeof(*t));
         starshell_tty_state_load(&st);
-        if (st.flags & STARSHELL_TTY_ICRNL) t->c_iflag |= ICRNL;
-        t->c_oflag = OPOST | ONLCR;
-        t->c_cflag = B38400 | CS8 | CREAD | HUPCL;
-        t->c_lflag = IEXTEN;
-        if (st.flags & STARSHELL_TTY_ICANON) t->c_lflag |= ICANON | ECHOE | ECHOK;
-        if (st.flags & STARSHELL_TTY_ECHO) t->c_lflag |= ECHO | ECHOCTL;
-        if (st.flags & STARSHELL_TTY_ISIG) t->c_lflag |= ISIG;
-        t->c_cc[SS_VINTR] = st.cc[2];
-        t->c_cc[SS_VQUIT] = st.cc[3];
-        t->c_cc[SS_VERASE] = st.cc[0];
-        t->c_cc[SS_VKILL] = st.cc[5];
-        t->c_cc[SS_VEOF] = st.cc[1];
-        t->c_cc[SS_VMIN] = 1;
-        t->c_cc[SS_VTIME] = 0;
-        t->c_cc[SS_VSUSP] = st.cc[4];
+        vsys_tty_state_to_k_termios(&st, (struct starshell_k_termios *)arg);
         return 0;
     }
     case 0x5402: /* TCSETS */
     case 0x5403: /* TCSETSW */
     case 0x5404: /* TCSETSF */
     {
-        const struct starshell_tty_termios *t = arg;
         struct starshell_tty_state st;
-
-        starshell_tty_defaults(&st);
-        st.flags = 0;
-        if (t->c_lflag & ICANON) st.flags |= STARSHELL_TTY_ICANON;
-        if (t->c_lflag & ECHO) st.flags |= STARSHELL_TTY_ECHO;
-        if (t->c_lflag & ISIG) st.flags |= STARSHELL_TTY_ISIG;
-        if (t->c_iflag & ICRNL) st.flags |= STARSHELL_TTY_ICRNL;
-        st.cc[0] = t->c_cc[SS_VERASE];
-        st.cc[1] = t->c_cc[SS_VEOF];
-        st.cc[2] = t->c_cc[SS_VINTR];
-        st.cc[3] = t->c_cc[SS_VQUIT];
-        st.cc[4] = t->c_cc[SS_VSUSP];
-        st.cc[5] = t->c_cc[SS_VKILL];
+        vsys_k_termios_to_tty_state((const struct starshell_k_termios *)arg, &st);
         starshell_tty_state_store(&st);
         return 0;
     }
     case 0x5413: { /* TIOCGWINSZ */
         struct starshell_tty_winsize *ws = arg;
+        volatile struct starshell_pty_shm *shm = qemu_get_pty_shm();
+        memset(ws, 0, sizeof(*ws));
+        if (shm) {
+            ws->ws_col = __atomic_load_n(&shm->cols, __ATOMIC_RELAXED);
+            ws->ws_row = __atomic_load_n(&shm->rows, __ATOMIC_RELAXED);
+            return 0;
+        }
         const char *path = getenv("STARSHELL_WINSIZE_FILE");
         int fd;
-
-        memset(ws, 0, sizeof(*ws));
         if (!path || !*path) return -1;
         fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) return -1;
