@@ -87,6 +87,25 @@ Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/
 按固定 SHA-256 下载并原样打包，其中各软件包版权归其各自作者所有、按各自许可分发；发行版
 自带的许可与版权文本随 rootfs 一并提供（`/usr/share/doc/*/copyright`）。
 
+### Rust 传递依赖汇总（`native/Cargo.lock`）
+
+`native/Cargo.lock` 共锁定 98 个外部 Rust crate（通过 `cargo metadata --locked` 统计），均采用兼容 MIT 分发的开源许可（含多许可任选）：
+
+| SPDX 许可表达式 | Crate 数量 | 代表性 Crate |
+| --- | --- | --- |
+| `MIT OR Apache-2.0` / `MIT/Apache-2.0` | 60 | `ash`, `cosmic-text`, `flate2`, `tar`, `rustybuzz`, `thiserror`, `bitflags`, `crc32fast`, `filetime` |
+| `MIT` | 13 | `napi-ohos`, `napi-derive-ohos`, `ohos-xcomponent-binding`, `fontdb`, `harfrust`, `libm` |
+| `Apache-2.0 OR MIT` | 9 | `swash`, `zeno`, `yazi`, `rustc-hash`, `pin-project-lite`, `nohash-hasher`, `ctor` |
+| `Zlib OR Apache-2.0 OR MIT` / `MIT OR Apache-2.0 OR Zlib` | 5 | `bytemuck`, `bytemuck_derive`, `tinyvec`, `raw-window-handle`, `miniz_oxide` |
+| `Zlib` | 2 | `slotmap`, `zlib-rs` |
+| `ISC` | 2 | `libloading` |
+| `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 2 | `linux-raw-sys`, `rustix` |
+| `0BSD OR MIT OR Apache-2.0` | 1 | `adler2` |
+| `Unlicense OR MIT` | 1 | `memchr` |
+| `Apache-2.0` | 1 | `unicode-linebreak` |
+| `(MIT OR Apache-2.0) AND Unicode-3.0` | 1 | `unicode-ident` |
+| `Apache-2.0 OR GPL-2.0-only` | 1 | `self_cell`（选用 `Apache-2.0`） |
+
 ---
 
 ## 附录：SIL Open Font License 1.1 全文

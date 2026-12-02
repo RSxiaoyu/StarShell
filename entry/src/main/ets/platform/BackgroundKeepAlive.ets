@@ -4,7 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const DOMAIN = 0x0000;
-const TAG = 'testTag';
+const TAG = 'StarShell';
 const ENTRY_ABILITY = 'EntryAbility';
 /** Minimum delay between two failed requests, so a failing device logs once instead of spamming. */
 const RETRY_DELAY_MS = 30000;

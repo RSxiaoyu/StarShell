@@ -18,7 +18,7 @@ import termBridge from 'libterm_bridge.so';
 import { RuntimeShellState } from '../state/AppShellState';
 
 const DOMAIN = 0x0000;
-const TAG = 'testTag';
+const TAG = 'StarShell';
 
 export const GLIBC_BUILD_TAG: string = 'ohos-2.43-r9';
 export const ROOTFS_VERSION: string = 'ubuntu-26.04-r3';

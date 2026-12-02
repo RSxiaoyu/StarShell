@@ -18,6 +18,8 @@ jobs:
           submodules: recursive
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -27,12 +29,29 @@ jobs:
             native/target
           key: cargo-${{ runner.os }}-${{ hashFiles('native/Cargo.lock') }}
       # term-bridge 与 C 运行时需要 OHOS NDK，只在 HAP job 里编译；这里覆盖主机可编译的 crate。
+      - name: cargo clippy (host crates)
+        working-directory: native
+        run: cargo clippy --locked -p term-vt -p term-text -p term-render-vk -- -D warnings
       - name: cargo check (host crates)
         working-directory: native
         run: cargo check --locked -p term-vt -p term-text -p term-render-vk
       - name: cargo test (host crates)
         working-directory: native
         run: cargo test --locked -p term-vt -p term-text -p term-render-vk
+
+  c-syntax:
+    name: C runtime static syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang & aarch64 headers
+        run: sudo apt-get update && sudo apt-get install -y clang libc6-dev-arm64-cross
+      - name: clang -fsyntax-only -Wall -Wextra
+        run: |
+          for f in native/c-runtime/procmgr/*.c native/c-runtime/elfloader/*.c native/c-runtime/shim/*.c; do
+            echo "Checking $f"
+            clang --target=aarch64-linux-gnu -fsyntax-only -Wall -Wextra -I/usr/aarch64-linux-gnu/include "$f"
+          done
 
   hap:
     name: HarmonyOS HAP build (placeholder)

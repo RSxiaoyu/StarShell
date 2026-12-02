@@ -13,6 +13,7 @@
 /.cache
 # Build / generated artifacts (rebuildable; kept out of the snapshot)
 /native/target/
+/native/crates/*/target/
 /native/crates/*/dist/
 /entry/libs/
 # release packaging parks x86_64 libs here (scripts/build_hap_release.ps1)
