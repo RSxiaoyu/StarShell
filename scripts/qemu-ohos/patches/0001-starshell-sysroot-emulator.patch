@@ -1975,6 +1975,7 @@ new file mode 100644
 +} starshell_qemu_host_ops;
 +
 +/* Exported entry point of libqemu_aarch64.so. */
++__attribute__((visibility("default")))
 +int starshell_qemu_aarch64_main(const char *guest_path,
 +                                char *const guest_argv[],
 +                                char *const guest_envp[],
@@ -2037,6 +2038,7 @@ new file mode 100644
 +/* qemu's real entry point, defined in linux-user/main.c.  Never returns. */
 +extern int main(int argc, char **argv, char **envp);
 +
++__attribute__((visibility("default")))
 +int starshell_qemu_aarch64_main(const char *guest_path,
 +                                char *const guest_argv[],
 +                                char *const guest_envp[],
@@ -2111,6 +2113,23 @@ new file mode 100644
 +    return main(qemu_argc, qemu_argv, (char **)guest_envp);
 +}
 \ No newline at end of file
++diff --git a/linux-user/exit.c b/linux-user/exit.c
++--- a/linux-user/exit.c
+++++ b/linux-user/exit.c
++@@ -28,10 +28,15 @@
++ void preexit_cleanup(CPUArchState *env, int code)
++ {
++ #ifdef CONFIG_GCOV
++         __gcov_dump();
++ #endif
+++        __attribute__((weak)) extern int __llvm_profile_write_file(void);
+++        if (__llvm_profile_write_file) {
+++                __llvm_profile_write_file();
+++        }
++         gdb_exit(code);
++         qemu_plugin_user_exit();
++         perf_exit();
++ }
 diff --git a/linux-user/starshell.map b/linux-user/starshell.map
 new file mode 100644
 --- /dev/null

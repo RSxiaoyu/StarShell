@@ -1,4 +1,4 @@
---- a/b/linux-user/meson.build	2026-12-01 21:29:37.550556464 +0800
+﻿--- a/b/linux-user/meson.build	2026-12-01 21:29:37.550556464 +0800
 +++ b/linux-user/meson.build	2026-12-01 21:29:37.550600903 +0800
 @@ -17,6 +17,7 @@
    'signal.c',
@@ -89,7 +89,7 @@
 +#endif
 --- /dev/null	2026-12-01 22:25:33.409616352 +0800
 +++ b/linux-user/starshell_thunk.c	2026-12-01 22:25:34.676316338 +0800
-@@ -0,0 +1,1667 @@
+@@ -0,0 +1,2278 @@
 +#include "qemu/osdep.h"
 +#include "qemu.h"
 +#include "user-internals.h"
@@ -102,9 +102,12 @@
 +#include "user-mmap.h"
 +#include "qemu/path.h"
 +
++#include <bzlib.h>
 +#include <elf.h>
 +#include <lzma.h>
 +#include <math.h>
++#define PCRE2_CODE_UNIT_WIDTH 8
++#include <pcre2.h>
 +#include <pthread.h>
 +#include <string.h>
 +#include <sys/mman.h>
@@ -199,6 +202,25 @@
 +    THUNK_ZS_INIT_DSTREAM,
 +    THUNK_ZS_DECOMPRESS_STREAM,
 +    THUNK_ZS_DCTX_RESET,
++    /* Batch 2d: libbz2.so.1.0 */
++    THUNK_BZ_B2B_COMPRESS,
++    THUNK_BZ_B2B_DECOMPRESS,
++    THUNK_BZ_COMPRESS_INIT,
++    THUNK_BZ_COMPRESS,
++    THUNK_BZ_COMPRESS_END,
++    THUNK_BZ_DECOMPRESS_INIT,
++    THUNK_BZ_DECOMPRESS,
++    THUNK_BZ_DECOMPRESS_END,
++    /* Batch 2e: libpcre2-8.so.0 */
++    THUNK_P2_COMPILE,
++    THUNK_P2_CODE_FREE,
++    THUNK_P2_JIT_COMPILE,
++    THUNK_P2_MD_CREATE,
++    THUNK_P2_MD_CREATE_PAT,
++    THUNK_P2_MD_FREE,
++    THUNK_P2_MATCH,
++    THUNK_P2_GET_OVEC,
++    THUNK_P2_GET_OVEC_CNT,
 +    THUNK_COUNT
 +};
 +
@@ -299,6 +321,31 @@
 +    { "ZSTD_initDStream",      THUNK_ZS_INIT_DSTREAM },
 +    { "ZSTD_decompressStream", THUNK_ZS_DECOMPRESS_STREAM },
 +    { "ZSTD_DCtx_reset",       THUNK_ZS_DCTX_RESET },
++    { NULL, 0 }
++};
++
++static const thunk_sym_t libbz2_syms[] = {
++    { "BZ2_bzBuffToBuffCompress",   THUNK_BZ_B2B_COMPRESS },
++    { "BZ2_bzBuffToBuffDecompress", THUNK_BZ_B2B_DECOMPRESS },
++    { "BZ2_bzCompressInit",         THUNK_BZ_COMPRESS_INIT },
++    { "BZ2_bzCompress",             THUNK_BZ_COMPRESS },
++    { "BZ2_bzCompressEnd",          THUNK_BZ_COMPRESS_END },
++    { "BZ2_bzDecompressInit",       THUNK_BZ_DECOMPRESS_INIT },
++    { "BZ2_bzDecompress",           THUNK_BZ_DECOMPRESS },
++    { "BZ2_bzDecompressEnd",        THUNK_BZ_DECOMPRESS_END },
++    { NULL, 0 }
++};
++
++static const thunk_sym_t libpcre2_syms[] = {
++    { "pcre2_compile_8",                      THUNK_P2_COMPILE },
++    { "pcre2_code_free_8",                    THUNK_P2_CODE_FREE },
++    { "pcre2_jit_compile_8",                  THUNK_P2_JIT_COMPILE },
++    { "pcre2_match_data_create_8",            THUNK_P2_MD_CREATE },
++    { "pcre2_match_data_create_from_pattern_8", THUNK_P2_MD_CREATE_PAT },
++    { "pcre2_match_data_free_8",              THUNK_P2_MD_FREE },
++    { "pcre2_match_8",                        THUNK_P2_MATCH },
++    { "pcre2_get_ovector_pointer_8",          THUNK_P2_GET_OVEC },
++    { "pcre2_get_ovector_count_8",            THUNK_P2_GET_OVEC_CNT },
 +    { NULL, 0 }
 +};
 +
@@ -628,6 +675,308 @@
 +    return strm;
 +}
 +
++#define BZ2_HANDLE_TAG   0xdead56000000ULL
++#define BZ2_HANDLE_MASK  0xfffffffff000ULL
++#define BZ2_MAX_HANDLES  256
++
++typedef struct {
++    bz_stream *strm;
++    uint32_t refcnt;
++    bool closing;
++    bool is_compress;
++} bz2_handle_slot_t;
++
++static bz2_handle_slot_t g_bz2_handles[BZ2_MAX_HANDLES];
++
++static uint64_t bz2_alloc_handle(bz_stream *strm, bool is_compress)
++{
++    pthread_mutex_lock(&g_thunk_lock);
++    for (int i = 0; i < BZ2_MAX_HANDLES; i++) {
++        if (!g_bz2_handles[i].strm) {
++            g_bz2_handles[i].strm = strm;
++            g_bz2_handles[i].refcnt = 0;
++            g_bz2_handles[i].closing = false;
++            g_bz2_handles[i].is_compress = is_compress;
++            pthread_mutex_unlock(&g_thunk_lock);
++            return BZ2_HANDLE_TAG + (uint64_t)(i * 8);
++        }
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    return 0;
++}
++
++static int bz2_decode_handle(uint64_t h)
++{
++    if ((h & BZ2_HANDLE_MASK) != BZ2_HANDLE_TAG) return -1;
++    uint64_t off = h - BZ2_HANDLE_TAG;
++    if ((off & 7u) != 0) return -1;
++    uint64_t idx = off / 8;
++    return (idx < BZ2_MAX_HANDLES) ? (int)idx : -1;
++}
++
++static bz_stream *bz2_acquire_handle(uint64_t h, int *slot_out)
++{
++    int idx = bz2_decode_handle(h);
++    if (idx < 0) return NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    bz2_handle_slot_t *s = &g_bz2_handles[idx];
++    if (!s->strm || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    s->refcnt++;
++    bz_stream *strm = s->strm;
++    pthread_mutex_unlock(&g_thunk_lock);
++    *slot_out = idx;
++    return strm;
++}
++
++static void bz2_release_handle(int idx)
++{
++    bz_stream *free_strm = NULL;
++    bool free_comp = false;
++    pthread_mutex_lock(&g_thunk_lock);
++    bz2_handle_slot_t *s = &g_bz2_handles[idx];
++    if (s->refcnt > 0) s->refcnt--;
++    if (s->closing && s->refcnt == 0 && s->strm) {
++        free_strm = s->strm;
++        free_comp = s->is_compress;
++        s->strm = NULL;
++        s->closing = false;
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    if (free_strm) {
++        if (free_comp) BZ2_bzCompressEnd(free_strm); else BZ2_bzDecompressEnd(free_strm);
++        g_free(free_strm);
++    }
++}
++
++static bz_stream *bz2_take_handle(uint64_t h)
++{
++    int idx = bz2_decode_handle(h);
++    if (idx < 0) return NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    bz2_handle_slot_t *s = &g_bz2_handles[idx];
++    if (!s->strm || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    if (s->refcnt > 0) {
++        s->closing = true;
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    bz_stream *strm = s->strm;
++    s->strm = NULL;
++    s->closing = false;
++    pthread_mutex_unlock(&g_thunk_lock);
++    return strm;
++}
++
++#define PCRE2_HANDLE_TAG   0xdead57000000ULL
++#define PCRE2_MD_TAG       0xdead58000000ULL
++#define PCRE2_HANDLE_MASK  0xfffffffff000ULL
++#define PCRE2_MAX_HANDLES  256
++
++typedef struct {
++    pcre2_code *code;
++    uint32_t refcnt;
++    bool closing;
++} pcre2_code_slot_t;
++
++typedef struct {
++    pcre2_match_data *md;
++    abi_ulong ovec_va;
++    size_t ovec_map_size;
++    uint32_t refcnt;
++    bool closing;
++} pcre2_md_slot_t;
++
++static pcre2_code_slot_t g_pcre2_codes[PCRE2_MAX_HANDLES];
++static pcre2_md_slot_t   g_pcre2_mds[PCRE2_MAX_HANDLES];
++
++static uint64_t pcre2_alloc_code(pcre2_code *code)
++{
++    if (!code) return 0;
++    pthread_mutex_lock(&g_thunk_lock);
++    for (int i = 0; i < PCRE2_MAX_HANDLES; i++) {
++        if (!g_pcre2_codes[i].code) {
++            g_pcre2_codes[i].code = code;
++            g_pcre2_codes[i].refcnt = 0;
++            g_pcre2_codes[i].closing = false;
++            pthread_mutex_unlock(&g_thunk_lock);
++            return PCRE2_HANDLE_TAG + (uint64_t)(i * 8);
++        }
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    pcre2_code_free(code);
++    return 0;
++}
++
++static int pcre2_decode_tag(uint64_t h, uint64_t tag)
++{
++    if ((h & PCRE2_HANDLE_MASK) != tag) return -1;
++    uint64_t off = h - tag;
++    if ((off & 7u) != 0) return -1;
++    uint64_t idx = off / 8;
++    return (idx < PCRE2_MAX_HANDLES) ? (int)idx : -1;
++}
++
++static pcre2_code *pcre2_acquire_code(uint64_t h, int *slot_out)
++{
++    int idx = pcre2_decode_tag(h, PCRE2_HANDLE_TAG);
++    if (idx < 0) return NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    pcre2_code_slot_t *s = &g_pcre2_codes[idx];
++    if (!s->code || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    s->refcnt++;
++    pcre2_code *c = s->code;
++    pthread_mutex_unlock(&g_thunk_lock);
++    *slot_out = idx;
++    return c;
++}
++
++static void pcre2_release_code(int idx)
++{
++    pcre2_code *free_c = NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    pcre2_code_slot_t *s = &g_pcre2_codes[idx];
++    if (s->refcnt > 0) s->refcnt--;
++    if (s->closing && s->refcnt == 0 && s->code) {
++        free_c = s->code;
++        s->code = NULL;
++        s->closing = false;
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    if (free_c) pcre2_code_free(free_c);
++}
++
++static pcre2_code *pcre2_take_code(uint64_t h)
++{
++    int idx = pcre2_decode_tag(h, PCRE2_HANDLE_TAG);
++    if (idx < 0) return NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    pcre2_code_slot_t *s = &g_pcre2_codes[idx];
++    if (!s->code || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    if (s->refcnt > 0) {
++        s->closing = true;
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    pcre2_code *c = s->code;
++    s->code = NULL;
++    s->closing = false;
++    pthread_mutex_unlock(&g_thunk_lock);
++    return c;
++}
++
++static uint64_t pcre2_alloc_md(pcre2_match_data *md)
++{
++    if (!md) return 0;
++    uint32_t cnt = pcre2_get_ovector_count(md);
++    size_t bytes = (size_t)cnt * 2 * sizeof(PCRE2_SIZE);
++    size_t map_sz = (bytes + TARGET_PAGE_SIZE - 1) & ~(size_t)(TARGET_PAGE_SIZE - 1);
++    if (map_sz == 0) map_sz = TARGET_PAGE_SIZE;
++    abi_long va = target_mmap(0, (abi_ulong)map_sz, PROT_READ | PROT_WRITE,
++                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (va < 0) {
++        pcre2_match_data_free(md);
++        return 0;
++    }
++    pthread_mutex_lock(&g_thunk_lock);
++    for (int i = 0; i < PCRE2_MAX_HANDLES; i++) {
++        if (!g_pcre2_mds[i].md) {
++            g_pcre2_mds[i].md = md;
++            g_pcre2_mds[i].ovec_va = (abi_ulong)va;
++            g_pcre2_mds[i].ovec_map_size = map_sz;
++            g_pcre2_mds[i].refcnt = 0;
++            g_pcre2_mds[i].closing = false;
++            pthread_mutex_unlock(&g_thunk_lock);
++            return PCRE2_MD_TAG + (uint64_t)(i * 8);
++        }
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    target_munmap((abi_ulong)va, (abi_ulong)map_sz);
++    pcre2_match_data_free(md);
++    return 0;
++}
++
++static pcre2_match_data *pcre2_acquire_md(uint64_t h, int *slot_out, abi_ulong *ovec_va_out)
++{
++    int idx = pcre2_decode_tag(h, PCRE2_MD_TAG);
++    if (idx < 0) return NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    pcre2_md_slot_t *s = &g_pcre2_mds[idx];
++    if (!s->md || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    s->refcnt++;
++    pcre2_match_data *md = s->md;
++    if (ovec_va_out) *ovec_va_out = s->ovec_va;
++    pthread_mutex_unlock(&g_thunk_lock);
++    *slot_out = idx;
++    return md;
++}
++
++static void pcre2_release_md(int idx)
++{
++    pcre2_match_data *free_md = NULL;
++    abi_ulong free_va = 0;
++    size_t free_sz = 0;
++    pthread_mutex_lock(&g_thunk_lock);
++    pcre2_md_slot_t *s = &g_pcre2_mds[idx];
++    if (s->refcnt > 0) s->refcnt--;
++    if (s->closing && s->refcnt == 0 && s->md) {
++        free_md = s->md;
++        free_va = s->ovec_va;
++        free_sz = s->ovec_map_size;
++        s->md = NULL;
++        s->ovec_va = 0;
++        s->ovec_map_size = 0;
++        s->closing = false;
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    if (free_md) {
++        target_munmap(free_va, (abi_ulong)free_sz);
++        pcre2_match_data_free(free_md);
++    }
++}
++
++static void pcre2_free_md_handle(uint64_t h)
++{
++    int idx = pcre2_decode_tag(h, PCRE2_MD_TAG);
++    if (idx < 0) return;
++    pcre2_match_data *free_md = NULL;
++    abi_ulong free_va = 0;
++    size_t free_sz = 0;
++    pthread_mutex_lock(&g_thunk_lock);
++    pcre2_md_slot_t *s = &g_pcre2_mds[idx];
++    if (s->md && !s->closing) {
++        if (s->refcnt > 0) {
++            s->closing = true;
++        } else {
++            free_md = s->md;
++            free_va = s->ovec_va;
++            free_sz = s->ovec_map_size;
++            s->md = NULL;
++            s->ovec_va = 0;
++            s->ovec_map_size = 0;
++        }
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    if (free_md) {
++        target_munmap(free_va, (abi_ulong)free_sz);
++        pcre2_match_data_free(free_md);
++    }
++}
++
 +void starshell_thunk_reset(void)
 +{
 +    pthread_mutex_lock(&g_thunk_lock);
@@ -665,6 +1014,32 @@
 +        }
 +        g_lzma_handles[i].refcnt = 0;
 +        g_lzma_handles[i].closing = false;
++    }
++    for (int i = 0; i < BZ2_MAX_HANDLES; i++) {
++        if (g_bz2_handles[i].strm) {
++            if (g_bz2_handles[i].is_compress) BZ2_bzCompressEnd(g_bz2_handles[i].strm);
++            else BZ2_bzDecompressEnd(g_bz2_handles[i].strm);
++            g_free(g_bz2_handles[i].strm);
++            g_bz2_handles[i].strm = NULL;
++        }
++        g_bz2_handles[i].refcnt = 0;
++        g_bz2_handles[i].closing = false;
++    }
++    for (int i = 0; i < PCRE2_MAX_HANDLES; i++) {
++        if (g_pcre2_codes[i].code) {
++            pcre2_code_free(g_pcre2_codes[i].code);
++            g_pcre2_codes[i].code = NULL;
++        }
++        g_pcre2_codes[i].refcnt = 0;
++        g_pcre2_codes[i].closing = false;
++        if (g_pcre2_mds[i].md) {
++            pcre2_match_data_free(g_pcre2_mds[i].md);
++            g_pcre2_mds[i].md = NULL;
++            g_pcre2_mds[i].ovec_va = 0;
++            g_pcre2_mds[i].ovec_map_size = 0;
++        }
++        g_pcre2_mds[i].refcnt = 0;
++        g_pcre2_mds[i].closing = false;
 +    }
 +    pthread_mutex_unlock(&g_thunk_lock);
 +}
@@ -746,6 +1121,12 @@
 +        table = liblzma_syms;
 +    } else if (strcmp(base, "libzstd.so.1") == 0 || strncmp(base, "libzstd.so.1.", 13) == 0) {
 +        table = libzstd_syms;
++    } else if (strcmp(base, "libbz2.so.1.0") == 0 || strcmp(base, "libbz2.so.1") == 0 ||
++               strncmp(base, "libbz2.so.1.", 12) == 0) {
++        table = libbz2_syms;
++    } else if (strcmp(base, "libpcre2-8.so.0") == 0 ||
++               strncmp(base, "libpcre2-8.so.0.", 16) == 0) {
++        table = libpcre2_syms;
 +    } else {
 +        return;
 +    }
@@ -1753,7 +2134,237 @@
 +        zstd_release_handle(slot);
 +        break;
 +    }
-+    default:
++
++    /* ---- Batch 2d: libbz2.so.1.0 ---- */
++    case THUNK_BZ_B2B_COMPRESS: {
++        unsigned int *dlen = (unsigned int *)thunk_g2h_checked(
++            cs, x[1], sizeof(*dlen), VERIFY_READ | VERIFY_WRITE);
++        char *dst = (char *)thunk_g2h_checked(cs, x[0], *dlen, VERIFY_WRITE);
++        char *src = (x[3] == 0) ? NULL
++            : (char *)thunk_g2h_checked(cs, x[2], (unsigned int)x[3], VERIFY_READ);
++        x[0] = (uint64_t)(int64_t)BZ2_bzBuffToBuffCompress(
++            dst, dlen, src, (unsigned int)x[3], (int)x[4], (int)x[5], (int)x[6]);
++        break;
++    }
++    case THUNK_BZ_B2B_DECOMPRESS: {
++        unsigned int *dlen = (unsigned int *)thunk_g2h_checked(
++            cs, x[1], sizeof(*dlen), VERIFY_READ | VERIFY_WRITE);
++        char *dst = (char *)thunk_g2h_checked(cs, x[0], *dlen, VERIFY_WRITE);
++        char *src = (x[3] == 0) ? NULL
++            : (char *)thunk_g2h_checked(cs, x[2], (unsigned int)x[3], VERIFY_READ);
++        x[0] = (uint64_t)(int64_t)BZ2_bzBuffToBuffDecompress(
++            dst, dlen, src, (unsigned int)x[3], (int)x[4], (int)x[5]);
++        break;
++    }
++    case THUNK_BZ_COMPRESS_INIT:
++    case THUNK_BZ_DECOMPRESS_INIT: {
++        bz_stream *gstrm = (bz_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        bz_stream *hstrm = g_new0(bz_stream, 1);
++        bool is_comp = (id == THUNK_BZ_COMPRESS_INIT);
++        int r = is_comp
++            ? BZ2_bzCompressInit(hstrm, (int)x[1], (int)x[2], (int)x[3])
++            : BZ2_bzDecompressInit(hstrm, (int)x[1], (int)x[2]);
++        if (r == BZ_OK) {
++            uint64_t h = bz2_alloc_handle(hstrm, is_comp);
++            if (!h) {
++                if (is_comp) BZ2_bzCompressEnd(hstrm); else BZ2_bzDecompressEnd(hstrm);
++                g_free(hstrm);
++                r = BZ_MEM_ERROR;
++            } else {
++                gstrm->state = (void *)(uintptr_t)h;
++                gstrm->total_in_lo32 = hstrm->total_in_lo32;
++                gstrm->total_in_hi32 = hstrm->total_in_hi32;
++                gstrm->total_out_lo32 = hstrm->total_out_lo32;
++                gstrm->total_out_hi32 = hstrm->total_out_hi32;
++            }
++        } else {
++            g_free(hstrm);
++        }
++        gstrm->bzalloc = NULL;
++        gstrm->bzfree = NULL;
++        gstrm->opaque = NULL;
++        x[0] = (uint64_t)(int64_t)r;
++        break;
++    }
++    case THUNK_BZ_COMPRESS:
++    case THUNK_BZ_DECOMPRESS: {
++        bz_stream *gstrm = (bz_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        int slot = -1;
++        bz_stream *hstrm = bz2_acquire_handle((uint64_t)(uintptr_t)gstrm->state, &slot);
++        if (!hstrm) {
++            x[0] = (uint64_t)(int64_t)BZ_PARAM_ERROR;
++            break;
++        }
++        uint64_t gin = (uint64_t)(uintptr_t)gstrm->next_in;
++        uint64_t gout = (uint64_t)(uintptr_t)gstrm->next_out;
++        unsigned int in_before = gstrm->avail_in;
++        unsigned int out_before = gstrm->avail_out;
++        hstrm->avail_in = in_before;
++        hstrm->avail_out = out_before;
++        hstrm->next_in = (in_before == 0) ? NULL
++            : (char *)thunk_g2h_checked(cs, gin, in_before, VERIFY_READ);
++        hstrm->next_out = (out_before == 0) ? NULL
++            : (char *)thunk_g2h_checked(cs, gout, out_before, VERIFY_WRITE);
++        int r = (id == THUNK_BZ_COMPRESS)
++            ? BZ2_bzCompress(hstrm, (int)x[1])
++            : BZ2_bzDecompress(hstrm);
++        unsigned int in_used = in_before - hstrm->avail_in;
++        unsigned int out_used = out_before - hstrm->avail_out;
++        if (in_used) gstrm->next_in = (char *)(uintptr_t)(gin + in_used);
++        if (out_used) gstrm->next_out = (char *)(uintptr_t)(gout + out_used);
++        gstrm->avail_in = hstrm->avail_in;
++        gstrm->total_in_lo32 = hstrm->total_in_lo32;
++        gstrm->total_in_hi32 = hstrm->total_in_hi32;
++        gstrm->avail_out = hstrm->avail_out;
++        gstrm->total_out_lo32 = hstrm->total_out_lo32;
++        gstrm->total_out_hi32 = hstrm->total_out_hi32;
++        bz2_release_handle(slot);
++        x[0] = (uint64_t)(int64_t)r;
++        break;
++    }
++    case THUNK_BZ_COMPRESS_END:
++    case THUNK_BZ_DECOMPRESS_END: {
++        bz_stream *gstrm = (bz_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        bz_stream *hstrm = bz2_take_handle((uint64_t)(uintptr_t)gstrm->state);
++        int r = BZ_PARAM_ERROR;
++        if (hstrm) {
++            r = (id == THUNK_BZ_COMPRESS_END)
++                ? BZ2_bzCompressEnd(hstrm)
++                : BZ2_bzDecompressEnd(hstrm);
++            g_free(hstrm);
++        }
++        gstrm->state = NULL;
++        x[0] = (uint64_t)(int64_t)r;
++        break;
++    }
++
++    /* ---- Batch 2e: libpcre2-8.so.0 ---- */
++    case THUNK_P2_COMPILE: {
++        int *errcode = (int *)thunk_g2h_checked(
++            cs, x[3], sizeof(*errcode), VERIFY_WRITE);
++        PCRE2_SIZE *erroff = (PCRE2_SIZE *)thunk_g2h_checked(
++            cs, x[4], sizeof(*erroff), VERIFY_WRITE);
++        if (x[5] != 0) {
++            *errcode = PCRE2_ERROR_NOMEMORY;
++            *erroff = 0;
++            x[0] = 0;
++            break;
++        }
++        PCRE2_SIZE plen = (PCRE2_SIZE)x[1];
++        size_t slen = (plen == PCRE2_ZERO_TERMINATED)
++            ? thunk_guest_strnlen(cs, x[0], 0, false)
++            : (size_t)plen;
++        PCRE2_SPTR pat = (PCRE2_SPTR)thunk_g2h_checked(
++            cs, x[0], (plen == PCRE2_ZERO_TERMINATED) ? slen + 1 : slen, VERIFY_READ);
++        pcre2_code *code = pcre2_compile(pat, plen, (uint32_t)x[2], errcode, erroff, NULL);
++        x[0] = pcre2_alloc_code(code);
++        break;
++    }
++    case THUNK_P2_CODE_FREE: {
++        pcre2_code *code = pcre2_take_code(x[0]);
++        if (code) pcre2_code_free(code);
++        break;
++    }
++    case THUNK_P2_JIT_COMPILE: {
++        int slot = -1;
++        pcre2_code *code = pcre2_acquire_code(x[0], &slot);
++        if (!code) {
++            x[0] = (uint64_t)(int64_t)PCRE2_ERROR_NULL;
++            break;
++        }
++        pcre2_release_code(slot);
++        x[0] = 0;
++        break;
++    }
++    case THUNK_P2_MD_CREATE: {
++        if (x[1] != 0) {
++            x[0] = 0;
++            break;
++        }
++        pcre2_match_data *md = pcre2_match_data_create((uint32_t)x[0], NULL);
++        x[0] = pcre2_alloc_md(md);
++        break;
++    }
++    case THUNK_P2_MD_CREATE_PAT: {
++        if (x[1] != 0) {
++            x[0] = 0;
++            break;
++        }
++        int slot = -1;
++        pcre2_code *code = pcre2_acquire_code(x[0], &slot);
++        if (!code) {
++            x[0] = 0;
++            break;
++        }
++        pcre2_match_data *md = pcre2_match_data_create_from_pattern(code, NULL);
++        pcre2_release_code(slot);
++        x[0] = pcre2_alloc_md(md);
++        break;
++    }
++    case THUNK_P2_MD_FREE:
++        pcre2_free_md_handle(x[0]);
++        break;
++    case THUNK_P2_MATCH: {
++        if (x[6] != 0) {
++            x[0] = (uint64_t)(int64_t)PCRE2_ERROR_NULL;
++            break;
++        }
++        int cslot = -1, mslot = -1;
++        abi_ulong ovec_va = 0;
++        pcre2_code *code = pcre2_acquire_code(x[0], &cslot);
++        pcre2_match_data *md = code ? pcre2_acquire_md(x[5], &mslot, &ovec_va) : NULL;
++        if (!code || !md) {
++            if (code) pcre2_release_code(cslot);
++            x[0] = (uint64_t)(int64_t)PCRE2_ERROR_NULL;
++            break;
++        }
++        PCRE2_SIZE slen = (PCRE2_SIZE)x[2];
++        size_t check_len = (slen == PCRE2_ZERO_TERMINATED)
++            ? thunk_guest_strnlen(cs, x[1], 0, false) + 1
++            : (size_t)slen;
++        PCRE2_SPTR subj = (check_len == 0) ? (PCRE2_SPTR)""
++            : (PCRE2_SPTR)thunk_g2h_checked(cs, x[1], check_len, VERIFY_READ);
++        int rc = pcre2_match(code, subj, slen, (PCRE2_SIZE)x[3], (uint32_t)x[4], md, NULL);
++        if (ovec_va) {
++            uint32_t cnt = pcre2_get_ovector_count(md);
++            PCRE2_SIZE *hov = pcre2_get_ovector_pointer(md);
++            if (hov && cnt > 0) {
++                memcpy(g2h(cs, ovec_va), hov, (size_t)cnt * 2 * sizeof(PCRE2_SIZE));
++            }
++        }
++        pcre2_release_md(mslot);
++        pcre2_release_code(cslot);
++        x[0] = (uint64_t)(int64_t)rc;
++        break;
++    }
++    case THUNK_P2_GET_OVEC: {
++        int mslot = -1;
++        abi_ulong ovec_va = 0;
++        pcre2_match_data *md = pcre2_acquire_md(x[0], &mslot, &ovec_va);
++        if (!md) {
++            x[0] = 0;
++            break;
++        }
++        pcre2_release_md(mslot);
++        x[0] = (uint64_t)ovec_va;
++        break;
++    }
++    case THUNK_P2_GET_OVEC_CNT: {
++        int mslot = -1;
++        pcre2_match_data *md = pcre2_acquire_md(x[0], &mslot, NULL);
++        if (!md) {
++            x[0] = 0;
++            break;
++        }
++        uint32_t cnt = pcre2_get_ovector_count(md);
++        pcre2_release_md(mslot);
++        x[0] = (uint64_t)cnt;
++        break;
++    }
+     default:
 +        break;
 +    }
 +}

@@ -51,6 +51,9 @@ XZ_URL=https://github.com/tukaani-project/xz/releases/download/v$XZ_VER/xz-$XZ_V
 ZSTD_VER=1.5.6
 ZSTD_SHA=8c29e06cf42aacc1eafc4077ae2ec6c6fcb96a626157e0593d5e82a34fd403c1
 ZSTD_URL=https://github.com/facebook/zstd/releases/download/v$ZSTD_VER/zstd-$ZSTD_VER.tar.gz
+BZIP2_VER=1.0.8
+BZIP2_SHA=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
+BZIP2_URL=https://sourceware.org/pub/bzip2/bzip2-$BZIP2_VER.tar.gz
 QEMU_VER=10.1.0
 QEMU_SHA=e0517349b50ca73ebec2fa85b06050d5c463ca65c738833bd8fc1f15f180be51
 QEMU_URL=https://download.qemu.org/qemu-$QEMU_VER.tar.xz
@@ -78,16 +81,16 @@ if [ ! -f "$PREFIX/lib/libglib-2.0.a" ]; then
   fetch "$GLIB_URL" "glib-$GLIB_VER.tar.xz" "$GLIB_SHA"
   echo "==> zlib"
   rm -rf "$SRC/zlib" && mkdir -p "$SRC/zlib" && tar -xzf "$DL/zlib-$ZLIB_VER.tar.gz" -C "$SRC/zlib" --strip-components=1
-  ( cd "$SRC/zlib" && CHOST=aarch64-linux-ohos CC="$CC" CFLAGS="-O3 -fPIC" AR="$AR" RANLIB="$RANLIB" \
+  ( cd "$SRC/zlib" && CHOST=aarch64-linux-ohos CC="$CC" CFLAGS="-O3 -flto=thin -fPIC" AR="$AR" RANLIB="$RANLIB" \
       ./configure --prefix="$PREFIX" --static && make -j"$JOBS" && make install )
   echo "==> pcre2"
   rm -rf "$SRC/pcre2" && mkdir -p "$SRC/pcre2" && tar -xzf "$DL/pcre2-$PCRE2_VER.tar.gz" -C "$SRC/pcre2" --strip-components=1
-  ( cd "$SRC/pcre2" && CC="$CC" CFLAGS="-O3 -fPIC" AR="$AR" RANLIB="$RANLIB" \
+  ( cd "$SRC/pcre2" && CC="$CC" CFLAGS="-O3 -flto=thin -fPIC" AR="$AR" RANLIB="$RANLIB" \
       ./configure --host=aarch64-linux-gnu --prefix="$PREFIX" --disable-shared --enable-static \
         --disable-pcre2grep --disable-pcre2test && make -j"$JOBS" && make install )
   echo "==> libffi"
   rm -rf "$SRC/libffi" && mkdir -p "$SRC/libffi" && tar -xzf "$DL/libffi-$LIBFFI_VER.tar.gz" -C "$SRC/libffi" --strip-components=1
-  ( cd "$SRC/libffi" && CC="$CC" CFLAGS="-O3 -fPIC" AR="$AR" RANLIB="$RANLIB" \
+  ( cd "$SRC/libffi" && CC="$CC" CFLAGS="-O3 -flto=thin -fPIC" AR="$AR" RANLIB="$RANLIB" \
       ./configure --host=aarch64-linux-gnu --prefix="$PREFIX" --disable-shared --enable-static \
       && make -j"$JOBS" && make install )
   echo "==> glib"
@@ -111,7 +114,7 @@ needs_exe_wrapper = true
 EOF
   export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
   ( cd "$SRC/glib" && meson setup _build --cross-file "$WORK/ohos-cross.txt" --prefix="$PREFIX" \
-      -Ddefault_library=static -Db_staticpic=true -Dtests=false -Dinstalled_tests=false \
+      -Ddefault_library=static -Db_staticpic=true -Dc_args='-flto=thin -fPIC' -Dtests=false -Dinstalled_tests=false \
       -Ddocumentation=false -Dselinux=disabled -Dlibmount=disabled -Dlibelf=disabled \
       -Ddtrace=disabled -Dsystemtap=disabled -Dsysprof=disabled -Dglib_debug=disabled \
       --buildtype=release && meson compile -C _build && meson install -C _build --destdir "$WORK/glib-dest" )
@@ -123,7 +126,7 @@ if [ ! -f "$PREFIX/lib/liblzma.a" ]; then
   fetch "$XZ_URL" "xz-$XZ_VER.tar.gz" "$XZ_SHA"
   echo "==> xz (liblzma)"
   rm -rf "$SRC/xz" && mkdir -p "$SRC/xz" && tar -xzf "$DL/xz-$XZ_VER.tar.gz" -C "$SRC/xz" --strip-components=1
-  ( cd "$SRC/xz" && CC="$CC" CFLAGS="-O3 -fPIC" AR="$AR" RANLIB="$RANLIB" \
+  ( cd "$SRC/xz" && CC="$CC" CFLAGS="-O3 -flto=thin -fPIC" AR="$AR" RANLIB="$RANLIB" \
       ./configure --host=aarch64-linux-gnu --prefix="$PREFIX" --disable-shared --enable-static \
         --disable-xz --disable-xzdec --disable-lzmadec --disable-lzmainfo --disable-scripts --disable-doc --disable-nls \
       && make -j"$JOBS" && make install )
@@ -132,8 +135,16 @@ if [ ! -f "$PREFIX/lib/libzstd.a" ]; then
   fetch "$ZSTD_URL" "zstd-$ZSTD_VER.tar.gz" "$ZSTD_SHA"
   echo "==> zstd (libzstd)"
   rm -rf "$SRC/zstd" && mkdir -p "$SRC/zstd" && tar -xzf "$DL/zstd-$ZSTD_VER.tar.gz" -C "$SRC/zstd" --strip-components=1
-  ( cd "$SRC/zstd/lib" && make -j"$JOBS" CC="$CC" CFLAGS="-O3 -fPIC" AR="$AR" RANLIB="$RANLIB" libzstd.a \
+  ( cd "$SRC/zstd/lib" && make -j"$JOBS" CC="$CC" CFLAGS="-O3 -flto=thin -fPIC" AR="$AR" RANLIB="$RANLIB" libzstd.a \
       && make install-static install-includes PREFIX="$PREFIX" )
+fi
+if [ ! -f "$PREFIX/lib/libbz2.a" ]; then
+  fetch "$BZIP2_URL" "bzip2-$BZIP2_VER.tar.gz" "$BZIP2_SHA"
+  echo "==> bzip2 (libbz2)"
+  rm -rf "$SRC/bzip2" && mkdir -p "$SRC/bzip2" && tar -xzf "$DL/bzip2-$BZIP2_VER.tar.gz" -C "$SRC/bzip2" --strip-components=1
+  ( cd "$SRC/bzip2" && make -j"$JOBS" CC="$CC" CFLAGS="-O3 -flto=thin -fPIC -D_FILE_OFFSET_BITS=64" AR="$AR" RANLIB="$RANLIB" libbz2.a \
+      && mkdir -p "$PREFIX/lib" "$PREFIX/include" \
+      && cp libbz2.a "$PREFIX/lib/libbz2.a" && cp bzlib.h "$PREFIX/include/bzlib.h" )
 fi
 
 # ---- QEMU linux-user as a dlopen()able shared library ----
@@ -155,7 +166,7 @@ PGO_CFLAGS=""
 PGO_LDFLAGS=""
 case "${QEMU_PGO_MODE:-none}" in
   gen)
-    PGO_DIR="${QEMU_PGO_DIR:-/data/local/tmp/qemu-pgo}"
+    PGO_DIR="${QEMU_PGO_DIR:-/data/storage/el2/base/haps/entry/cache/qemu-pgo/%m_%p.profraw}"
     PGO_CFLAGS=" -fprofile-generate=$PGO_DIR"
     PGO_LDFLAGS=" -fprofile-generate=$PGO_DIR"
     echo "==> QEMU PGO instrumentation enabled (dir=$PGO_DIR)"
@@ -173,8 +184,8 @@ esac
 rm -rf "$WORK/obj" && mkdir -p "$WORK/obj"
 ( cd "$WORK/obj" && \
   "$SRC/qemu/configure" --target-list=aarch64-linux-user --cross-prefix= --host-cc=cc \
-    --extra-cflags="-O3 -flto=thin -fomit-frame-pointer -fzero-call-used-regs=skip -march=armv8.2-a -I$PREFIX/include -D__user= -D_LINUX_SYSINFO_H$PGO_CFLAGS" \
-    --extra-ldflags="-flto=thin -L$PREFIX/lib -llzma -lzstd$PGO_LDFLAGS" \
+    --extra-cflags="-O3 -flto=thin -fomit-frame-pointer -fzero-call-used-regs=skip -march=armv8.2-a+crc+lse -fno-semantic-interposition -fvisibility=hidden -I$PREFIX/include -D__user= -D_LINUX_SYSINFO_H$PGO_CFLAGS" \
+    --extra-ldflags="-flto=thin -Wl,-Bsymbolic-functions -Wl,--gc-sections -L$PREFIX/lib -llzma -lzstd -lpcre2-8 -lbz2$PGO_LDFLAGS" \
     --disable-system --disable-tools --disable-docs --disable-guest-agent --disable-plugins \
     --disable-brlapi --disable-curl --disable-gcrypt --disable-gnutls --disable-nettle \
     --disable-opengl --disable-seccomp --disable-vnc --disable-curses --disable-gtk \
