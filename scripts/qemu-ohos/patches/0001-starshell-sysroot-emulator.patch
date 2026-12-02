@@ -330,36 +330,45 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  
  /* For the 64-bit guest on 32-bit host case we must emulate
   * getdents using getdents64, because otherwise the host
-@@ -5652,11 +5716,19 @@
+@@ -5652,11 +5716,20 @@
      { 0, 0, },
  };
  
 +/* StarShell soft-PTY ioctl emulation (implemented after the termios thunk
 + * tables below). */
-+static bool starshell_soft_tty_ioctl(int fd, int cmd, abi_long arg);
++static bool starshell_soft_tty_ioctl(int fd, int cmd, abi_long arg, abi_long *ret);
 +
  /* ??? Implement proper locking for ioctls.  */
  /* do_ioctl() Must return target values and target errnos. */
  static abi_long do_ioctl(int fd, int cmd, abi_long arg)
  {
      const IOCTLEntry *ie;
++    abi_long sret = 0;
 +
-+    if (starshell_soft_tty_ioctl(fd, cmd, arg)) {
-+        return 0;
++    if (starshell_soft_tty_ioctl(fd, cmd, arg, &sret)) {
++        return sret;
 +    }
      const argtype *arg_type;
      abi_long ret;
      uint8_t buf_temp[MAX_STRUCT_SIZE];
-@@ -5919,6 +5991,75 @@
+@@ -5919,6 +5992,135 @@
      .print = print_termios,
  };
  
 +/* StarShell soft-PTY: the session terminal is a socketpair, so host ioctl()
 + * cannot describe it.  procmgr keeps the n_tty line discipline; the emulator
-+ * only translates target termios/winsize structs and forwards them through the
-+ * host ops.  Guest and host structs are converted with qemu's own thunk
-+ * tables, so this stays correct for every target layout. */
-+static bool starshell_soft_tty_ioctl(int fd, int cmd, abi_long arg)
++ * copies directly between the 36B target_termios and 36B starshell_tty_termios
++ * (avoiding QEMU's 60B host_to_target_termios) and forwards through host ops. */
++static bool starshell_soft_tty_rc(int rc, abi_long *ret)
++{
++    if (rc == -ENOTTY || rc == -ENOSYS) {
++        return false;
++    }
++    *ret = (rc < 0) ? -host_to_target_errno(-rc) : 0;
++    return true;
++}
++
++static bool starshell_soft_tty_ioctl(int fd, int cmd, abi_long arg, abi_long *ret)
 +{
 +    const starshell_qemu_host_ops *ops = starshell_host_ops;
 +    struct starshell_tty_termios hterm;
@@ -367,57 +376,148 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +    struct target_termios tterm;
 +    struct target_winsize twin;
 +    void *guest;
++    int rc;
 +
-+    if (!ops || !ops->tty_ioctl || fd < 0 || fd > 2 || arg == 0) {
++    if (!ops || !ops->tty_ioctl || fd < 0) {
 +        return false;
 +    }
 +
 +    switch (cmd) {
 +    case TARGET_TCGETS:
-+        memset(&hterm, 0, sizeof(hterm));
-+        if (ops->tty_ioctl(fd, TARGET_TCGETS, &hterm) != 0) {
-+            return false;
++        if (arg == 0) {
++            *ret = -TARGET_EFAULT;
++            return true;
 +        }
-+        host_to_target_termios(&tterm, &hterm);
++        memset(&hterm, 0, sizeof(hterm));
++        rc = ops->tty_ioctl(fd, 0x5401, &hterm);
++        if (rc != 0) {
++            return starshell_soft_tty_rc(rc, ret);
++        }
++        memset(&tterm, 0, sizeof(tterm));
++        tterm.c_iflag = tswap32(hterm.c_iflag);
++        tterm.c_oflag = tswap32(hterm.c_oflag);
++        tterm.c_cflag = tswap32(hterm.c_cflag);
++        tterm.c_lflag = tswap32(hterm.c_lflag);
++        tterm.c_line = hterm.c_line;
++        memcpy(tterm.c_cc, hterm.c_cc, sizeof(tterm.c_cc));
 +        guest = lock_user(VERIFY_WRITE, arg, sizeof(tterm), 0);
 +        if (!guest) {
-+            return false;
++            *ret = -TARGET_EFAULT;
++            return true;
 +        }
 +        memcpy(guest, &tterm, sizeof(tterm));
 +        unlock_user(guest, arg, sizeof(tterm));
++        *ret = 0;
 +        return true;
 +    case TARGET_TCSETS:
 +    case TARGET_TCSETSW:
 +    case TARGET_TCSETSF:
++        if (arg == 0) {
++            *ret = -TARGET_EFAULT;
++            return true;
++        }
 +        guest = lock_user(VERIFY_READ, arg, sizeof(tterm), 1);
 +        if (!guest) {
-+            return false;
++            *ret = -TARGET_EFAULT;
++            return true;
 +        }
 +        memcpy(&tterm, guest, sizeof(tterm));
 +        unlock_user(guest, arg, 0);
 +        memset(&hterm, 0, sizeof(hterm));
-+        target_to_host_termios(&hterm, &tterm);
-+        ops->tty_ioctl(fd, TARGET_TCSETS, &hterm);
-+        return true;
++        hterm.c_iflag = tswap32(tterm.c_iflag);
++        hterm.c_oflag = tswap32(tterm.c_oflag);
++        hterm.c_cflag = tswap32(tterm.c_cflag);
++        hterm.c_lflag = tswap32(tterm.c_lflag);
++        hterm.c_line = tterm.c_line;
++        memcpy(hterm.c_cc, tterm.c_cc, sizeof(hterm.c_cc));
++        rc = ops->tty_ioctl(fd, 0x5402, &hterm);
++        return starshell_soft_tty_rc(rc, ret);
 +    case TARGET_TIOCGWINSZ:
++        if (arg == 0) {
++            *ret = -TARGET_EFAULT;
++            return true;
++        }
 +        memset(&hwin, 0, sizeof(hwin));
-+        if (ops->tty_ioctl(fd, TARGET_TIOCGWINSZ, &hwin) != 0) {
-+            return false;
++        rc = ops->tty_ioctl(fd, 0x5413, &hwin);
++        if (rc != 0) {
++            return starshell_soft_tty_rc(rc, ret);
 +        }
 +        memset(&twin, 0, sizeof(twin));
-+        twin.ws_row = hwin.ws_row;
-+        twin.ws_col = hwin.ws_col;
-+        twin.ws_xpixel = hwin.ws_xpixel;
-+        twin.ws_ypixel = hwin.ws_ypixel;
++        twin.ws_row = tswap16(hwin.ws_row);
++        twin.ws_col = tswap16(hwin.ws_col);
++        twin.ws_xpixel = tswap16(hwin.ws_xpixel);
++        twin.ws_ypixel = tswap16(hwin.ws_ypixel);
 +        guest = lock_user(VERIFY_WRITE, arg, sizeof(twin), 0);
 +        if (!guest) {
-+            return false;
++            *ret = -TARGET_EFAULT;
++            return true;
 +        }
 +        memcpy(guest, &twin, sizeof(twin));
 +        unlock_user(guest, arg, sizeof(twin));
++        *ret = 0;
 +        return true;
++    case TARGET_TIOCSWINSZ:
++        if (arg == 0) {
++            *ret = -TARGET_EFAULT;
++            return true;
++        }
++        guest = lock_user(VERIFY_READ, arg, sizeof(twin), 1);
++        if (!guest) {
++            *ret = -TARGET_EFAULT;
++            return true;
++        }
++        memcpy(&twin, guest, sizeof(twin));
++        unlock_user(guest, arg, 0);
++        memset(&hwin, 0, sizeof(hwin));
++        hwin.ws_row = tswap16(twin.ws_row);
++        hwin.ws_col = tswap16(twin.ws_col);
++        hwin.ws_xpixel = tswap16(twin.ws_xpixel);
++        hwin.ws_ypixel = tswap16(twin.ws_ypixel);
++        rc = ops->tty_ioctl(fd, 0x5414, &hwin);
++        return starshell_soft_tty_rc(rc, ret);
++    case TARGET_TIOCGPGRP: {
++        int pgrp = 0;
++        int32_t tpgrp;
++        if (arg == 0) {
++            *ret = -TARGET_EFAULT;
++            return true;
++        }
++        rc = ops->tty_ioctl(fd, 0x540F, &pgrp);
++        if (rc != 0) {
++            return starshell_soft_tty_rc(rc, ret);
++        }
++        tpgrp = tswap32((int32_t)pgrp);
++        if (put_user_s32(tpgrp, arg)) {
++            *ret = -TARGET_EFAULT;
++            return true;
++        }
++        *ret = 0;
++        return true;
++    }
++    case TARGET_TIOCSPGRP: {
++        int32_t tpgrp = 0;
++        int pgrp;
++        if (arg == 0) {
++            *ret = -TARGET_EFAULT;
++            return true;
++        }
++        if (get_user_s32(tpgrp, arg)) {
++            *ret = -TARGET_EFAULT;
++            return true;
++        }
++        pgrp = (int)tswap32(tpgrp);
++        rc = ops->tty_ioctl(fd, 0x5410, &pgrp);
++        return starshell_soft_tty_rc(rc, ret);
++    }
++    case TARGET_TIOCSCTTY:
++        rc = ops->tty_ioctl(fd, 0x540E, (void *)(intptr_t)arg);
++        return starshell_soft_tty_rc(rc, ret);
++    case TARGET_TIOCNOTTY:
++        rc = ops->tty_ioctl(fd, 0x5422, NULL);
++        return starshell_soft_tty_rc(rc, ret);
 +    case TARGET_TCFLSH:
-+        return true;
++        rc = ops->tty_ioctl(fd, 0x540B, (void *)(intptr_t)arg);
++        return starshell_soft_tty_rc(rc, ret);
 +    default:
 +        return false;
 +    }

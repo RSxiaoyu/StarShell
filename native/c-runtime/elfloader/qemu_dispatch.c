@@ -191,11 +191,13 @@ static int starshell_tty_is_vpty(int fd)
 
 static int starshell_tty_ioctl(int fd, unsigned long request, void *arg)
 {
-    if (!arg || !starshell_tty_is_vpty(fd)) {
+    static int g_vpty_pgrp = 0;
+    if (!starshell_tty_is_vpty(fd)) {
         return -ENOTTY;
     }
     switch (request) {
     case 0x5401: { /* TCGETS */
+        if (!arg) return -EFAULT;
         struct starshell_tty_state st;
         starshell_tty_state_load(&st);
         vsys_tty_state_to_k_termios(&st, (struct starshell_k_termios *)arg);
@@ -205,12 +207,14 @@ static int starshell_tty_ioctl(int fd, unsigned long request, void *arg)
     case 0x5403: /* TCSETSW */
     case 0x5404: /* TCSETSF */
     {
+        if (!arg) return -EFAULT;
         struct starshell_tty_state st;
         vsys_k_termios_to_tty_state((const struct starshell_k_termios *)arg, &st);
         starshell_tty_state_store(&st);
         return 0;
     }
     case 0x5413: { /* TIOCGWINSZ */
+        if (!arg) return -EFAULT;
         struct starshell_tty_winsize *ws = arg;
         volatile struct starshell_pty_shm *shm = qemu_get_pty_shm();
         memset(ws, 0, sizeof(*ws));
@@ -220,24 +224,53 @@ static int starshell_tty_ioctl(int fd, unsigned long request, void *arg)
             return 0;
         }
         const char *path = getenv("STARSHELL_WINSIZE_FILE");
-        int fd;
+        int wfd;
         if (!path || !*path) return -1;
-        fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return -1;
+        wfd = open(path, O_RDONLY | O_CLOEXEC);
+        if (wfd < 0) return -1;
         {
             unsigned short dims[2] = {0, 0};
-            ssize_t n = read(fd, dims, sizeof(dims));
-            close(fd);
+            ssize_t n = read(wfd, dims, sizeof(dims));
+            close(wfd);
             if (n != (ssize_t)sizeof(dims)) return -1;
             ws->ws_col = dims[0];
             ws->ws_row = dims[1];
         }
         return 0;
     }
+    case 0x5414: { /* TIOCSWINSZ */
+        if (!arg) return -EFAULT;
+        const struct starshell_tty_winsize *ws = arg;
+        volatile struct starshell_pty_shm *shm = qemu_get_pty_shm();
+        if (shm) {
+            __atomic_store_n(&shm->cols, ws->ws_col, __ATOMIC_RELAXED);
+            __atomic_store_n(&shm->rows, ws->ws_row, __ATOMIC_RELAXED);
+        }
+        return 0;
+    }
+    case 0x540F: { /* TIOCGPGRP */
+        if (!arg) return -EFAULT;
+        int pgrp = __atomic_load_n(&g_vpty_pgrp, __ATOMIC_RELAXED);
+        if (pgrp <= 0) {
+            pgrp = (int)getpgrp();
+            __atomic_store_n(&g_vpty_pgrp, pgrp, __ATOMIC_RELAXED);
+        }
+        *(int *)arg = pgrp;
+        return 0;
+    }
+    case 0x5410: { /* TIOCSPGRP */
+        if (!arg) return -EFAULT;
+        int pgrp = *(const int *)arg;
+        if (pgrp <= 0) return -EINVAL;
+        __atomic_store_n(&g_vpty_pgrp, pgrp, __ATOMIC_RELAXED);
+        return 0;
+    }
+    case 0x540E: /* TIOCSCTTY */
+    case 0x5422: /* TIOCNOTTY */
     case 0x540B: /* TCFLSH */
         return 0;
     default:
-        return -1;
+        return -ENOTTY;
     }
 }
 
