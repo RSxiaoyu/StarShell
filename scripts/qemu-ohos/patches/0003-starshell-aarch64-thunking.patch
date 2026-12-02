@@ -89,7 +89,7 @@
 +#endif
 --- /dev/null	2026-12-01 22:25:33.409616352 +0800
 +++ b/linux-user/starshell_thunk.c	2026-12-01 22:25:34.676316338 +0800
-@@ -0,0 +1,1110 @@
+@@ -0,0 +1,1667 @@
 +#include "qemu/osdep.h"
 +#include "qemu.h"
 +#include "user-internals.h"
@@ -307,53 +307,325 @@
 +
 +#define ZSTD_HANDLE_TAG   0xdead53000000ULL
 +#define ZSTD_HANDLE_MASK  0xfffffffff000ULL
-+#define ZSTD_MAX_HANDLES  64
-+static ZSTD_DCtx *g_zstd_dctx[ZSTD_MAX_HANDLES];
++#define ZSTD_MAX_HANDLES  256
 +
-+static uint64_t zstd_alloc_handle(ZSTD_DCtx *ctx)
++typedef struct {
++    void *ptr;
++    uint32_t refcnt;
++    bool closing;
++    bool is_dstream;
++} zstd_handle_slot_t;
++
++static zstd_handle_slot_t g_zstd_handles[ZSTD_MAX_HANDLES];
++
++static uint64_t zstd_alloc_handle(void *ptr, bool is_dstream)
 +{
-+    if (!ctx) {
++    if (!ptr) {
 +        return 0;
 +    }
 +    pthread_mutex_lock(&g_thunk_lock);
 +    for (int i = 0; i < ZSTD_MAX_HANDLES; i++) {
-+        if (!g_zstd_dctx[i]) {
-+            g_zstd_dctx[i] = ctx;
++        if (!g_zstd_handles[i].ptr) {
++            g_zstd_handles[i].ptr = ptr;
++            g_zstd_handles[i].refcnt = 0;
++            g_zstd_handles[i].closing = false;
++            g_zstd_handles[i].is_dstream = is_dstream;
 +            pthread_mutex_unlock(&g_thunk_lock);
 +            return ZSTD_HANDLE_TAG + (uint64_t)(i * 8);
 +        }
 +    }
 +    pthread_mutex_unlock(&g_thunk_lock);
-+    ZSTD_freeDCtx(ctx);
++    if (is_dstream) {
++        ZSTD_freeDStream((ZSTD_DStream *)ptr);
++    } else {
++        ZSTD_freeDCtx((ZSTD_DCtx *)ptr);
++    }
 +    return 0;
 +}
 +
-+static ZSTD_DCtx *zstd_lookup_handle(uint64_t h)
++static int zstd_decode_handle(uint64_t h)
 +{
 +    if ((h & ZSTD_HANDLE_MASK) != ZSTD_HANDLE_TAG) {
-+        return NULL;
++        return -1;
 +    }
-+    uint64_t idx = (h - ZSTD_HANDLE_TAG) / 8;
++    uint64_t off = h - ZSTD_HANDLE_TAG;
++    if ((off & 7u) != 0) {
++        return -1;
++    }
++    uint64_t idx = off / 8;
 +    if (idx >= ZSTD_MAX_HANDLES) {
-+        return NULL;
++        return -1;
 +    }
-+    return g_zstd_dctx[idx];
++    return (int)idx;
 +}
 +
-+static ZSTD_DCtx *zstd_take_handle(uint64_t h)
++static void *zstd_acquire_handle(uint64_t h, int *slot_out)
 +{
-+    if ((h & ZSTD_HANDLE_MASK) != ZSTD_HANDLE_TAG) {
-+        return NULL;
-+    }
-+    uint64_t idx = (h - ZSTD_HANDLE_TAG) / 8;
-+    if (idx >= ZSTD_MAX_HANDLES) {
++    int idx = zstd_decode_handle(h);
++    if (idx < 0) {
 +        return NULL;
 +    }
 +    pthread_mutex_lock(&g_thunk_lock);
-+    ZSTD_DCtx *ctx = g_zstd_dctx[idx];
-+    g_zstd_dctx[idx] = NULL;
++    zstd_handle_slot_t *s = &g_zstd_handles[idx];
++    if (!s->ptr || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    s->refcnt++;
++    void *ptr = s->ptr;
 +    pthread_mutex_unlock(&g_thunk_lock);
-+    return ctx;
++    *slot_out = idx;
++    return ptr;
++}
++
++static void zstd_release_handle(int idx)
++{
++    void *free_ptr = NULL;
++    bool free_dstream = false;
++    pthread_mutex_lock(&g_thunk_lock);
++    zstd_handle_slot_t *s = &g_zstd_handles[idx];
++    if (s->refcnt > 0) {
++        s->refcnt--;
++    }
++    if (s->closing && s->refcnt == 0 && s->ptr) {
++        free_ptr = s->ptr;
++        free_dstream = s->is_dstream;
++        s->ptr = NULL;
++        s->closing = false;
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    if (free_ptr) {
++        if (free_dstream) {
++            ZSTD_freeDStream((ZSTD_DStream *)free_ptr);
++        } else {
++            ZSTD_freeDCtx((ZSTD_DCtx *)free_ptr);
++        }
++    }
++}
++
++static void *zstd_take_handle(uint64_t h)
++{
++    int idx = zstd_decode_handle(h);
++    if (idx < 0) {
++        return NULL;
++    }
++    pthread_mutex_lock(&g_thunk_lock);
++    zstd_handle_slot_t *s = &g_zstd_handles[idx];
++    if (!s->ptr || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    if (s->refcnt > 0) {
++        /* Defer free until the last in-flight call finishes. */
++        s->closing = true;
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    void *ptr = s->ptr;
++    s->ptr = NULL;
++    s->closing = false;
++    pthread_mutex_unlock(&g_thunk_lock);
++    return ptr;
++}
++
++#define ZLIB_HANDLE_TAG   0xdead54000000ULL
++#define ZLIB_HANDLE_MASK  0xfffffffff000ULL
++#define ZLIB_MAX_HANDLES  256
++
++typedef struct {
++    z_stream *strm;
++    uint32_t refcnt;
++    bool closing;
++    bool is_deflate;
++} zlib_handle_slot_t;
++
++static zlib_handle_slot_t g_zlib_handles[ZLIB_MAX_HANDLES];
++
++static uint64_t zlib_alloc_handle(z_stream *strm, bool is_deflate)
++{
++    pthread_mutex_lock(&g_thunk_lock);
++    for (int i = 0; i < ZLIB_MAX_HANDLES; i++) {
++        if (!g_zlib_handles[i].strm) {
++            g_zlib_handles[i].strm = strm;
++            g_zlib_handles[i].refcnt = 0;
++            g_zlib_handles[i].closing = false;
++            g_zlib_handles[i].is_deflate = is_deflate;
++            pthread_mutex_unlock(&g_thunk_lock);
++            return ZLIB_HANDLE_TAG + (uint64_t)(i * 8);
++        }
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    return 0;
++}
++
++static int zlib_decode_handle(uint64_t h)
++{
++    if ((h & ZLIB_HANDLE_MASK) != ZLIB_HANDLE_TAG) {
++        return -1;
++    }
++    uint64_t off = h - ZLIB_HANDLE_TAG;
++    if ((off & 7u) != 0) {
++        return -1;
++    }
++    uint64_t idx = off / 8;
++    return (idx < ZLIB_MAX_HANDLES) ? (int)idx : -1;
++}
++
++static z_stream *zlib_acquire_handle(uint64_t h, int *slot_out)
++{
++    int idx = zlib_decode_handle(h);
++    if (idx < 0) return NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    zlib_handle_slot_t *s = &g_zlib_handles[idx];
++    if (!s->strm || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    s->refcnt++;
++    z_stream *strm = s->strm;
++    pthread_mutex_unlock(&g_thunk_lock);
++    *slot_out = idx;
++    return strm;
++}
++
++static void zlib_release_handle(int idx)
++{
++    z_stream *free_strm = NULL;
++    bool free_deflate = false;
++    pthread_mutex_lock(&g_thunk_lock);
++    zlib_handle_slot_t *s = &g_zlib_handles[idx];
++    if (s->refcnt > 0) s->refcnt--;
++    if (s->closing && s->refcnt == 0 && s->strm) {
++        free_strm = s->strm;
++        free_deflate = s->is_deflate;
++        s->strm = NULL;
++        s->closing = false;
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    if (free_strm) {
++        if (free_deflate) deflateEnd(free_strm); else inflateEnd(free_strm);
++        g_free(free_strm);
++    }
++}
++
++static z_stream *zlib_take_handle(uint64_t h)
++{
++    int idx = zlib_decode_handle(h);
++    if (idx < 0) return NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    zlib_handle_slot_t *s = &g_zlib_handles[idx];
++    if (!s->strm || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    if (s->refcnt > 0) {
++        s->closing = true;
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    z_stream *strm = s->strm;
++    s->strm = NULL;
++    s->closing = false;
++    pthread_mutex_unlock(&g_thunk_lock);
++    return strm;
++}
++
++#define LZMA_HANDLE_TAG   0xdead55000000ULL
++#define LZMA_HANDLE_MASK  0xfffffffff000ULL
++#define LZMA_MAX_HANDLES  256
++
++typedef struct {
++    lzma_stream *strm;
++    uint32_t refcnt;
++    bool closing;
++} lzma_handle_slot_t;
++
++static lzma_handle_slot_t g_lzma_handles[LZMA_MAX_HANDLES];
++
++static uint64_t lzma_alloc_handle(lzma_stream *strm)
++{
++    pthread_mutex_lock(&g_thunk_lock);
++    for (int i = 0; i < LZMA_MAX_HANDLES; i++) {
++        if (!g_lzma_handles[i].strm) {
++            g_lzma_handles[i].strm = strm;
++            g_lzma_handles[i].refcnt = 0;
++            g_lzma_handles[i].closing = false;
++            pthread_mutex_unlock(&g_thunk_lock);
++            return LZMA_HANDLE_TAG + (uint64_t)(i * 8);
++        }
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    return 0;
++}
++
++static int lzma_decode_handle(uint64_t h)
++{
++    if ((h & LZMA_HANDLE_MASK) != LZMA_HANDLE_TAG) {
++        return -1;
++    }
++    uint64_t off = h - LZMA_HANDLE_TAG;
++    if ((off & 7u) != 0) {
++        return -1;
++    }
++    uint64_t idx = off / 8;
++    return (idx < LZMA_MAX_HANDLES) ? (int)idx : -1;
++}
++
++static lzma_stream *lzma_acquire_handle(uint64_t h, int *slot_out)
++{
++    int idx = lzma_decode_handle(h);
++    if (idx < 0) return NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    lzma_handle_slot_t *s = &g_lzma_handles[idx];
++    if (!s->strm || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    s->refcnt++;
++    lzma_stream *strm = s->strm;
++    pthread_mutex_unlock(&g_thunk_lock);
++    *slot_out = idx;
++    return strm;
++}
++
++static void lzma_release_handle(int idx)
++{
++    lzma_stream *free_strm = NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    lzma_handle_slot_t *s = &g_lzma_handles[idx];
++    if (s->refcnt > 0) s->refcnt--;
++    if (s->closing && s->refcnt == 0 && s->strm) {
++        free_strm = s->strm;
++        s->strm = NULL;
++        s->closing = false;
++    }
++    pthread_mutex_unlock(&g_thunk_lock);
++    if (free_strm) {
++        lzma_end(free_strm);
++        g_free(free_strm);
++    }
++}
++
++static lzma_stream *lzma_take_handle(uint64_t h)
++{
++    int idx = lzma_decode_handle(h);
++    if (idx < 0) return NULL;
++    pthread_mutex_lock(&g_thunk_lock);
++    lzma_handle_slot_t *s = &g_lzma_handles[idx];
++    if (!s->strm || s->closing) {
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    if (s->refcnt > 0) {
++        s->closing = true;
++        pthread_mutex_unlock(&g_thunk_lock);
++        return NULL;
++    }
++    lzma_stream *strm = s->strm;
++    s->strm = NULL;
++    s->closing = false;
++    pthread_mutex_unlock(&g_thunk_lock);
++    return strm;
 +}
 +
 +void starshell_thunk_reset(void)
@@ -361,10 +633,38 @@
 +    pthread_mutex_lock(&g_thunk_lock);
 +    g_stub_page = 0;
 +    for (int i = 0; i < ZSTD_MAX_HANDLES; i++) {
-+        if (g_zstd_dctx[i]) {
-+            ZSTD_freeDCtx(g_zstd_dctx[i]);
-+            g_zstd_dctx[i] = NULL;
++        if (g_zstd_handles[i].ptr) {
++            if (g_zstd_handles[i].is_dstream) {
++                ZSTD_freeDStream((ZSTD_DStream *)g_zstd_handles[i].ptr);
++            } else {
++                ZSTD_freeDCtx((ZSTD_DCtx *)g_zstd_handles[i].ptr);
++            }
++            g_zstd_handles[i].ptr = NULL;
 +        }
++        g_zstd_handles[i].refcnt = 0;
++        g_zstd_handles[i].closing = false;
++    }
++    for (int i = 0; i < ZLIB_MAX_HANDLES; i++) {
++        if (g_zlib_handles[i].strm) {
++            if (g_zlib_handles[i].is_deflate) {
++                deflateEnd(g_zlib_handles[i].strm);
++            } else {
++                inflateEnd(g_zlib_handles[i].strm);
++            }
++            g_free(g_zlib_handles[i].strm);
++            g_zlib_handles[i].strm = NULL;
++        }
++        g_zlib_handles[i].refcnt = 0;
++        g_zlib_handles[i].closing = false;
++    }
++    for (int i = 0; i < LZMA_MAX_HANDLES; i++) {
++        if (g_lzma_handles[i].strm) {
++            lzma_end(g_lzma_handles[i].strm);
++            g_free(g_lzma_handles[i].strm);
++            g_lzma_handles[i].strm = NULL;
++        }
++        g_lzma_handles[i].refcnt = 0;
++        g_lzma_handles[i].closing = false;
 +    }
 +    pthread_mutex_unlock(&g_thunk_lock);
 +}
@@ -405,6 +705,7 @@
 +    uintptr_t psize = qemu_real_host_page_size();
 +    uintptr_t pstart = (uintptr_t)h & ~(psize - 1);
 +    uintptr_t pend = ((uintptr_t)h + 8 + psize - 1) & ~(psize - 1);
++    _Static_assert(THUNK_COUNT <= 256, "THUNK_COUNT exceeds 256-slot stub page capacity");
 +    if (mprotect((void *)pstart, pend - pstart, PROT_READ | PROT_WRITE) == 0) {
 +        uint32_t *code = (uint32_t *)h;
 +        code[0] = insn0;
@@ -556,7 +857,8 @@
 +            continue;
 +        }
 +        uint64_t guest_va = load_bias + syms[i].st_value;
-+        if (guest_va >= (uint64_t)mapped_va &&
++        if ((syms[i].st_size == 0 || syms[i].st_size >= 8) &&
++            guest_va >= (uint64_t)mapped_va &&
 +            guest_va + 8 <= (uint64_t)mapped_va + (uint64_t)len) {
 +            uint16_t imm = (st_type == STT_GNU_IFUNC)
 +                               ? (THUNK_MAGIC_IFUNC_BASE + tid)
@@ -649,6 +951,77 @@
 +    }
 +}
 +
++static int thunk_guest_strcmp(CPUState *cs, uint64_t a1, uint64_t a2,
++                              size_t maxlen, bool has_max)
++{
++    if (!a1 || !a2) {
++        thunk_sigsegv(cs, !a1 ? a1 : a2);
++    }
++    size_t total = 0;
++    uint64_t c1 = a1, c2 = a2;
++    while (!has_max || total < maxlen) {
++        size_t r1 = TARGET_PAGE_SIZE - (c1 & (TARGET_PAGE_SIZE - 1));
++        size_t r2 = TARGET_PAGE_SIZE - (c2 & (TARGET_PAGE_SIZE - 1));
++        size_t chunk = (r1 < r2) ? r1 : r2;
++        if (has_max && maxlen - total < chunk) {
++            chunk = maxlen - total;
++        }
++        if (!access_ok(cs, VERIFY_READ, (abi_ulong)c1, (abi_ulong)chunk)) {
++            thunk_sigsegv(cs, c1);
++        }
++        if (!access_ok(cs, VERIFY_READ, (abi_ulong)c2, (abi_ulong)chunk)) {
++            thunk_sigsegv(cs, c2);
++        }
++        const unsigned char *p1 = (const unsigned char *)g2h(cs, c1);
++        const unsigned char *p2 = (const unsigned char *)g2h(cs, c2);
++        for (size_t i = 0; i < chunk; i++) {
++            if (p1[i] != p2[i] || p1[i] == '\0') {
++                return (int)p1[i] - (int)p2[i];
++            }
++        }
++        total += chunk;
++        c1 += chunk;
++        c2 += chunk;
++    }
++    return 0;
++}
++
++static uint64_t thunk_guest_strchr(CPUState *cs, uint64_t addr, uint8_t ch)
++{
++    if (!addr) {
++        thunk_sigsegv(cs, addr);
++    }
++    uint64_t cur = addr;
++    for (;;) {
++        size_t page_rem = TARGET_PAGE_SIZE - (cur & (TARGET_PAGE_SIZE - 1));
++        if (!access_ok(cs, VERIFY_READ, (abi_ulong)cur, (abi_ulong)page_rem)) {
++            thunk_sigsegv(cs, cur);
++        }
++        const char *p = (const char *)g2h(cs, cur);
++        const char *nul = (const char *)memchr(p, '\0', page_rem);
++        if (ch == 0) {
++            if (nul) {
++                return cur + (uint64_t)(nul - p);
++            }
++        } else {
++            size_t lim = nul ? (size_t)(nul - p) : page_rem;
++            const char *hit = (const char *)memchr(p, ch, lim);
++            if (hit) {
++                return cur + (uint64_t)(hit - p);
++            }
++            if (nul) {
++                return 0;
++            }
++        }
++        cur += page_rem;
++    }
++}
++
++static inline uint64_t th2g_tagged(const void *p, uint64_t orig_guest)
++{
++    return p ? ((orig_guest & 0xff00000000000000ULL) | (uint64_t)h2g((void *)p)) : 0;
++}
++
 +static inline uint64_t th2g(const void *p)
 +{
 +    return p ? (uint64_t)h2g((void *)p) : 0;
@@ -717,7 +1090,7 @@
 +            x[0] = 0;
 +        } else {
 +            const void *s = thunk_g2h_checked(cs, x[0], (size_t)x[2], VERIFY_READ);
-+            x[0] = th2g(memchr(s, (int)x[1], (size_t)x[2]));
++            x[0] = th2g_tagged(memchr(s, (int)x[1], (size_t)x[2]), x[0]);
 +        }
 +        break;
 +    case THUNK_STRLEN:
@@ -728,31 +1101,20 @@
 +             : (uint64_t)thunk_guest_strnlen(cs, x[0], (size_t)x[1], true);
 +        break;
 +    case THUNK_STRCMP:
-+        (void)thunk_guest_strnlen(cs, x[0], 0, false);
-+        (void)thunk_guest_strnlen(cs, x[1], 0, false);
-+        x[0] = (uint64_t)(int64_t)strcmp((const char *)g2h(cs, x[0]),
-+                                         (const char *)g2h(cs, x[1]));
++        x[0] = (uint64_t)(int64_t)thunk_guest_strcmp(cs, x[0], x[1], 0, false);
 +        break;
 +    case THUNK_STRNCMP:
-+        if (x[2] == 0) {
-+            x[0] = 0;
-+        } else {
-+            (void)thunk_guest_strnlen(cs, x[0], (size_t)x[2], true);
-+            (void)thunk_guest_strnlen(cs, x[1], (size_t)x[2], true);
-+            x[0] = (uint64_t)(int64_t)strncmp((const char *)g2h(cs, x[0]),
-+                                              (const char *)g2h(cs, x[1]),
-+                                              (size_t)x[2]);
-+        }
++        x[0] = (x[2] == 0) ? 0
++             : (uint64_t)(int64_t)thunk_guest_strcmp(cs, x[0], x[1], (size_t)x[2], true);
 +        break;
 +    case THUNK_STRCHR:
-+        (void)thunk_guest_strnlen(cs, x[0], 0, false);
-+        x[0] = th2g(strchr((const char *)g2h(cs, x[0]), (int)x[1]));
++        x[0] = thunk_guest_strchr(cs, x[0], (uint8_t)x[1]);
 +        break;
 +    case THUNK_STRSTR:
 +        (void)thunk_guest_strnlen(cs, x[0], 0, false);
 +        (void)thunk_guest_strnlen(cs, x[1], 0, false);
-+        x[0] = th2g(strstr((const char *)g2h(cs, x[0]),
-+                           (const char *)g2h(cs, x[1])));
++        x[0] = th2g_tagged(strstr((const char *)g2h(cs, x[0]),
++                                  (const char *)g2h(cs, x[1])), x[0]);
 +        break;
 +    case THUNK_MEMMEM:
 +        if (x[3] == 0) {
@@ -762,19 +1124,19 @@
 +        } else {
 +            const void *hs = thunk_g2h_checked(cs, x[0], (size_t)x[1], VERIFY_READ);
 +            const void *nd = thunk_g2h_checked(cs, x[2], (size_t)x[3], VERIFY_READ);
-+            x[0] = th2g(memmem(hs, (size_t)x[1], nd, (size_t)x[3]));
++            x[0] = th2g_tagged(memmem(hs, (size_t)x[1], nd, (size_t)x[3]), x[0]);
 +        }
 +        break;
 +    case THUNK_STRRCHR:
 +        (void)thunk_guest_strnlen(cs, x[0], 0, false);
-+        x[0] = th2g(strrchr((const char *)g2h(cs, x[0]), (int)x[1]));
++        x[0] = th2g_tagged(strrchr((const char *)g2h(cs, x[0]), (int)x[1]), x[0]);
 +        break;
 +    case THUNK_MEMRCHR:
 +        if (x[2] == 0) {
 +            x[0] = 0;
 +        } else {
 +            const void *s = thunk_g2h_checked(cs, x[0], (size_t)x[2], VERIFY_READ);
-+            x[0] = th2g(memrchr(s, (int)x[1], (size_t)x[2]));
++            x[0] = th2g_tagged(memrchr(s, (int)x[1], (size_t)x[2]), x[0]);
 +        }
 +        break;
 +    case THUNK_RAWMEMCHR:
@@ -887,136 +1249,282 @@
 +        break;
 +    }
 +    case THUNK_Z_INFLATE_INIT: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
 +        const char *ver = NULL;
 +        if (x[1]) {
 +            (void)thunk_guest_strnlen(cs, x[1], 0, false);
 +            ver = (const char *)g2h(cs, x[1]);
 +        }
-+        strm->zalloc = NULL;
-+        strm->zfree = NULL;
-+        strm->opaque = NULL;
-+        x[0] = (uint64_t)(int64_t)inflateInit_(strm, ver, (int)x[2]);
-+        strm->msg = NULL;
++        z_stream *hstrm = g_new0(z_stream, 1);
++        int r = inflateInit_(hstrm, ver, (int)x[2]);
++        if (r == Z_OK) {
++            uint64_t h = zlib_alloc_handle(hstrm, false);
++            if (!h) {
++                inflateEnd(hstrm);
++                g_free(hstrm);
++                r = Z_MEM_ERROR;
++            } else {
++                gstrm->state = (struct internal_state *)(uintptr_t)h;
++                gstrm->total_in = hstrm->total_in;
++                gstrm->total_out = hstrm->total_out;
++                gstrm->adler = hstrm->adler;
++            }
++        } else {
++            g_free(hstrm);
++        }
++        gstrm->zalloc = NULL;
++        gstrm->zfree = NULL;
++        gstrm->opaque = NULL;
++        gstrm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +    case THUNK_Z_INFLATE_INIT2: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
 +        const char *ver = NULL;
 +        if (x[2]) {
 +            (void)thunk_guest_strnlen(cs, x[2], 0, false);
 +            ver = (const char *)g2h(cs, x[2]);
 +        }
-+        strm->zalloc = NULL;
-+        strm->zfree = NULL;
-+        strm->opaque = NULL;
-+        x[0] = (uint64_t)(int64_t)inflateInit2_(strm, (int)x[1], ver, (int)x[3]);
-+        strm->msg = NULL;
++        z_stream *hstrm = g_new0(z_stream, 1);
++        int r = inflateInit2_(hstrm, (int)x[1], ver, (int)x[3]);
++        if (r == Z_OK) {
++            uint64_t h = zlib_alloc_handle(hstrm, false);
++            if (!h) {
++                inflateEnd(hstrm);
++                g_free(hstrm);
++                r = Z_MEM_ERROR;
++            } else {
++                gstrm->state = (struct internal_state *)(uintptr_t)h;
++                gstrm->total_in = hstrm->total_in;
++                gstrm->total_out = hstrm->total_out;
++                gstrm->adler = hstrm->adler;
++            }
++        } else {
++            g_free(hstrm);
++        }
++        gstrm->zalloc = NULL;
++        gstrm->zfree = NULL;
++        gstrm->opaque = NULL;
++        gstrm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +    case THUNK_Z_INFLATE: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        uint64_t gin = (uint64_t)(uintptr_t)strm->next_in;
-+        uint64_t gout = (uint64_t)(uintptr_t)strm->next_out;
-+        strm->next_in = (strm->avail_in == 0)
-+            ? (Bytef *)(gin ? g2h(cs, gin) : NULL)
-+            : (Bytef *)thunk_g2h_opt(cs, gin, (size_t)strm->avail_in, VERIFY_READ);
-+        strm->next_out = (strm->avail_out == 0)
-+            ? (Bytef *)(gout ? g2h(cs, gout) : NULL)
-+            : (Bytef *)thunk_g2h_opt(cs, gout, (size_t)strm->avail_out, VERIFY_WRITE);
-+        int r = inflate(strm, (int)x[1]);
-+        strm->next_in = (Bytef *)(uintptr_t)th2g(strm->next_in);
-+        strm->next_out = (Bytef *)(uintptr_t)th2g(strm->next_out);
-+        strm->msg = NULL;
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        int slot = -1;
++        z_stream *hstrm = zlib_acquire_handle((uint64_t)(uintptr_t)gstrm->state, &slot);
++        if (!hstrm) {
++            x[0] = (uint64_t)(int64_t)Z_STREAM_ERROR;
++            break;
++        }
++        uint64_t gin = (uint64_t)(uintptr_t)gstrm->next_in;
++        uint64_t gout = (uint64_t)(uintptr_t)gstrm->next_out;
++        uInt in_before = gstrm->avail_in;
++        uInt out_before = gstrm->avail_out;
++        hstrm->avail_in = in_before;
++        hstrm->avail_out = out_before;
++        hstrm->next_in = (in_before == 0) ? NULL
++            : (Bytef *)thunk_g2h_checked(cs, gin, (size_t)in_before, VERIFY_READ);
++        hstrm->next_out = (out_before == 0) ? NULL
++            : (Bytef *)thunk_g2h_checked(cs, gout, (size_t)out_before, VERIFY_WRITE);
++        int r = inflate(hstrm, (int)x[1]);
++        uInt in_used = in_before - hstrm->avail_in;
++        uInt out_used = out_before - hstrm->avail_out;
++        if (in_used) gstrm->next_in = (Bytef *)(uintptr_t)(gin + in_used);
++        if (out_used) gstrm->next_out = (Bytef *)(uintptr_t)(gout + out_used);
++        gstrm->avail_in = hstrm->avail_in;
++        gstrm->total_in = hstrm->total_in;
++        gstrm->avail_out = hstrm->avail_out;
++        gstrm->total_out = hstrm->total_out;
++        gstrm->data_type = hstrm->data_type;
++        gstrm->adler = hstrm->adler;
++        gstrm->msg = NULL;
++        zlib_release_handle(slot);
 +        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +    case THUNK_Z_INFLATE_END: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        x[0] = (uint64_t)(int64_t)inflateEnd(strm);
-+        strm->msg = NULL;
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        z_stream *hstrm = zlib_take_handle((uint64_t)(uintptr_t)gstrm->state);
++        int r = Z_STREAM_ERROR;
++        if (hstrm) {
++            r = inflateEnd(hstrm);
++            g_free(hstrm);
++        }
++        gstrm->state = NULL;
++        gstrm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +    case THUNK_Z_INFLATE_RESET: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        x[0] = (uint64_t)(int64_t)inflateReset(strm);
-+        strm->msg = NULL;
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        int slot = -1;
++        z_stream *hstrm = zlib_acquire_handle((uint64_t)(uintptr_t)gstrm->state, &slot);
++        int r = Z_STREAM_ERROR;
++        if (hstrm) {
++            r = inflateReset(hstrm);
++            gstrm->total_in = hstrm->total_in;
++            gstrm->total_out = hstrm->total_out;
++            gstrm->adler = hstrm->adler;
++            zlib_release_handle(slot);
++        }
++        gstrm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +    case THUNK_Z_INFLATE_RESET2: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        x[0] = (uint64_t)(int64_t)inflateReset2(strm, (int)x[1]);
-+        strm->msg = NULL;
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        int slot = -1;
++        z_stream *hstrm = zlib_acquire_handle((uint64_t)(uintptr_t)gstrm->state, &slot);
++        int r = Z_STREAM_ERROR;
++        if (hstrm) {
++            r = inflateReset2(hstrm, (int)x[1]);
++            gstrm->total_in = hstrm->total_in;
++            gstrm->total_out = hstrm->total_out;
++            gstrm->adler = hstrm->adler;
++            zlib_release_handle(slot);
++        }
++        gstrm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +    case THUNK_Z_DEFLATE_INIT: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
 +        const char *ver = NULL;
 +        if (x[2]) {
 +            (void)thunk_guest_strnlen(cs, x[2], 0, false);
 +            ver = (const char *)g2h(cs, x[2]);
 +        }
-+        strm->zalloc = NULL;
-+        strm->zfree = NULL;
-+        strm->opaque = NULL;
-+        x[0] = (uint64_t)(int64_t)deflateInit_(strm, (int)x[1], ver, (int)x[3]);
-+        strm->msg = NULL;
++        z_stream *hstrm = g_new0(z_stream, 1);
++        int r = deflateInit_(hstrm, (int)x[1], ver, (int)x[3]);
++        if (r == Z_OK) {
++            uint64_t h = zlib_alloc_handle(hstrm, true);
++            if (!h) {
++                deflateEnd(hstrm);
++                g_free(hstrm);
++                r = Z_MEM_ERROR;
++            } else {
++                gstrm->state = (struct internal_state *)(uintptr_t)h;
++                gstrm->total_in = hstrm->total_in;
++                gstrm->total_out = hstrm->total_out;
++                gstrm->adler = hstrm->adler;
++            }
++        } else {
++            g_free(hstrm);
++        }
++        gstrm->zalloc = NULL;
++        gstrm->zfree = NULL;
++        gstrm->opaque = NULL;
++        gstrm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +    case THUNK_Z_DEFLATE_INIT2: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
 +        const char *ver = NULL;
 +        if (x[6]) {
 +            (void)thunk_guest_strnlen(cs, x[6], 0, false);
 +            ver = (const char *)g2h(cs, x[6]);
 +        }
-+        strm->zalloc = NULL;
-+        strm->zfree = NULL;
-+        strm->opaque = NULL;
-+        x[0] = (uint64_t)(int64_t)deflateInit2_(
-+            strm, (int)x[1], (int)x[2], (int)x[3], (int)x[4], (int)x[5],
++        z_stream *hstrm = g_new0(z_stream, 1);
++        int r = deflateInit2_(
++            hstrm, (int)x[1], (int)x[2], (int)x[3], (int)x[4], (int)x[5],
 +            ver, (int)x[7]);
-+        strm->msg = NULL;
++        if (r == Z_OK) {
++            uint64_t h = zlib_alloc_handle(hstrm, true);
++            if (!h) {
++                deflateEnd(hstrm);
++                g_free(hstrm);
++                r = Z_MEM_ERROR;
++            } else {
++                gstrm->state = (struct internal_state *)(uintptr_t)h;
++                gstrm->total_in = hstrm->total_in;
++                gstrm->total_out = hstrm->total_out;
++                gstrm->adler = hstrm->adler;
++            }
++        } else {
++            g_free(hstrm);
++        }
++        gstrm->zalloc = NULL;
++        gstrm->zfree = NULL;
++        gstrm->opaque = NULL;
++        gstrm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +    case THUNK_Z_DEFLATE: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        uint64_t gin = (uint64_t)(uintptr_t)strm->next_in;
-+        uint64_t gout = (uint64_t)(uintptr_t)strm->next_out;
-+        strm->next_in = (strm->avail_in == 0)
-+            ? (Bytef *)(gin ? g2h(cs, gin) : NULL)
-+            : (Bytef *)thunk_g2h_opt(cs, gin, (size_t)strm->avail_in, VERIFY_READ);
-+        strm->next_out = (strm->avail_out == 0)
-+            ? (Bytef *)(gout ? g2h(cs, gout) : NULL)
-+            : (Bytef *)thunk_g2h_opt(cs, gout, (size_t)strm->avail_out, VERIFY_WRITE);
-+        int r = deflate(strm, (int)x[1]);
-+        strm->next_in = (Bytef *)(uintptr_t)th2g(strm->next_in);
-+        strm->next_out = (Bytef *)(uintptr_t)th2g(strm->next_out);
-+        strm->msg = NULL;
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        int slot = -1;
++        z_stream *hstrm = zlib_acquire_handle((uint64_t)(uintptr_t)gstrm->state, &slot);
++        if (!hstrm) {
++            x[0] = (uint64_t)(int64_t)Z_STREAM_ERROR;
++            break;
++        }
++        uint64_t gin = (uint64_t)(uintptr_t)gstrm->next_in;
++        uint64_t gout = (uint64_t)(uintptr_t)gstrm->next_out;
++        uInt in_before = gstrm->avail_in;
++        uInt out_before = gstrm->avail_out;
++        hstrm->avail_in = in_before;
++        hstrm->avail_out = out_before;
++        hstrm->next_in = (in_before == 0) ? NULL
++            : (Bytef *)thunk_g2h_checked(cs, gin, (size_t)in_before, VERIFY_READ);
++        hstrm->next_out = (out_before == 0) ? NULL
++            : (Bytef *)thunk_g2h_checked(cs, gout, (size_t)out_before, VERIFY_WRITE);
++        int r = deflate(hstrm, (int)x[1]);
++        uInt in_used = in_before - hstrm->avail_in;
++        uInt out_used = out_before - hstrm->avail_out;
++        if (in_used) gstrm->next_in = (Bytef *)(uintptr_t)(gin + in_used);
++        if (out_used) gstrm->next_out = (Bytef *)(uintptr_t)(gout + out_used);
++        gstrm->avail_in = hstrm->avail_in;
++        gstrm->total_in = hstrm->total_in;
++        gstrm->avail_out = hstrm->avail_out;
++        gstrm->total_out = hstrm->total_out;
++        gstrm->data_type = hstrm->data_type;
++        gstrm->adler = hstrm->adler;
++        gstrm->msg = NULL;
++        zlib_release_handle(slot);
 +        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +    case THUNK_Z_DEFLATE_END: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        x[0] = (uint64_t)(int64_t)deflateEnd(strm);
-+        strm->msg = NULL;
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        z_stream *hstrm = zlib_take_handle((uint64_t)(uintptr_t)gstrm->state);
++        int r = Z_STREAM_ERROR;
++        if (hstrm) {
++            r = deflateEnd(hstrm);
++            g_free(hstrm);
++        }
++        gstrm->state = NULL;
++        gstrm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +    case THUNK_Z_DEFLATE_RESET: {
-+        z_streamp strm = (z_streamp)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        x[0] = (uint64_t)(int64_t)deflateReset(strm);
-+        strm->msg = NULL;
++        z_streamp gstrm = (z_streamp)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        int slot = -1;
++        z_stream *hstrm = zlib_acquire_handle((uint64_t)(uintptr_t)gstrm->state, &slot);
++        int r = Z_STREAM_ERROR;
++        if (hstrm) {
++            r = deflateReset(hstrm);
++            gstrm->total_in = hstrm->total_in;
++            gstrm->total_out = hstrm->total_out;
++            gstrm->adler = hstrm->adler;
++            zlib_release_handle(slot);
++        }
++        gstrm->msg = NULL;
++        x[0] = (uint64_t)(int64_t)r;
 +        break;
 +    }
 +
@@ -1061,56 +1569,85 @@
 +                in, in_size, out, out_pos, out_size);
 +        }
 +        break;
-+    case THUNK_L_STREAM_DECODER: {
-+        lzma_stream *strm = (lzma_stream *)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        x[0] = (strm->allocator != NULL)
-+             ? LZMA_OPTIONS_ERROR
-+             : (uint64_t)lzma_stream_decoder(strm, (uint64_t)x[1], (uint32_t)x[2]);
-+        break;
-+    }
-+    case THUNK_L_AUTO_DECODER: {
-+        lzma_stream *strm = (lzma_stream *)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        x[0] = (strm->allocator != NULL)
-+             ? LZMA_OPTIONS_ERROR
-+             : (uint64_t)lzma_auto_decoder(strm, (uint64_t)x[1], (uint32_t)x[2]);
-+        break;
-+    }
++    case THUNK_L_STREAM_DECODER:
++    case THUNK_L_AUTO_DECODER:
 +    case THUNK_L_ALONE_DECODER: {
-+        lzma_stream *strm = (lzma_stream *)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        x[0] = (strm->allocator != NULL)
-+             ? LZMA_OPTIONS_ERROR
-+             : (uint64_t)lzma_alone_decoder(strm, (uint64_t)x[1]);
-+        break;
-+    }
-+    case THUNK_L_CODE: {
-+        lzma_stream *strm = (lzma_stream *)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        if (strm->allocator != NULL) {
++        lzma_stream *gstrm = (lzma_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        if (gstrm->allocator != NULL) {
 +            x[0] = LZMA_OPTIONS_ERROR;
 +            break;
 +        }
-+        uint64_t gin = (uint64_t)(uintptr_t)strm->next_in;
-+        uint64_t gout = (uint64_t)(uintptr_t)strm->next_out;
-+        strm->next_in = (strm->avail_in == 0)
-+            ? (const uint8_t *)(gin ? g2h(cs, gin) : NULL)
-+            : (const uint8_t *)thunk_g2h_opt(cs, gin, strm->avail_in, VERIFY_READ);
-+        strm->next_out = (strm->avail_out == 0)
-+            ? (uint8_t *)(gout ? g2h(cs, gout) : NULL)
-+            : (uint8_t *)thunk_g2h_opt(cs, gout, strm->avail_out, VERIFY_WRITE);
-+        lzma_ret r = lzma_code(strm, (lzma_action)x[1]);
-+        strm->next_in = (const uint8_t *)(uintptr_t)th2g(strm->next_in);
-+        strm->next_out = (uint8_t *)(uintptr_t)th2g(strm->next_out);
++        lzma_stream *hstrm = g_new0(lzma_stream, 1);
++        *hstrm = (lzma_stream)LZMA_STREAM_INIT;
++        lzma_ret r = (id == THUNK_L_STREAM_DECODER)
++            ? lzma_stream_decoder(hstrm, (uint64_t)x[1], (uint32_t)x[2])
++            : (id == THUNK_L_AUTO_DECODER)
++                ? lzma_auto_decoder(hstrm, (uint64_t)x[1], (uint32_t)x[2])
++                : lzma_alone_decoder(hstrm, (uint64_t)x[1]);
++        if (r == LZMA_OK) {
++            uint64_t h = lzma_alloc_handle(hstrm);
++            if (!h) {
++                lzma_end(hstrm);
++                g_free(hstrm);
++                r = LZMA_MEM_ERROR;
++            } else {
++                gstrm->internal = (lzma_internal *)(uintptr_t)h;
++                gstrm->total_in = hstrm->total_in;
++                gstrm->total_out = hstrm->total_out;
++            }
++        } else {
++            g_free(hstrm);
++        }
++        x[0] = (uint64_t)r;
++        break;
++    }
++    case THUNK_L_CODE: {
++        lzma_stream *gstrm = (lzma_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        if (gstrm->allocator != NULL) {
++            x[0] = LZMA_OPTIONS_ERROR;
++            break;
++        }
++        int slot = -1;
++        lzma_stream *hstrm = lzma_acquire_handle((uint64_t)(uintptr_t)gstrm->internal, &slot);
++        if (!hstrm) {
++            x[0] = LZMA_PROG_ERROR;
++            break;
++        }
++        uint64_t gin = (uint64_t)(uintptr_t)gstrm->next_in;
++        uint64_t gout = (uint64_t)(uintptr_t)gstrm->next_out;
++        size_t in_before = gstrm->avail_in;
++        size_t out_before = gstrm->avail_out;
++        hstrm->avail_in = in_before;
++        hstrm->avail_out = out_before;
++        hstrm->next_in = (in_before == 0) ? NULL
++            : (const uint8_t *)thunk_g2h_checked(cs, gin, in_before, VERIFY_READ);
++        hstrm->next_out = (out_before == 0) ? NULL
++            : (uint8_t *)thunk_g2h_checked(cs, gout, out_before, VERIFY_WRITE);
++        lzma_ret r = lzma_code(hstrm, (lzma_action)x[1]);
++        size_t in_used = in_before - hstrm->avail_in;
++        size_t out_used = out_before - hstrm->avail_out;
++        if (in_used) gstrm->next_in = (const uint8_t *)(uintptr_t)(gin + in_used);
++        if (out_used) gstrm->next_out = (uint8_t *)(uintptr_t)(gout + out_used);
++        gstrm->avail_in = hstrm->avail_in;
++        gstrm->total_in = hstrm->total_in;
++        gstrm->avail_out = hstrm->avail_out;
++        gstrm->total_out = hstrm->total_out;
++        lzma_release_handle(slot);
 +        x[0] = (uint64_t)r;
 +        break;
 +    }
 +    case THUNK_L_END: {
-+        lzma_stream *strm = (lzma_stream *)thunk_g2h_checked(
-+            cs, x[0], sizeof(*strm), VERIFY_READ | VERIFY_WRITE);
-+        if (strm->allocator == NULL) {
-+            lzma_end(strm);
++        lzma_stream *gstrm = (lzma_stream *)thunk_g2h_checked(
++            cs, x[0], sizeof(*gstrm), VERIFY_READ | VERIFY_WRITE);
++        if (gstrm->allocator == NULL) {
++            lzma_stream *hstrm = lzma_take_handle((uint64_t)(uintptr_t)gstrm->internal);
++            if (hstrm) {
++                lzma_end(hstrm);
++                g_free(hstrm);
++            }
++            gstrm->internal = NULL;
 +        }
 +        break;
 +    }
@@ -1133,15 +1670,16 @@
 +        break;
 +    }
 +    case THUNK_ZS_CREATE_DCTX:
-+        x[0] = zstd_alloc_handle(ZSTD_createDCtx());
++        x[0] = zstd_alloc_handle(ZSTD_createDCtx(), false);
 +        break;
 +    case THUNK_ZS_FREE_DCTX: {
-+        ZSTD_DCtx *ctx = zstd_take_handle(x[0]);
++        ZSTD_DCtx *ctx = (ZSTD_DCtx *)zstd_take_handle(x[0]);
 +        x[0] = ctx ? (uint64_t)ZSTD_freeDCtx(ctx) : 0;
 +        break;
 +    }
 +    case THUNK_ZS_DECOMPRESS_DCTX: {
-+        ZSTD_DCtx *ctx = zstd_lookup_handle(x[0]);
++        int slot = -1;
++        ZSTD_DCtx *ctx = (ZSTD_DCtx *)zstd_acquire_handle(x[0], &slot);
 +        if (!ctx) {
 +            x[0] = (uint64_t)(-(int64_t)1);
 +            break;
@@ -1151,23 +1689,31 @@
 +        const void *src = (x[4] == 0) ? NULL
 +            : thunk_g2h_checked(cs, x[3], (size_t)x[4], VERIFY_READ);
 +        x[0] = (uint64_t)ZSTD_decompressDCtx(ctx, dst, (size_t)x[2], src, (size_t)x[4]);
++        zstd_release_handle(slot);
 +        break;
 +    }
 +    case THUNK_ZS_CREATE_DSTREAM:
-+        x[0] = zstd_alloc_handle(ZSTD_createDStream());
++        x[0] = zstd_alloc_handle(ZSTD_createDStream(), true);
 +        break;
 +    case THUNK_ZS_FREE_DSTREAM: {
-+        ZSTD_DStream *zds = zstd_take_handle(x[0]);
++        ZSTD_DStream *zds = (ZSTD_DStream *)zstd_take_handle(x[0]);
 +        x[0] = zds ? (uint64_t)ZSTD_freeDStream(zds) : 0;
 +        break;
 +    }
 +    case THUNK_ZS_INIT_DSTREAM: {
-+        ZSTD_DStream *zds = zstd_lookup_handle(x[0]);
-+        x[0] = zds ? (uint64_t)ZSTD_initDStream(zds) : (uint64_t)(-(int64_t)1);
++        int slot = -1;
++        ZSTD_DStream *zds = (ZSTD_DStream *)zstd_acquire_handle(x[0], &slot);
++        if (!zds) {
++            x[0] = (uint64_t)(-(int64_t)1);
++            break;
++        }
++        x[0] = (uint64_t)ZSTD_initDStream(zds);
++        zstd_release_handle(slot);
 +        break;
 +    }
 +    case THUNK_ZS_DECOMPRESS_STREAM: {
-+        ZSTD_DStream *zds = zstd_lookup_handle(x[0]);
++        int slot = -1;
++        ZSTD_DStream *zds = (ZSTD_DStream *)zstd_acquire_handle(x[0], &slot);
 +        if (!zds) {
 +            x[0] = (uint64_t)(-(int64_t)1);
 +            break;
@@ -1176,6 +1722,11 @@
 +            cs, x[1], sizeof(*gout), VERIFY_READ | VERIFY_WRITE);
 +        ZSTD_inBuffer *gin = (ZSTD_inBuffer *)thunk_g2h_checked(
 +            cs, x[2], sizeof(*gin), VERIFY_READ | VERIFY_WRITE);
++        if (gout->pos > gout->size || gin->pos > gin->size) {
++            zstd_release_handle(slot);
++            x[0] = (uint64_t)(-(int64_t)1);
++            break;
++        }
 +        void *dst = (gout->size == 0) ? NULL
 +            : thunk_g2h_checked(cs, (uint64_t)(uintptr_t)gout->dst,
 +                                gout->size, VERIFY_WRITE);
@@ -1187,13 +1738,19 @@
 +        size_t r = ZSTD_decompressStream(zds, &hout, &hin);
 +        gout->pos = hout.pos;
 +        gin->pos = hin.pos;
++        zstd_release_handle(slot);
 +        x[0] = (uint64_t)r;
 +        break;
 +    }
 +    case THUNK_ZS_DCTX_RESET: {
-+        ZSTD_DCtx *ctx = zstd_lookup_handle(x[0]);
-+        x[0] = ctx ? (uint64_t)ZSTD_DCtx_reset(ctx, (ZSTD_ResetDirective)x[1])
-+                   : (uint64_t)(-(int64_t)1);
++        int slot = -1;
++        ZSTD_DCtx *ctx = (ZSTD_DCtx *)zstd_acquire_handle(x[0], &slot);
++        if (!ctx) {
++            x[0] = (uint64_t)(-(int64_t)1);
++            break;
++        }
++        x[0] = (uint64_t)ZSTD_DCtx_reset(ctx, (ZSTD_ResetDirective)x[1]);
++        zstd_release_handle(slot);
 +        break;
 +    }
 +    default:
