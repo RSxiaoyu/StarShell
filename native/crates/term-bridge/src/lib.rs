@@ -476,6 +476,7 @@ pub fn create_tab() -> Result<u32> {
         vt,
         driver: Some(driver),
         dead: false,
+        prev_cr: false,
     });
     state.active_tab = state.tabs.len() - 1;
     let _ = finish_mutation(state, true);
@@ -1041,6 +1042,7 @@ fn initial_state(width: u32, height: u32, renderer: Option<VkRenderer>) -> Resul
             vt,
             driver,
             dead: false,
+            prev_cr: false,
         });
     }
 

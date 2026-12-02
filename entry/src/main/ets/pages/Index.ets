@@ -136,7 +136,13 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.stopPanFling();
     this.imeClient?.hideKeyboard();
+    try {
+      termBridge.setWindowActive(false);
+    } catch (_err) {
+      // Focus tracking is best effort.
+    }
   }
 
   onBackPress(): boolean {
@@ -304,14 +310,6 @@ struct Index {
       } else {
         this.termWrite(ch);
       }
-    }
-  }
-
-  private sendSignal(sig: number): void {
-    try {
-      termBridge.sendSignal(sig);
-    } catch (err) {
-      this.reportError('发送信号', err as BusinessError);
     }
   }
 
@@ -527,20 +525,19 @@ struct Index {
   }
 
   private sendKey(seq: string): void {
-    if (this.ctrlActive && seq.length === 1) {
-      const code = seq.toUpperCase().charCodeAt(0);
+    let out = seq;
+    if (this.ctrlActive && out.length === 1) {
+      const code = out.toUpperCase().charCodeAt(0);
       if (code >= 64 && code <= 95) {
         this.ctrlActive = false;
-        this.termWrite(String.fromCharCode(code - 64));
-        return;
+        out = String.fromCharCode(code - 64);
       }
     }
     if (this.altActive) {
       this.altActive = false;
-      this.termWrite('\x1b' + seq);
-      return;
+      out = '\x1b' + out;
     }
-    this.termWrite(seq);
+    this.termWrite(out);
   }
 
   private gesturePx(event: GestureEvent): number[] {
@@ -739,7 +736,7 @@ struct Index {
       case 'f12': dispatchKey(KeyCode.KEYCODE_F12); break;
       case 'ins': dispatchKey(KeyCode.KEYCODE_INSERT); break;
       case 'del': dispatchKey(KeyCode.KEYCODE_FORWARD_DEL); break;
-      case 'backspace': this.termWrite('\x7f'); break;
+      case 'backspace': this.sendKey('\x7f'); break;
       case 'backslash': this.sendKey('\\'); break;
       case 'keyboard': this.toggleKeyboard(); break;
       case 'settings': this.showSettings = true; break;

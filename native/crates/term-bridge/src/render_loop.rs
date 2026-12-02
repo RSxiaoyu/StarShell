@@ -153,6 +153,7 @@ pub struct TabSession {
     pub vt: VtTerminal,
     pub driver: Option<Box<dyn SessionDriver>>,
     pub dead: bool,
+    pub prev_cr: bool,
 }
 
 pub struct AppState {
@@ -270,7 +271,6 @@ impl AppState {
             let mut exited = false;
             if let Some(driver) = tab.driver.as_mut() {
                 let vt = &mut tab.vt;
-                let mut prev_cr = false;
                 let mut total_read = 0usize;
                 loop {
                     if total_read >= MAX_PUMP_BYTES_PER_TAB {
@@ -287,7 +287,7 @@ impl AppState {
                             let mut need_norm = false;
                             while let Some(rel) = chunk[pos..].iter().position(|&b| b == b'\n') {
                                 let nl = pos + rel;
-                                let preceded_by_cr = if nl > 0 { chunk[nl - 1] == b'\r' } else { prev_cr };
+                                let preceded_by_cr = if nl > 0 { chunk[nl - 1] == b'\r' } else { tab.prev_cr };
                                 if !preceded_by_cr {
                                     need_norm = true;
                                     break;
@@ -296,13 +296,13 @@ impl AppState {
                             }
                             if !need_norm {
                                 vt.write_bytes(chunk);
-                                prev_cr = chunk[n - 1] == b'\r';
+                                tab.prev_cr = chunk[n - 1] == b'\r';
                             } else {
                                 normalized.clear();
                                 let mut cur = 0usize;
                                 while let Some(rel) = chunk[cur..].iter().position(|&b| b == b'\n') {
                                     let nl = cur + rel;
-                                    let preceded_by_cr = if nl > 0 { chunk[nl - 1] == b'\r' } else { prev_cr };
+                                    let preceded_by_cr = if nl > 0 { chunk[nl - 1] == b'\r' } else { tab.prev_cr };
                                     normalized.extend_from_slice(&chunk[cur..nl]);
                                     if !preceded_by_cr {
                                         normalized.push(b'\r');
@@ -313,7 +313,7 @@ impl AppState {
                                 if cur < n {
                                     normalized.extend_from_slice(&chunk[cur..n]);
                                 }
-                                prev_cr = chunk[n - 1] == b'\r';
+                                tab.prev_cr = chunk[n - 1] == b'\r';
                                 vt.write_bytes(&normalized);
                             }
                         }
