@@ -10,11 +10,19 @@ FOLLOW=0
 while [ $# -gt 0 ]; do
     case "$1" in
         -u|--unit)
-            UNIT="${2:-}"; shift 2 ;;
+            [ $# -ge 2 ] || { echo "journalctl: option '$1' requires an argument" >&2; exit 1; }
+            UNIT="$2"; shift 2 ;;
+        --unit=*)
+            UNIT="${1#--unit=}"; shift ;;
         -u*)
             UNIT="${1#-u}"; shift ;;
         -n|--lines)
-            LINES="${2:-50}"; shift 2 ;;
+            [ $# -ge 2 ] || { echo "journalctl: option '$1' requires an argument" >&2; exit 1; }
+            LINES="$2"; shift 2 ;;
+        --lines=*)
+            LINES="${1#--lines=}"; shift ;;
+        -n*)
+            LINES="${1#-n}"; shift ;;
         -f|--follow)
             FOLLOW=1; shift ;;
         --no-pager|-e|-x|-l)
@@ -24,8 +32,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+case "$LINES" in
+    ""|*[!0-9]*) LINES="50" ;;
+esac
+
 if [ -n "$UNIT" ]; then
     UNIT="${UNIT%.service}"
+    case "$UNIT" in
+        ""|*..*|*/*) echo "journalctl: invalid unit '$UNIT'" >&2; exit 1 ;;
+    esac
+    bad=$(printf '%s' "$UNIT" | tr -d 'A-Za-z0-9@._:-')
+    [ -z "$bad" ] || { echo "journalctl: invalid unit '$UNIT'" >&2; exit 1; }
     LOGF="$LOG_DIR/$UNIT.log"
     if [ ! -f "$LOGF" ]; then
         echo "-- No entries for $UNIT.service --"
@@ -38,5 +55,9 @@ if [ -n "$UNIT" ]; then
     fi
 else
     ls "$LOG_DIR"/*.log >/dev/null 2>&1 || { echo "-- No journal entries --"; exit 0; }
-    exec tail -n "$LINES" "$LOG_DIR"/*.log
+    if [ "$FOLLOW" -eq 1 ]; then
+        exec tail -n "$LINES" -f "$LOG_DIR"/*.log
+    else
+        exec tail -n "$LINES" "$LOG_DIR"/*.log
+    fi
 fi

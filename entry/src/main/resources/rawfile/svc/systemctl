@@ -14,6 +14,90 @@ strip_unit() {
     esac
 }
 
+validate_unit() {
+    case "$1" in
+        ""|*..*|*/*) return 1 ;;
+    esac
+    bad=$(printf '%s' "$1" | tr -d 'A-Za-z0-9@._:-')
+    [ -z "$bad" ]
+}
+
+proc_starttime() {
+    pid="$1"
+    [ -n "$pid" ] && [ -r "/proc/$pid/stat" ] || return 1
+    sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}'
+}
+
+is_pid_alive() {
+    pid="$1"
+    expected_st="${2:-}"
+    case "$pid" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -n "$expected_st" ]; then
+        cur_st=$(proc_starttime "$pid" || true)
+        [ -n "$cur_st" ] && [ "$cur_st" = "$expected_st" ] || return 1
+    fi
+    return 0
+}
+
+read_pid() {
+    pf="$RUN_DIR/$1.pid"
+    [ -f "$pf" ] || return 1
+    cat "$pf" 2>/dev/null
+}
+
+read_starttime() {
+    sf="$RUN_DIR/$1.starttime"
+    [ -f "$sf" ] || return 0
+    cat "$sf" 2>/dev/null || true
+}
+
+strip_exec_prefixes() {
+    val="$1"
+    while :; do
+        case "$val" in
+            [-@+!:]*) val="${val#?}" ;;
+            *) break ;;
+        esac
+    done
+    printf '%s\n' "$val"
+}
+
+export_env_line() {
+    raw="$1"
+    case "$raw" in
+        \#*|\;*|"") return 0 ;;
+    esac
+    case "$raw" in
+        *=*)
+            key="${raw%%=*}"
+            val="${raw#*=}"
+            case "$key" in
+                [A-Za-z_]* )
+                    badk=$(printf '%s' "$key" | tr -d 'A-Za-z0-9_')
+                    [ -z "$badk" ] || return 0
+                    ;;
+                *) return 0 ;;
+            esac
+            case "$val" in
+                \"*\") val="${val#\"}"; val="${val%\"}" ;;
+                \'*\') val="${val#\'}"; val="${val%\'}" ;;
+            esac
+            export "$key=$val" 2>/dev/null || true
+            ;;
+    esac
+}
+
+load_env_file() {
+    ef="$1"
+    [ -f "$ef" ] || return 0
+    while IFS= read -r eline || [ -n "$eline" ]; do
+        export_env_line "$eline"
+    done < "$ef"
+}
+
 find_unit_file() {
     u="$1"
     for dir in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
@@ -25,124 +109,158 @@ find_unit_file() {
     return 1
 }
 
-is_pid_alive() {
-    pid="$1"
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
-}
-
-read_pid() {
-    pf="$RUN_DIR/$1.pid"
-    [ -f "$pf" ] || return 1
-    cat "$pf" 2>/dev/null
-}
-
 start_unit() {
     u=$(strip_unit "$1")
+    validate_unit "$u" || {
+        echo "Invalid unit name: '$1'" >&2
+        return 1
+    }
     uf=$(find_unit_file "$u") || {
         echo "Failed to start $u.service: Unit $u.service not found." >&2
         return 5
     }
-    if old_pid=$(read_pid "$u") && is_pid_alive "$old_pid"; then
+    old_st=$(read_starttime "$u")
+    if old_pid=$(read_pid "$u") && is_pid_alive "$old_pid" "$old_st"; then
         return 0
     fi
-    rm -f "$RUN_DIR/$u.stop"
+    if mon_pid=$(cat "$RUN_DIR/$u.mon.pid" 2>/dev/null) && is_pid_alive "$mon_pid"; then
+        return 0
+    fi
+    rm -f "$RUN_DIR/$u.stop" "$RUN_DIR/$u.env" "$RUN_DIR/$u.pre" "$RUN_DIR/$u.starttime"
 
     exec_start=""
-    exec_pre=""
     workdir="/"
     restart_mode="no"
-    env_file=""
     pid_file=""
-    env_vars=""
+    : > "$RUN_DIR/$u.env"
+    : > "$RUN_DIR/$u.pre"
 
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
             \#*|\;*|"") continue ;;
             ExecStart=*) exec_start="${line#ExecStart=}" ;;
-            ExecStartPre=*) exec_pre="${line#ExecStartPre=}" ;;
+            ExecStartPre=*) printf '%s\n' "${line#ExecStartPre=}" >> "$RUN_DIR/$u.pre" ;;
             WorkingDirectory=*) workdir="${line#WorkingDirectory=}" ;;
             Restart=*) restart_mode="${line#Restart=}" ;;
             PIDFile=*) pid_file="${line#PIDFile=}" ;;
-            EnvironmentFile=*) env_file="${line#EnvironmentFile=}" ;;
+            EnvironmentFile=*)
+                ef="${line#EnvironmentFile=}"
+                ef="${ef#-}"
+                printf 'FILE:%s\n' "$ef" >> "$RUN_DIR/$u.env"
+                ;;
             Environment=*)
                 kv="${line#Environment=}"
                 kv="${kv#\"}"
                 kv="${kv%\"}"
-                env_vars="$env_vars $kv"
+                printf 'VAR:%s\n' "$kv" >> "$RUN_DIR/$u.env"
                 ;;
         esac
     done < "$uf"
 
     [ -n "$exec_start" ] || {
         echo "Unit $u.service has no ExecStart=." >&2
+        rm -f "$RUN_DIR/$u.env" "$RUN_DIR/$u.pre"
         return 1
     }
-    case "$exec_start" in
-        -*) exec_start="${exec_start#-}" ;;
-        @*) exec_start="${exec_start#@}" ;;
-    esac
+    exec_start=$(strip_exec_prefixes "$exec_start")
 
     logf="$LOG_DIR/$u.log"
     (
         cd "$workdir" 2>/dev/null || cd /
-        if [ -n "$env_file" ]; then
-            ef="${env_file#-}"
-            if [ -f "$ef" ]; then
-                set -a
-                # shellcheck disable=SC1090
-                . "$ef" 2>/dev/null || true
-                set +a
-            fi
+        if [ -f "$RUN_DIR/$u.env" ]; then
+            while IFS= read -r erow || [ -n "$erow" ]; do
+                case "$erow" in
+                    FILE:*) load_env_file "${erow#FILE:}" ;;
+                    VAR:*)  export_env_line "${erow#VAR:}" ;;
+                esac
+            done < "$RUN_DIR/$u.env"
         fi
-        for kv in $env_vars; do
-            export "$kv" 2>/dev/null || true
-        done
-        if [ -n "$exec_pre" ]; then
-            ep="${exec_pre#-}"
-            sh -c "$ep" >>"$logf" 2>&1 || true
+        if [ -f "$RUN_DIR/$u.pre" ]; then
+            while IFS= read -r ep_raw || [ -n "$ep_raw" ]; do
+                [ -n "$ep_raw" ] || continue
+                ignore_fail=0
+                case "$ep_raw" in
+                    -*) ignore_fail=1 ;;
+                esac
+                ep=$(strip_exec_prefixes "$ep_raw")
+                if ! sh -c "$ep" >>"$logf" 2>&1; then
+                    [ "$ignore_fail" -eq 1 ] || exit 1
+                fi
+            done < "$RUN_DIR/$u.pre"
         fi
         while :; do
-            sh -c "$exec_start" >>"$logf" 2>&1 &
+            if command -v setsid >/dev/null 2>&1; then
+                setsid sh -c "exec $exec_start" >>"$logf" 2>&1 &
+            else
+                sh -c "exec $exec_start" >>"$logf" 2>&1 &
+            fi
             child=$!
             echo "$child" > "$RUN_DIR/$u.pid"
-            wait "$child" 2>/dev/null || true
+            proc_starttime "$child" > "$RUN_DIR/$u.starttime" 2>/dev/null || true
+            rc=0
+            wait "$child" 2>/dev/null || rc=$?
             [ -f "$RUN_DIR/$u.stop" ] && break
             case "$restart_mode" in
-                always|on-failure|on-abnormal) sleep 2 ;;
+                always) sleep 2 ;;
+                on-failure|on-abnormal)
+                    [ "$rc" -ne 0 ] || break
+                    sleep 2
+                    ;;
                 *) break ;;
             esac
         done
-        rm -f "$RUN_DIR/$u.pid" "$RUN_DIR/$u.stop"
+        rm -f "$RUN_DIR/$u.pid" "$RUN_DIR/$u.mon.pid" "$RUN_DIR/$u.starttime" \
+              "$RUN_DIR/$u.env" "$RUN_DIR/$u.pre" "$RUN_DIR/$u.stop"
     ) </dev/null >/dev/null 2>&1 &
+    mon_pid=$!
+    echo "$mon_pid" > "$RUN_DIR/$u.mon.pid"
 
     sleep 0.2
     if [ -n "$pid_file" ] && [ -f "$pid_file" ]; then
-        cp "$pid_file" "$RUN_DIR/$u.pid" 2>/dev/null || true
+        pf_pid=$(cat "$pid_file" 2>/dev/null || true)
+        if is_pid_alive "$pf_pid"; then
+            echo "$pf_pid" > "$RUN_DIR/$u.pid"
+            proc_starttime "$pf_pid" > "$RUN_DIR/$u.starttime" 2>/dev/null || true
+        fi
     fi
     return 0
 }
 
 stop_unit() {
     u=$(strip_unit "$1")
+    validate_unit "$u" || {
+        echo "Invalid unit name: '$1'" >&2
+        return 1
+    }
     touch "$RUN_DIR/$u.stop"
-    if pid=$(read_pid "$u") && is_pid_alive "$pid"; then
+    if mon_pid=$(cat "$RUN_DIR/$u.mon.pid" 2>/dev/null) && is_pid_alive "$mon_pid"; then
+        kill -TERM "$mon_pid" 2>/dev/null || true
+    fi
+    st=$(read_starttime "$u")
+    if pid=$(read_pid "$u") && is_pid_alive "$pid" "$st"; then
         kill -TERM "$pid" 2>/dev/null || true
         i=0
-        while [ "$i" -lt 20 ] && is_pid_alive "$pid"; do
+        while [ "$i" -lt 20 ] && is_pid_alive "$pid" "$st"; do
             sleep 0.1
             i=$((i + 1))
         done
-        if is_pid_alive "$pid"; then
+        if is_pid_alive "$pid" "$st"; then
             kill -KILL "$pid" 2>/dev/null || true
         fi
     fi
-    rm -f "$RUN_DIR/$u.pid"
+    rm -f "$RUN_DIR/$u.pid" "$RUN_DIR/$u.mon.pid" "$RUN_DIR/$u.starttime" \
+          "$RUN_DIR/$u.env" "$RUN_DIR/$u.pre"
     return 0
 }
 
 status_unit() {
     u=$(strip_unit "$1")
-    if pid=$(read_pid "$u") && is_pid_alive "$pid"; then
+    validate_unit "$u" || {
+        echo "Invalid unit name: '$1'" >&2
+        return 1
+    }
+    st=$(read_starttime "$u")
+    if pid=$(read_pid "$u") && is_pid_alive "$pid" "$st"; then
         echo "* $u.service - StarShell managed service"
         echo "   Active: active (running) (PID: $pid)"
         return 0
@@ -156,9 +274,13 @@ list_units() {
     printf "%-32s %-10s %s\n" "UNIT" "ACTIVE" "PID"
     for pf in "$RUN_DIR"/*.pid; do
         [ -f "$pf" ] || continue
+        case "$pf" in
+            *.mon.pid) continue ;;
+        esac
         u=$(basename "$pf" .pid)
         pid=$(cat "$pf" 2>/dev/null || true)
-        if is_pid_alive "$pid"; then
+        st=$(read_starttime "$u")
+        if is_pid_alive "$pid" "$st"; then
             printf "%-32s %-10s %s\n" "$u.service" "active" "$pid"
         fi
     done
@@ -177,26 +299,30 @@ case "$cmd" in
     start)
         for u in "$@"; do start_unit "$u" || exit $?; done ;;
     stop)
-        for u in "$@"; do stop_unit "$u"; done ;;
+        for u in "$@"; do stop_unit "$u" || exit $?; done ;;
     restart|reload|try-restart)
-        for u in "$@"; do stop_unit "$u"; start_unit "$u" || exit $?; done ;;
+        for u in "$@"; do stop_unit "$u" || exit $?; start_unit "$u" || exit $?; done ;;
     status)
         for u in "$@"; do status_unit "$u" || exit $?; done ;;
     is-active)
         u=$(strip_unit "${1:-}")
-        if pid=$(read_pid "$u") && is_pid_alive "$pid"; then
+        validate_unit "$u" || { echo "inactive"; exit 1; }
+        st=$(read_starttime "$u")
+        if pid=$(read_pid "$u") && is_pid_alive "$pid" "$st"; then
             echo "active"; exit 0
         fi
         echo "inactive"; exit 3 ;;
     enable)
         for u in "$@"; do
             u=$(strip_unit "$u")
+            validate_unit "$u" || exit 1
             uf=$(find_unit_file "$u") || continue
             ln -sf "$uf" "$ENABLE_DIR/$u.service" 2>/dev/null || cp "$uf" "$ENABLE_DIR/$u.service"
         done ;;
     disable)
         for u in "$@"; do
             u=$(strip_unit "$u")
+            validate_unit "$u" || exit 1
             rm -f "$ENABLE_DIR/$u.service" "$ENABLE_DIR/$u.service.starshell_sym"
         done ;;
     list-units|"")

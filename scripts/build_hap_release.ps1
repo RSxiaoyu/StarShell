@@ -2,13 +2,17 @@
 # Debug builds keep both ABIs for the x86_64 emulator; a release package must not
 # carry the ~6 MB x86_64 libs, so the x86_64 staging directory is parked while
 # hvigor collects libs and restored afterwards.
-param()
+param(
+    [switch]$SkipNativeBuild
+)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 
-Write-Host "==> building arm64-v8a native libraries" -ForegroundColor Cyan
-& pwsh -NoProfile -File (Join-Path $PSScriptRoot "build_native.ps1") -Arch arm64-v8a
-if ($LASTEXITCODE -ne 0) { throw "native build failed" }
+if (-not $SkipNativeBuild) {
+    Write-Host "==> building arm64-v8a native libraries" -ForegroundColor Cyan
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot "build_native.ps1") -Arch arm64-v8a
+    if ($LASTEXITCODE -ne 0) { throw "native build failed" }
+}
 
 $libs = Join-Path $root "entry\libs"
 $x86 = Join-Path $libs "x86_64"
@@ -59,6 +63,7 @@ try {
     }
     Write-Host "==> clean + assemble release HAP" -ForegroundColor Cyan
     & devecocli build clean
+    if ($LASTEXITCODE -ne 0) { throw "devecocli build clean failed" }
     & devecocli build --build-mode release
     if ($LASTEXITCODE -ne 0) { throw "hvigor release build failed" }
 }

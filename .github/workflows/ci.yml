@@ -40,12 +40,14 @@ jobs:
         run: cargo test --locked -p term-vt -p term-text -p term-render-vk
 
   c-syntax:
-    name: C runtime static syntax check
+    name: C runtime static syntax & shellcheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install clang & aarch64 headers
-        run: sudo apt-get update && sudo apt-get install -y clang libc6-dev-arm64-cross
+      - name: Install clang, aarch64 headers & shellcheck
+        run: sudo apt-get update && sudo apt-get install -y clang libc6-dev-arm64-cross shellcheck
+      - name: shellcheck svc scripts
+        run: shellcheck -s sh entry/src/main/resources/rawfile/svc/*
       - name: clang -fsyntax-only -Wall -Wextra
         run: |
           for f in native/c-runtime/procmgr/*.c native/c-runtime/elfloader/*.c native/c-runtime/shim/*.c; do
@@ -80,11 +82,13 @@ jobs:
         run: pwsh -NoProfile -File scripts/build_native.ps1 -Arch arm64-v8a
       - name: Assemble HAP (placeholder)
         shell: pwsh
+        env:
+          OHOS_NDK_HOME: ${{ secrets.OHOS_NDK_HOME }}
         run: |
           # Requires the DevEco CLI (`devecocli`) on PATH plus signing secrets above.
-          # The wrapper builds arm64 native libs, parks x86_64 libs, runs a clean
-          # release build and restores the debug ABIs afterwards.
-          pwsh -NoProfile -File scripts/build_hap_release.ps1
+          # Native libs were already built above; pass -SkipNativeBuild to avoid
+          # rebuilding twice while still parking x86_64/tests/scripts for release.
+          pwsh -NoProfile -File scripts/build_hap_release.ps1 -SkipNativeBuild
           $module = 'entry/build/default/intermediates/package/default/module.json'
           $mode = (Get-Content $module -Raw | ConvertFrom-Json).app.buildMode
           if ($mode -ne 'release') { throw "expected buildMode=release, got $mode" }
