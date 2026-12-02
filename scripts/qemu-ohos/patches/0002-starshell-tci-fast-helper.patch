@@ -9,10 +9,11 @@
 +static inline bool tci_fast_call_ok(const ffi_cif *cif, uint8_t len)
 +{
 +    unsigned n = cif->nargs;
-+    if (len > 2 || n > 6 || cif->abi != FFI_DEFAULT_ABI) {
++    if (len > 2 || n > 8 || cif->abi != FFI_DEFAULT_ABI) {
 +        return false;
 +    }
-+    if (cif->rtype->type == FFI_TYPE_FLOAT ||
++    if (cif->rtype->size > 8 ||
++        cif->rtype->type == FFI_TYPE_FLOAT ||
 +        cif->rtype->type == FFI_TYPE_DOUBLE ||
 +        cif->rtype->type == FFI_TYPE_STRUCT) {
 +        return false;
@@ -28,6 +29,51 @@
 +    }
 +    return true;
 +}
++#endif
++
++#ifdef CONFIG_USER_ONLY
++static inline uint64_t tci_qemu_ld_fast(CPUArchState *env, uint64_t taddr,
++                                        MemOpIdx oi, const void *tb_ptr)
++{
++    MemOp mop = get_memop(oi);
++    if (likely((mop & (MO_BSWAP | MO_AMASK)) == 0 &&
++               guest_addr_valid_untagged(taddr))) {
++        const void *haddr = g2h_untagged(taddr);
++        switch (mop & MO_SSIZE) {
++        case MO_UB: return ldub_p(haddr);
++        case MO_SB: return ldsb_p(haddr);
++        case MO_UW: return lduw_le_p(haddr);
++        case MO_SW: return ldsw_le_p(haddr);
++        case MO_UL: return (uint32_t)ldl_le_p(haddr);
++        case MO_SL: return (int32_t)ldl_le_p(haddr);
++        case MO_UQ: return ldq_le_p(haddr);
++        default: break;
++        }
++    }
++    return tci_qemu_ld(env, taddr, oi, tb_ptr);
++}
++
++static inline void tci_qemu_st_fast(CPUArchState *env, uint64_t taddr,
++                                    uint64_t val, MemOpIdx oi,
++                                    const void *tb_ptr)
++{
++    MemOp mop = get_memop(oi);
++    if (likely((mop & (MO_BSWAP | MO_AMASK)) == 0 &&
++               guest_addr_valid_untagged(taddr))) {
++        void *haddr = g2h_untagged(taddr);
++        switch (mop & MO_SIZE) {
++        case MO_8:  stb_p(haddr, (uint8_t)val); return;
++        case MO_16: stw_le_p(haddr, (uint16_t)val); return;
++        case MO_32: stl_le_p(haddr, (uint32_t)val); return;
++        case MO_64: stq_le_p(haddr, val); return;
++        default: break;
++        }
++    }
++    tci_qemu_st(env, taddr, val, oi, tb_ptr);
++}
++#else
++#define tci_qemu_ld_fast tci_qemu_ld
++#define tci_qemu_st_fast tci_qemu_st
 +#endif
 +
  uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
@@ -67,120 +113,119 @@
 +    int32_t ofs;
 +    void *ptr;
 +
-+    static const void * const tci_dispatch[256] = {
-+        [0 ... 255] = &&L_default,
-+        [INDEX_op_call] = &&L_INDEX_op_call,
++    #define TCI_OFF(lbl) ((int32_t)((const char *)&&(lbl) - (const char *)&&L_base))
++    static const int32_t tci_dispatch[256] = {
++        [0 ... 255] = TCI_OFF(L_default),
++        [INDEX_op_call] = TCI_OFF(L_INDEX_op_call),
 +#if TCG_TARGET_REG_BITS == 64 && defined(__aarch64__)
 +#endif
-+        [INDEX_op_br] = &&L_INDEX_op_br,
++        [INDEX_op_br] = TCI_OFF(L_INDEX_op_br),
 +#if TCG_TARGET_REG_BITS == 32
-+        [INDEX_op_setcond2_i32] = &&L_INDEX_op_setcond2_i32,
++        [INDEX_op_setcond2_i32] = TCI_OFF(L_INDEX_op_setcond2_i32),
 +#elif TCG_TARGET_REG_BITS == 64
-+        [INDEX_op_setcond] = &&L_INDEX_op_setcond,
-+        [INDEX_op_movcond] = &&L_INDEX_op_movcond,
++        [INDEX_op_setcond] = TCI_OFF(L_INDEX_op_setcond),
++        [INDEX_op_movcond] = TCI_OFF(L_INDEX_op_movcond),
 +#endif
-+        [INDEX_op_mov] = &&L_INDEX_op_mov,
-+        [INDEX_op_tci_movi] = &&L_INDEX_op_tci_movi,
-+        [INDEX_op_tci_movl] = &&L_INDEX_op_tci_movl,
-+        [INDEX_op_tci_setcarry] = &&L_INDEX_op_tci_setcarry,
-+        [INDEX_op_ld8u] = &&L_INDEX_op_ld8u,
-+        [INDEX_op_ld8s] = &&L_INDEX_op_ld8s,
-+        [INDEX_op_ld16u] = &&L_INDEX_op_ld16u,
-+        [INDEX_op_ld16s] = &&L_INDEX_op_ld16s,
-+        [INDEX_op_ld] = &&L_INDEX_op_ld,
-+        [INDEX_op_st8] = &&L_INDEX_op_st8,
-+        [INDEX_op_st16] = &&L_INDEX_op_st16,
-+        [INDEX_op_st] = &&L_INDEX_op_st,
-+        [INDEX_op_add] = &&L_INDEX_op_add,
-+        [INDEX_op_sub] = &&L_INDEX_op_sub,
-+        [INDEX_op_mul] = &&L_INDEX_op_mul,
-+        [INDEX_op_and] = &&L_INDEX_op_and,
-+        [INDEX_op_or] = &&L_INDEX_op_or,
-+        [INDEX_op_xor] = &&L_INDEX_op_xor,
-+        [INDEX_op_andc] = &&L_INDEX_op_andc,
-+        [INDEX_op_orc] = &&L_INDEX_op_orc,
-+        [INDEX_op_eqv] = &&L_INDEX_op_eqv,
-+        [INDEX_op_nand] = &&L_INDEX_op_nand,
-+        [INDEX_op_nor] = &&L_INDEX_op_nor,
-+        [INDEX_op_neg] = &&L_INDEX_op_neg,
-+        [INDEX_op_not] = &&L_INDEX_op_not,
-+        [INDEX_op_ctpop] = &&L_INDEX_op_ctpop,
-+        [INDEX_op_addco] = &&L_INDEX_op_addco,
-+        [INDEX_op_addci] = &&L_INDEX_op_addci,
-+        [INDEX_op_addcio] = &&L_INDEX_op_addcio,
-+        [INDEX_op_subbo] = &&L_INDEX_op_subbo,
-+        [INDEX_op_subbi] = &&L_INDEX_op_subbi,
-+        [INDEX_op_subbio] = &&L_INDEX_op_subbio,
-+        [INDEX_op_muls2] = &&L_INDEX_op_muls2,
++        [INDEX_op_mov] = TCI_OFF(L_INDEX_op_mov),
++        [INDEX_op_tci_movi] = TCI_OFF(L_INDEX_op_tci_movi),
++        [INDEX_op_tci_movl] = TCI_OFF(L_INDEX_op_tci_movl),
++        [INDEX_op_tci_setcarry] = TCI_OFF(L_INDEX_op_tci_setcarry),
++        [INDEX_op_ld8u] = TCI_OFF(L_INDEX_op_ld8u),
++        [INDEX_op_ld8s] = TCI_OFF(L_INDEX_op_ld8s),
++        [INDEX_op_ld16u] = TCI_OFF(L_INDEX_op_ld16u),
++        [INDEX_op_ld16s] = TCI_OFF(L_INDEX_op_ld16s),
++        [INDEX_op_ld] = TCI_OFF(L_INDEX_op_ld),
++        [INDEX_op_st8] = TCI_OFF(L_INDEX_op_st8),
++        [INDEX_op_st16] = TCI_OFF(L_INDEX_op_st16),
++        [INDEX_op_st] = TCI_OFF(L_INDEX_op_st),
++        [INDEX_op_add] = TCI_OFF(L_INDEX_op_add),
++        [INDEX_op_sub] = TCI_OFF(L_INDEX_op_sub),
++        [INDEX_op_mul] = TCI_OFF(L_INDEX_op_mul),
++        [INDEX_op_and] = TCI_OFF(L_INDEX_op_and),
++        [INDEX_op_or] = TCI_OFF(L_INDEX_op_or),
++        [INDEX_op_xor] = TCI_OFF(L_INDEX_op_xor),
++        [INDEX_op_andc] = TCI_OFF(L_INDEX_op_andc),
++        [INDEX_op_orc] = TCI_OFF(L_INDEX_op_orc),
++        [INDEX_op_eqv] = TCI_OFF(L_INDEX_op_eqv),
++        [INDEX_op_nand] = TCI_OFF(L_INDEX_op_nand),
++        [INDEX_op_nor] = TCI_OFF(L_INDEX_op_nor),
++        [INDEX_op_neg] = TCI_OFF(L_INDEX_op_neg),
++        [INDEX_op_not] = TCI_OFF(L_INDEX_op_not),
++        [INDEX_op_ctpop] = TCI_OFF(L_INDEX_op_ctpop),
++        [INDEX_op_addco] = TCI_OFF(L_INDEX_op_addco),
++        [INDEX_op_addci] = TCI_OFF(L_INDEX_op_addci),
++        [INDEX_op_addcio] = TCI_OFF(L_INDEX_op_addcio),
++        [INDEX_op_subbo] = TCI_OFF(L_INDEX_op_subbo),
++        [INDEX_op_subbi] = TCI_OFF(L_INDEX_op_subbi),
++        [INDEX_op_subbio] = TCI_OFF(L_INDEX_op_subbio),
++        [INDEX_op_muls2] = TCI_OFF(L_INDEX_op_muls2),
 +#if TCG_TARGET_REG_BITS == 32
 +#else
 +#endif
-+        [INDEX_op_mulu2] = &&L_INDEX_op_mulu2,
++        [INDEX_op_mulu2] = TCI_OFF(L_INDEX_op_mulu2),
 +#if TCG_TARGET_REG_BITS == 32
 +#else
 +#endif
-+        [INDEX_op_tci_divs32] = &&L_INDEX_op_tci_divs32,
-+        [INDEX_op_tci_divu32] = &&L_INDEX_op_tci_divu32,
-+        [INDEX_op_tci_rems32] = &&L_INDEX_op_tci_rems32,
-+        [INDEX_op_tci_remu32] = &&L_INDEX_op_tci_remu32,
-+        [INDEX_op_tci_clz32] = &&L_INDEX_op_tci_clz32,
-+        [INDEX_op_tci_ctz32] = &&L_INDEX_op_tci_ctz32,
-+        [INDEX_op_tci_setcond32] = &&L_INDEX_op_tci_setcond32,
-+        [INDEX_op_tci_movcond32] = &&L_INDEX_op_tci_movcond32,
-+        [INDEX_op_shl] = &&L_INDEX_op_shl,
-+        [INDEX_op_shr] = &&L_INDEX_op_shr,
-+        [INDEX_op_sar] = &&L_INDEX_op_sar,
-+        [INDEX_op_tci_rotl32] = &&L_INDEX_op_tci_rotl32,
-+        [INDEX_op_tci_rotr32] = &&L_INDEX_op_tci_rotr32,
-+        [INDEX_op_deposit] = &&L_INDEX_op_deposit,
-+        [INDEX_op_extract] = &&L_INDEX_op_extract,
-+        [INDEX_op_sextract] = &&L_INDEX_op_sextract,
-+        [INDEX_op_brcond] = &&L_INDEX_op_brcond,
-+        [INDEX_op_bswap16] = &&L_INDEX_op_bswap16,
-+        [INDEX_op_bswap32] = &&L_INDEX_op_bswap32,
++        [INDEX_op_tci_divs32] = TCI_OFF(L_INDEX_op_tci_divs32),
++        [INDEX_op_tci_divu32] = TCI_OFF(L_INDEX_op_tci_divu32),
++        [INDEX_op_tci_rems32] = TCI_OFF(L_INDEX_op_tci_rems32),
++        [INDEX_op_tci_remu32] = TCI_OFF(L_INDEX_op_tci_remu32),
++        [INDEX_op_tci_clz32] = TCI_OFF(L_INDEX_op_tci_clz32),
++        [INDEX_op_tci_ctz32] = TCI_OFF(L_INDEX_op_tci_ctz32),
++        [INDEX_op_tci_setcond32] = TCI_OFF(L_INDEX_op_tci_setcond32),
++        [INDEX_op_tci_movcond32] = TCI_OFF(L_INDEX_op_tci_movcond32),
++        [INDEX_op_shl] = TCI_OFF(L_INDEX_op_shl),
++        [INDEX_op_shr] = TCI_OFF(L_INDEX_op_shr),
++        [INDEX_op_sar] = TCI_OFF(L_INDEX_op_sar),
++        [INDEX_op_tci_rotl32] = TCI_OFF(L_INDEX_op_tci_rotl32),
++        [INDEX_op_tci_rotr32] = TCI_OFF(L_INDEX_op_tci_rotr32),
++        [INDEX_op_deposit] = TCI_OFF(L_INDEX_op_deposit),
++        [INDEX_op_extract] = TCI_OFF(L_INDEX_op_extract),
++        [INDEX_op_sextract] = TCI_OFF(L_INDEX_op_sextract),
++        [INDEX_op_brcond] = TCI_OFF(L_INDEX_op_brcond),
++        [INDEX_op_bswap16] = TCI_OFF(L_INDEX_op_bswap16),
++        [INDEX_op_bswap32] = TCI_OFF(L_INDEX_op_bswap32),
 +#if TCG_TARGET_REG_BITS == 64
-+        [INDEX_op_ld32u] = &&L_INDEX_op_ld32u,
-+        [INDEX_op_ld32s] = &&L_INDEX_op_ld32s,
-+        [INDEX_op_st32] = &&L_INDEX_op_st32,
-+        [INDEX_op_divs] = &&L_INDEX_op_divs,
-+        [INDEX_op_divu] = &&L_INDEX_op_divu,
-+        [INDEX_op_rems] = &&L_INDEX_op_rems,
-+        [INDEX_op_remu] = &&L_INDEX_op_remu,
-+        [INDEX_op_clz] = &&L_INDEX_op_clz,
-+        [INDEX_op_ctz] = &&L_INDEX_op_ctz,
-+        [INDEX_op_rotl] = &&L_INDEX_op_rotl,
-+        [INDEX_op_rotr] = &&L_INDEX_op_rotr,
-+        [INDEX_op_ext_i32_i64] = &&L_INDEX_op_ext_i32_i64,
-+        [INDEX_op_extu_i32_i64] = &&L_INDEX_op_extu_i32_i64,
-+        [INDEX_op_bswap64] = &&L_INDEX_op_bswap64,
++        [INDEX_op_ld32u] = TCI_OFF(L_INDEX_op_ld32u),
++        [INDEX_op_ld32s] = TCI_OFF(L_INDEX_op_ld32s),
++        [INDEX_op_st32] = TCI_OFF(L_INDEX_op_st32),
++        [INDEX_op_divs] = TCI_OFF(L_INDEX_op_divs),
++        [INDEX_op_divu] = TCI_OFF(L_INDEX_op_divu),
++        [INDEX_op_rems] = TCI_OFF(L_INDEX_op_rems),
++        [INDEX_op_remu] = TCI_OFF(L_INDEX_op_remu),
++        [INDEX_op_clz] = TCI_OFF(L_INDEX_op_clz),
++        [INDEX_op_ctz] = TCI_OFF(L_INDEX_op_ctz),
++        [INDEX_op_rotl] = TCI_OFF(L_INDEX_op_rotl),
++        [INDEX_op_rotr] = TCI_OFF(L_INDEX_op_rotr),
++        [INDEX_op_ext_i32_i64] = TCI_OFF(L_INDEX_op_ext_i32_i64),
++        [INDEX_op_extu_i32_i64] = TCI_OFF(L_INDEX_op_extu_i32_i64),
++        [INDEX_op_bswap64] = TCI_OFF(L_INDEX_op_bswap64),
 +#endif /* TCG_TARGET_REG_BITS == 64 */
-+        [INDEX_op_exit_tb] = &&L_INDEX_op_exit_tb,
-+        [INDEX_op_goto_tb] = &&L_INDEX_op_goto_tb,
-+        [INDEX_op_goto_ptr] = &&L_INDEX_op_goto_ptr,
-+        [INDEX_op_qemu_ld] = &&L_INDEX_op_qemu_ld,
-+        [INDEX_op_qemu_st] = &&L_INDEX_op_qemu_st,
-+        [INDEX_op_qemu_ld2] = &&L_INDEX_op_qemu_ld2,
-+        [INDEX_op_qemu_st2] = &&L_INDEX_op_qemu_st2,
-+        [INDEX_op_mb] = &&L_INDEX_op_mb,
++        [INDEX_op_exit_tb] = TCI_OFF(L_INDEX_op_exit_tb),
++        [INDEX_op_goto_tb] = TCI_OFF(L_INDEX_op_goto_tb),
++        [INDEX_op_goto_ptr] = TCI_OFF(L_INDEX_op_goto_ptr),
++        [INDEX_op_qemu_ld] = TCI_OFF(L_INDEX_op_qemu_ld),
++        [INDEX_op_qemu_st] = TCI_OFF(L_INDEX_op_qemu_st),
++        [INDEX_op_qemu_ld2] = TCI_OFF(L_INDEX_op_qemu_ld2),
++        [INDEX_op_qemu_st2] = TCI_OFF(L_INDEX_op_qemu_st2),
++        [INDEX_op_mb] = TCI_OFF(L_INDEX_op_mb),
 +    };
++    #undef TCI_OFF
 +
 +#ifdef CONFIG_TCG_INTERPRETER
-+#define TCI_NEXT() do { \
-+        tci_tb_ptr = (uintptr_t)tb_ptr; \
-+        insn = *tb_ptr++; \
-+        opc = extract32(insn, 0, 8); \
-+        goto *tci_dispatch[opc]; \
-+    } while (0)
++#define TCI_SYNC_TB_PTR() do { tci_tb_ptr = (uintptr_t)tb_ptr; } while (0)
 +#else
++#define TCI_SYNC_TB_PTR() do {} while (0)
++#endif
 +#define TCI_NEXT() do { \
 +        insn = *tb_ptr++; \
 +        opc = extract32(insn, 0, 8); \
-+        goto *tci_dispatch[opc]; \
++        goto *(const void *)((const char *)&&L_base + tci_dispatch[opc]); \
 +    } while (0)
-+#endif
  
 -        switch (opc) {
 -        case INDEX_op_call:
++L_base:
 +    TCI_NEXT();
 +L_INDEX_op_call:
              {
@@ -225,6 +270,20 @@
 +                            stack[0], stack[1], stack[2], stack[3], stack[4],
 +                            stack[5]);
 +                        break;
++                    case 7:
++                        r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t,
++                                           uint64_t, uint64_t, uint64_t,
++                                           uint64_t))func)(
++                            stack[0], stack[1], stack[2], stack[3], stack[4],
++                            stack[5], stack[6]);
++                        break;
++                    case 8:
++                        r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t,
++                                           uint64_t, uint64_t, uint64_t,
++                                           uint64_t, uint64_t))func)(
++                            stack[0], stack[1], stack[2], stack[3], stack[4],
++                            stack[5], stack[6], stack[7]);
++                        break;
 +                    }
 +                    if (len == 1) {
 +                        regs[TCG_REG_R0] = (uint32_t)r;
@@ -233,6 +292,7 @@
 +                    }
 +                    TCI_NEXT();
 +                }
++                TCI_SYNC_TB_PTR();
 +#endif
                  for (i = s = 0; i < n; ++i) {
                      ffi_type *t = cif->arg_types[i];
@@ -519,24 +579,28 @@
  
 -        case INDEX_op_tci_divs32:
 +L_INDEX_op_tci_divs32:
++            TCI_SYNC_TB_PTR();
              tci_args_rrr(insn, &r0, &r1, &r2);
              regs[r0] = (int32_t)regs[r1] / (int32_t)regs[r2];
 -            break;
 -        case INDEX_op_tci_divu32:
 +            TCI_NEXT();
 +L_INDEX_op_tci_divu32:
++            TCI_SYNC_TB_PTR();
              tci_args_rrr(insn, &r0, &r1, &r2);
              regs[r0] = (uint32_t)regs[r1] / (uint32_t)regs[r2];
 -            break;
 -        case INDEX_op_tci_rems32:
 +            TCI_NEXT();
 +L_INDEX_op_tci_rems32:
++            TCI_SYNC_TB_PTR();
              tci_args_rrr(insn, &r0, &r1, &r2);
              regs[r0] = (int32_t)regs[r1] % (int32_t)regs[r2];
 -            break;
 -        case INDEX_op_tci_remu32:
 +            TCI_NEXT();
 +L_INDEX_op_tci_remu32:
++            TCI_SYNC_TB_PTR();
              tci_args_rrr(insn, &r0, &r1, &r2);
              regs[r0] = (uint32_t)regs[r1] % (uint32_t)regs[r2];
 -            break;
@@ -669,24 +733,28 @@
  
 -        case INDEX_op_divs:
 +L_INDEX_op_divs:
++            TCI_SYNC_TB_PTR();
              tci_args_rrr(insn, &r0, &r1, &r2);
              regs[r0] = (int64_t)regs[r1] / (int64_t)regs[r2];
 -            break;
 -        case INDEX_op_divu:
 +            TCI_NEXT();
 +L_INDEX_op_divu:
++            TCI_SYNC_TB_PTR();
              tci_args_rrr(insn, &r0, &r1, &r2);
              regs[r0] = (uint64_t)regs[r1] / (uint64_t)regs[r2];
 -            break;
 -        case INDEX_op_rems:
 +            TCI_NEXT();
 +L_INDEX_op_rems:
++            TCI_SYNC_TB_PTR();
              tci_args_rrr(insn, &r0, &r1, &r2);
              regs[r0] = (int64_t)regs[r1] % (int64_t)regs[r2];
 -            break;
 -        case INDEX_op_remu:
 +            TCI_NEXT();
 +L_INDEX_op_remu:
++            TCI_SYNC_TB_PTR();
              tci_args_rrr(insn, &r0, &r1, &r2);
              regs[r0] = (uint64_t)regs[r1] % (uint64_t)regs[r2];
 -            break;
@@ -765,22 +833,27 @@
  
 -        case INDEX_op_qemu_ld:
 +L_INDEX_op_qemu_ld:
++            TCI_SYNC_TB_PTR();
              tci_args_rrm(insn, &r0, &r1, &oi);
              taddr = regs[r1];
-             regs[r0] = tci_qemu_ld(env, taddr, oi, tb_ptr);
+-            regs[r0] = tci_qemu_ld(env, taddr, oi, tb_ptr);
 -            break;
++            regs[r0] = tci_qemu_ld_fast(env, taddr, oi, tb_ptr);
 +            TCI_NEXT();
  
 -        case INDEX_op_qemu_st:
 +L_INDEX_op_qemu_st:
++            TCI_SYNC_TB_PTR();
              tci_args_rrm(insn, &r0, &r1, &oi);
              taddr = regs[r1];
-             tci_qemu_st(env, taddr, regs[r0], oi, tb_ptr);
+-            tci_qemu_st(env, taddr, regs[r0], oi, tb_ptr);
 -            break;
++            tci_qemu_st_fast(env, taddr, regs[r0], oi, tb_ptr);
 +            TCI_NEXT();
  
 -        case INDEX_op_qemu_ld2:
 +L_INDEX_op_qemu_ld2:
++            TCI_SYNC_TB_PTR();
              tcg_debug_assert(TCG_TARGET_REG_BITS == 32);
              tci_args_rrrr(insn, &r0, &r1, &r2, &r3);
              taddr = regs[r2];
@@ -792,6 +865,7 @@
  
 -        case INDEX_op_qemu_st2:
 +L_INDEX_op_qemu_st2:
++            TCI_SYNC_TB_PTR();
              tcg_debug_assert(TCG_TARGET_REG_BITS == 32);
              tci_args_rrrr(insn, &r0, &r1, &r2, &r3);
              tmp64 = tci_uint64(regs[r1], regs[r0]);
@@ -814,6 +888,7 @@
 +L_default:
 +    g_assert_not_reached();
 +#undef TCI_NEXT
++#undef TCI_SYNC_TB_PTR
  }
  
  /*
