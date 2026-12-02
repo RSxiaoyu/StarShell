@@ -573,6 +573,18 @@ static uint32_t g_v_ruid, g_v_euid, g_v_suid, g_v_fsuid;
 static uint32_t g_v_rgid, g_v_egid, g_v_sgid, g_v_fsgid;
 static uint32_t g_v_groups[32];
 static int g_v_ngroups = 1;
+static int g_vuid_inited = 0;
+
+#define SG_MAX_BIND_MOUNTS 16
+struct sg_bind_mount {
+  char guest[256];
+  size_t guest_len;
+  char host[512];
+  size_t host_len;
+  int readonly;
+};
+static struct sg_bind_mount g_bind_mounts[SG_MAX_BIND_MOUNTS];
+static int g_bind_mount_count = -1;
 
 static size_t
 sg_strlen (const char *s)
@@ -762,6 +774,104 @@ sg_find_env (const char *key, size_t key_len)
   return NULL;
 }
 
+static const char *
+sg_parse_u32_colon (const char *s, uint32_t *out)
+{
+  if (!s || *s < '0' || *s > '9')
+    return NULL;
+  uint32_t v = 0;
+  while (*s >= '0' && *s <= '9')
+    {
+      v = v * 10u + (uint32_t)(*s - '0');
+      s++;
+    }
+  *out = v;
+  return (*s == ':') ? (s + 1) : s;
+}
+
+static size_t
+sg_fmt_u32 (char *buf, size_t cap, uint32_t v)
+{
+  char tmp[16];
+  int n = 0;
+  if (v == 0)
+    tmp[n++] = '0';
+  else
+    {
+      while (v > 0 && n < 16)
+        {
+          tmp[n++] = (char)('0' + (v % 10u));
+          v /= 10u;
+        }
+    }
+  size_t pos = 0;
+  while (n > 0 && pos < cap)
+    buf[pos++] = tmp[--n];
+  return pos;
+}
+
+static void
+sg_parse_bind_mounts (const char *spec)
+{
+  g_bind_mount_count = 0;
+  if (!spec || !*spec)
+    return;
+  const char *p = spec;
+  while (*p && g_bind_mount_count < SG_MAX_BIND_MOUNTS)
+    {
+      while (*p == ',' || *p == ' ')
+        p++;
+      if (!*p)
+        break;
+      const char *eq = p;
+      while (*eq && *eq != '=' && *eq != ',')
+        eq++;
+      if (*eq != '=')
+        {
+          while (*p && *p != ',')
+            p++;
+          continue;
+        }
+      size_t glen = (size_t)(eq - p);
+      const char *hstart = eq + 1;
+      const char *hend = hstart;
+      while (*hend && *hend != ',' && *hend != ':')
+        hend++;
+      size_t hlen = (size_t)(hend - hstart);
+      int ro = 0;
+      const char *next = hend;
+      if (*next == ':')
+        {
+          next++;
+          if (sg_strncmp (next, "ro", 2) == 0 &&
+              (next[2] == '\0' || next[2] == ','))
+            ro = 1;
+          while (*next && *next != ',')
+            next++;
+        }
+      if (glen > 0 && glen < sizeof (g_bind_mounts[0].guest) &&
+          hlen > 0 && hlen < sizeof (g_bind_mounts[0].host) &&
+          p[0] == '/' && hstart[0] == '/')
+        {
+          struct sg_bind_mount *m = &g_bind_mounts[g_bind_mount_count];
+          sg_memcpy (m->guest, p, glen);
+          m->guest[glen] = '\0';
+          while (glen > 1 && m->guest[glen - 1] == '/')
+            m->guest[--glen] = '\0';
+          m->guest_len = glen;
+
+          sg_memcpy (m->host, hstart, hlen);
+          m->host[hlen] = '\0';
+          while (hlen > 1 && m->host[hlen - 1] == '/')
+            m->host[--hlen] = '\0';
+          m->host_len = hlen;
+          m->readonly = ro;
+          g_bind_mount_count++;
+        }
+      p = next;
+    }
+}
+
 static void
 sg_refresh_env (void)
 {
@@ -801,6 +911,25 @@ sg_refresh_env (void)
       if (fr)
         g_fake_root = (fr[0] != '\0' && fr[0] != '0') ? 1 : 0;
     }
+  if (!g_vuid_inited)
+    {
+      g_vuid_inited = 1;
+      const char *vu = sg_find_env ("STARSHELL_VUID=", 15);
+      if (vu && *vu)
+        {
+          uint32_t r = 0, e = 0, s = 0, rg = 0, eg = 0, sgv = 0;
+          const char *p = sg_parse_u32_colon (vu, &r);
+          if (p) p = sg_parse_u32_colon (p, &e);
+          if (p) p = sg_parse_u32_colon (p, &s);
+          if (p) p = sg_parse_u32_colon (p, &rg);
+          if (p) p = sg_parse_u32_colon (p, &eg);
+          if (p) (void)sg_parse_u32_colon (p, &sgv);
+          g_v_ruid = r; g_v_euid = e; g_v_suid = s; g_v_fsuid = e;
+          g_v_rgid = rg; g_v_egid = eg; g_v_sgid = sgv; g_v_fsgid = eg;
+        }
+    }
+  if (g_bind_mount_count < 0)
+    sg_parse_bind_mounts (sg_find_env ("STARSHELL_BIND_MOUNTS=", 22));
 }
 
 static int
@@ -877,6 +1006,54 @@ static const struct sg_merged_prefix sg_merged_prefixes[] = {
 static int sg_merged_fold_applies (size_t idx);
 
 static int
+sg_bind_mount_translate (const char *use, char *out, size_t cap)
+{
+  if (g_bind_mount_count < 0)
+    sg_refresh_env ();
+  int best = -1;
+  size_t best_len = 0;
+  for (int i = 0; i < g_bind_mount_count; i++)
+    {
+      size_t gl = g_bind_mounts[i].guest_len;
+      if (gl > best_len &&
+          sg_strncmp (use, g_bind_mounts[i].guest, gl) == 0 &&
+          (use[gl] == '\0' || use[gl] == '/'))
+        {
+          best = i;
+          best_len = gl;
+        }
+    }
+  if (best < 0)
+    return 0;
+  size_t pos = 0;
+  if (sg_append (out, cap, &pos, g_bind_mounts[best].host,
+                 g_bind_mounts[best].host_len) != 0)
+    return -ENAMETOOLONG;
+  const char *rest = use + g_bind_mounts[best].guest_len;
+  if (*rest && sg_append (out, cap, &pos, rest, sg_strlen (rest)) != 0)
+    return -ENAMETOOLONG;
+  out[pos] = '\0';
+  return 1;
+}
+
+static int
+sg_bind_host_is_ro (const char *host_path)
+{
+  if (!host_path || g_bind_mount_count <= 0)
+    return 0;
+  for (int i = 0; i < g_bind_mount_count; i++)
+    {
+      if (!g_bind_mounts[i].readonly)
+        continue;
+      size_t hl = g_bind_mounts[i].host_len;
+      if (sg_strncmp (host_path, g_bind_mounts[i].host, hl) == 0 &&
+          (host_path[hl] == '\0' || host_path[hl] == '/'))
+        return 1;
+    }
+  return 0;
+}
+
+static int
 sg_guest_to_host_merged (const char *path, char *out, size_t cap)
 {
   /* Resolve "." / ".." / "//" lexically before deciding passthrough, so any
@@ -889,6 +1066,14 @@ sg_guest_to_host_merged (const char *path, char *out, size_t cap)
       if (nrc != 0)
         return nrc;
       use = normalized;
+    }
+  if (use && use[0] == '/')
+    {
+      int brc = sg_bind_mount_translate (use, out, cap);
+      if (brc < 0)
+        return brc;
+      if (brc > 0)
+        return 0;
     }
   if (!use || use[0] != '/' || g_sysroot_len == 0 || sg_is_passthrough (use))
     {
@@ -1869,6 +2054,57 @@ sg_report_exec_name (const char *guest_path)
     g_hooks.exec_name_hook (guest_path);
   sg_note_exec_guest_path (guest_path);
 }
+static void
+sg_build_vuid_env_str (char *buf, size_t cap)
+{
+  size_t p = 0;
+  const char *pfx = "STARSHELL_VUID=";
+  while (*pfx && p + 1 < cap) buf[p++] = *pfx++;
+  p += sg_fmt_u32 (buf + p, cap - p - 1, g_v_ruid);
+  if (p + 1 < cap) buf[p++] = ':';
+  p += sg_fmt_u32 (buf + p, cap - p - 1, g_v_euid);
+  if (p + 1 < cap) buf[p++] = ':';
+  p += sg_fmt_u32 (buf + p, cap - p - 1, g_v_suid);
+  if (p + 1 < cap) buf[p++] = ':';
+  p += sg_fmt_u32 (buf + p, cap - p - 1, g_v_rgid);
+  if (p + 1 < cap) buf[p++] = ':';
+  p += sg_fmt_u32 (buf + p, cap - p - 1, g_v_egid);
+  if (p + 1 < cap) buf[p++] = ':';
+  p += sg_fmt_u32 (buf + p, cap - p - 1, g_v_sgid);
+  buf[p] = '\0';
+}
+
+static long
+sg_execve_with_vuid (const char *exec_path, char *const argv[], char *const envp[])
+{
+  if (!sg_is_fake_root () ||
+      (!g_v_ruid && !g_v_euid && !g_v_suid && !g_v_rgid && !g_v_egid && !g_v_sgid &&
+       !sg_find_env ("STARSHELL_VUID=", 15)))
+    return g_hooks.execve_hook (exec_path, argv, envp);
+
+  char vuid_kv[128];
+  sg_build_vuid_env_str (vuid_kv, sizeof (vuid_kv));
+  char *new_env[256];
+  int out_i = 0;
+  int replaced = 0;
+  for (int i = 0; envp && envp[i] && out_i < 254; i++)
+    {
+      if (sg_strncmp (envp[i], "STARSHELL_VUID=", 15) == 0)
+        {
+          if (!replaced)
+            {
+              new_env[out_i++] = vuid_kv;
+              replaced = 1;
+            }
+          continue;
+        }
+      new_env[out_i++] = envp[i];
+    }
+  if (!replaced && out_i < 255)
+    new_env[out_i++] = vuid_kv;
+  new_env[out_i] = NULL;
+  return g_hooks.execve_hook (exec_path, argv, new_env);
+}
 #endif
 
 
@@ -2138,6 +2374,9 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         int rrc = sg_resolve_path (dirfd, pathname, 1, host, sizeof (host));
         if (rrc != 0)
           return rrc;
+        if ((flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0 &&
+            sg_bind_host_is_ro (host))
+          return -EROFS;
         return RAW_SVC4 (__NR_openat, AT_FDCWD, (long)host, flags, mode);
       }
 
@@ -3048,7 +3287,7 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
               if (sg_is_passthrough (normalized))
                 {
                   sg_report_exec_name (normalized);
-                  return g_hooks.execve_hook (normalized, (char *const *)a1,
+                  return sg_execve_with_vuid (normalized, (char *const *)a1,
                                               (char *const *)a2);
                 }
               char host[PATH_MAX];
@@ -3057,11 +3296,11 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
               if (rrc != 0)
                 return rrc;
               sg_report_exec_name (normalized);
-              return g_hooks.execve_hook (host, (char *const *)a1,
+              return sg_execve_with_vuid (host, (char *const *)a1,
                                           (char *const *)a2);
             }
           sg_report_exec_name (pathname);
-          return g_hooks.execve_hook (pathname, (char *const *)a1,
+          return sg_execve_with_vuid (pathname, (char *const *)a1,
                                       (char *const *)a2);
         }
       break;
@@ -3089,7 +3328,7 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
           if (rrc != 0)
             return rrc;
           sg_report_exec_name (pathname);
-          return g_hooks.execve_hook (host, (char *const *)a2,
+          return sg_execve_with_vuid (host, (char *const *)a2,
                                       (char *const *)a3);
         }
       break;

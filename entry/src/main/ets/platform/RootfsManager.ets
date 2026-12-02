@@ -140,6 +140,9 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
       await fileIo.rename(tmpDest, dest);
     };
     await installRaw('ssl/cacert.pem', `${sysroot}/etc/ssl/certs/ca-certificates.crt`, refreshGlibc);
+    await installRaw('svc/systemctl', `${sysroot}/usr/local/bin/systemctl`, refreshGlibc);
+    await installRaw('svc/journalctl', `${sysroot}/usr/local/bin/journalctl`, refreshGlibc);
+    await installRaw('svc/policy-rc.d', `${sysroot}/usr/sbin/policy-rc.d`, refreshGlibc);
     try {
       await installRaw('scripts/compat_audit.sh', `${sysroot}/usr/local/bin/compat_audit.sh`, refreshGlibc);
       await installRaw('scripts/e2e_journey.sh', `${sysroot}/usr/local/bin/e2e_journey.sh`, refreshGlibc);

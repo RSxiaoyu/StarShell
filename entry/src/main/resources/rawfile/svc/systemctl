@@ -1,0 +1,209 @@
+#!/bin/sh
+# StarShell lightweight user-space systemd service manager shim.
+set -u
+
+RUN_DIR="/run/starshell-svc"
+LOG_DIR="/var/log/starshell-svc"
+ENABLE_DIR="/etc/systemd/system/multi-user.target.wants"
+mkdir -p "$RUN_DIR" "$LOG_DIR" "$ENABLE_DIR" 2>/dev/null || true
+
+strip_unit() {
+    case "$1" in
+        *.service) printf '%s\n' "${1%.service}" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+find_unit_file() {
+    u="$1"
+    for dir in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
+        if [ -f "$dir/$u.service" ]; then
+            printf '%s\n' "$dir/$u.service"
+            return 0
+        fi
+    done
+    return 1
+}
+
+is_pid_alive() {
+    pid="$1"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+read_pid() {
+    pf="$RUN_DIR/$1.pid"
+    [ -f "$pf" ] || return 1
+    cat "$pf" 2>/dev/null
+}
+
+start_unit() {
+    u=$(strip_unit "$1")
+    uf=$(find_unit_file "$u") || {
+        echo "Failed to start $u.service: Unit $u.service not found." >&2
+        return 5
+    }
+    if old_pid=$(read_pid "$u") && is_pid_alive "$old_pid"; then
+        return 0
+    fi
+    rm -f "$RUN_DIR/$u.stop"
+
+    exec_start=""
+    exec_pre=""
+    workdir="/"
+    restart_mode="no"
+    env_file=""
+    pid_file=""
+    env_vars=""
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            \#*|\;*|"") continue ;;
+            ExecStart=*) exec_start="${line#ExecStart=}" ;;
+            ExecStartPre=*) exec_pre="${line#ExecStartPre=}" ;;
+            WorkingDirectory=*) workdir="${line#WorkingDirectory=}" ;;
+            Restart=*) restart_mode="${line#Restart=}" ;;
+            PIDFile=*) pid_file="${line#PIDFile=}" ;;
+            EnvironmentFile=*) env_file="${line#EnvironmentFile=}" ;;
+            Environment=*)
+                kv="${line#Environment=}"
+                kv="${kv#\"}"
+                kv="${kv%\"}"
+                env_vars="$env_vars $kv"
+                ;;
+        esac
+    done < "$uf"
+
+    [ -n "$exec_start" ] || {
+        echo "Unit $u.service has no ExecStart=." >&2
+        return 1
+    }
+    case "$exec_start" in
+        -*) exec_start="${exec_start#-}" ;;
+        @*) exec_start="${exec_start#@}" ;;
+    esac
+
+    logf="$LOG_DIR/$u.log"
+    (
+        cd "$workdir" 2>/dev/null || cd /
+        if [ -n "$env_file" ]; then
+            ef="${env_file#-}"
+            if [ -f "$ef" ]; then
+                set -a
+                # shellcheck disable=SC1090
+                . "$ef" 2>/dev/null || true
+                set +a
+            fi
+        fi
+        for kv in $env_vars; do
+            export "$kv" 2>/dev/null || true
+        done
+        if [ -n "$exec_pre" ]; then
+            ep="${exec_pre#-}"
+            sh -c "$ep" >>"$logf" 2>&1 || true
+        fi
+        while :; do
+            sh -c "$exec_start" >>"$logf" 2>&1 &
+            child=$!
+            echo "$child" > "$RUN_DIR/$u.pid"
+            wait "$child" 2>/dev/null || true
+            [ -f "$RUN_DIR/$u.stop" ] && break
+            case "$restart_mode" in
+                always|on-failure|on-abnormal) sleep 2 ;;
+                *) break ;;
+            esac
+        done
+        rm -f "$RUN_DIR/$u.pid" "$RUN_DIR/$u.stop"
+    ) </dev/null >/dev/null 2>&1 &
+
+    sleep 0.2
+    if [ -n "$pid_file" ] && [ -f "$pid_file" ]; then
+        cp "$pid_file" "$RUN_DIR/$u.pid" 2>/dev/null || true
+    fi
+    return 0
+}
+
+stop_unit() {
+    u=$(strip_unit "$1")
+    touch "$RUN_DIR/$u.stop"
+    if pid=$(read_pid "$u") && is_pid_alive "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 20 ] && is_pid_alive "$pid"; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if is_pid_alive "$pid"; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$RUN_DIR/$u.pid"
+    return 0
+}
+
+status_unit() {
+    u=$(strip_unit "$1")
+    if pid=$(read_pid "$u") && is_pid_alive "$pid"; then
+        echo "* $u.service - StarShell managed service"
+        echo "   Active: active (running) (PID: $pid)"
+        return 0
+    fi
+    echo "* $u.service - StarShell managed service"
+    echo "   Active: inactive (dead)"
+    return 3
+}
+
+list_units() {
+    printf "%-32s %-10s %s\n" "UNIT" "ACTIVE" "PID"
+    for pf in "$RUN_DIR"/*.pid; do
+        [ -f "$pf" ] || continue
+        u=$(basename "$pf" .pid)
+        pid=$(cat "$pf" 2>/dev/null || true)
+        if is_pid_alive "$pid"; then
+            printf "%-32s %-10s %s\n" "$u.service" "active" "$pid"
+        fi
+    done
+}
+
+cmd="${1:-}"
+[ -n "$cmd" ] && shift || true
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-pager|--now|--quiet|-q|--system) shift ;;
+        *) break ;;
+    esac
+done
+
+case "$cmd" in
+    start)
+        for u in "$@"; do start_unit "$u" || exit $?; done ;;
+    stop)
+        for u in "$@"; do stop_unit "$u"; done ;;
+    restart|reload|try-restart)
+        for u in "$@"; do stop_unit "$u"; start_unit "$u" || exit $?; done ;;
+    status)
+        for u in "$@"; do status_unit "$u" || exit $?; done ;;
+    is-active)
+        u=$(strip_unit "${1:-}")
+        if pid=$(read_pid "$u") && is_pid_alive "$pid"; then
+            echo "active"; exit 0
+        fi
+        echo "inactive"; exit 3 ;;
+    enable)
+        for u in "$@"; do
+            u=$(strip_unit "$u")
+            uf=$(find_unit_file "$u") || continue
+            ln -sf "$uf" "$ENABLE_DIR/$u.service" 2>/dev/null || cp "$uf" "$ENABLE_DIR/$u.service"
+        done ;;
+    disable)
+        for u in "$@"; do
+            u=$(strip_unit "$u")
+            rm -f "$ENABLE_DIR/$u.service" "$ENABLE_DIR/$u.service.starshell_sym"
+        done ;;
+    list-units|"")
+        list_units ;;
+    daemon-reload|reset-failed)
+        exit 0 ;;
+    *)
+        echo "systemctl (StarShell shim): unsupported command '$cmd'" >&2
+        exit 1 ;;
+esac

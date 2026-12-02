@@ -168,6 +168,16 @@ pub fn ensure_guest_layout(dest: &str) -> bool {
     }
     ensure_guest_file(&root.join("etc/resolv.conf"), DEFAULT_RESOLV_CONF);
     ensure_guest_file(&root.join("etc/hosts"), DEFAULT_HOSTS);
+    for bin in [
+        "usr/local/bin/systemctl",
+        "usr/local/bin/journalctl",
+        "usr/sbin/policy-rc.d",
+    ] {
+        let p = root.join(bin);
+        if p.exists() {
+            set_guest_mode(&p, 0o755);
+        }
+    }
     true
 }
 

@@ -1,0 +1,42 @@
+#!/bin/sh
+# StarShell lightweight journalctl shim reading /var/log/starshell-svc/*.log.
+set -u
+
+LOG_DIR="/var/log/starshell-svc"
+UNIT=""
+LINES="50"
+FOLLOW=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -u|--unit)
+            UNIT="${2:-}"; shift 2 ;;
+        -u*)
+            UNIT="${1#-u}"; shift ;;
+        -n|--lines)
+            LINES="${2:-50}"; shift 2 ;;
+        -f|--follow)
+            FOLLOW=1; shift ;;
+        --no-pager|-e|-x|-l)
+            shift ;;
+        *)
+            shift ;;
+    esac
+done
+
+if [ -n "$UNIT" ]; then
+    UNIT="${UNIT%.service}"
+    LOGF="$LOG_DIR/$UNIT.log"
+    if [ ! -f "$LOGF" ]; then
+        echo "-- No entries for $UNIT.service --"
+        exit 0
+    fi
+    if [ "$FOLLOW" -eq 1 ]; then
+        exec tail -n "$LINES" -f "$LOGF"
+    else
+        exec tail -n "$LINES" "$LOGF"
+    fi
+else
+    ls "$LOG_DIR"/*.log >/dev/null 2>&1 || { echo "-- No journal entries --"; exit 0; }
+    exec tail -n "$LINES" "$LOG_DIR"/*.log
+fi
