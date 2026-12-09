@@ -189,16 +189,25 @@ static int starshell_tty_ioctl(int fd, unsigned long request, void *arg)
         return -ENOTTY;
     }
     switch (request) {
-    case 0x5401: { /* TCGETS */
+    case 0x5401: /* TCGETS */
+    case 0x802c542aUL: { /* TCGETS2 */
         if (!arg) return -EFAULT;
         struct starshell_tty_state st;
         starshell_tty_state_load(&st);
         vsys_tty_state_to_k_termios(&st, (struct starshell_k_termios *)arg);
+        if (request == 0x802c542aUL) {
+            struct starshell_k_termios2 *kp2 = (struct starshell_k_termios2 *)arg;
+            kp2->c_ispeed = 38400;
+            kp2->c_ospeed = 38400;
+        }
         return 0;
     }
     case 0x5402: /* TCSETS */
     case 0x5403: /* TCSETSW */
     case 0x5404: /* TCSETSF */
+    case 0x402c542bUL: /* TCSETS2 */
+    case 0x402c542cUL: /* TCSETSW2 */
+    case 0x402c542dUL: /* TCSETSF2 */
     {
         if (!arg) return -EFAULT;
         struct starshell_tty_state st;

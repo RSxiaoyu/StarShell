@@ -27,6 +27,21 @@ struct starshell_k_termios {
 _Static_assert(sizeof(struct starshell_k_termios) == 36,
                "kernel termios ABI is 36 bytes");
 
+/* Linux kernel ABI layout of struct termios2 (asm-generic/termbits.h): 44 bytes. */
+struct starshell_k_termios2 {
+    uint32_t c_iflag;
+    uint32_t c_oflag;
+    uint32_t c_cflag;
+    uint32_t c_lflag;
+    uint8_t  c_line;
+    uint8_t  c_cc[STARSHELL_K_NCCS];
+    uint32_t c_ispeed;
+    uint32_t c_ospeed;
+};
+
+_Static_assert(sizeof(struct starshell_k_termios2) == 44,
+               "kernel termios2 ABI is 44 bytes");
+
 /* Kernel termios c_cc indices (asm-generic/termbits.h). */
 #define VSYS_VINTR  0
 #define VSYS_VQUIT  1

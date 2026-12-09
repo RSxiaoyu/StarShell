@@ -676,18 +676,25 @@ static long sg_tty_ioctl_hook(int fd, unsigned long req, void *arg, int *handled
         *(int *)arg = pid;
         return 0;
     }
-    if (req == 0x5401 /* TCGETS */ && arg) {
+    if ((req == 0x5401 /* TCGETS */ || req == 0x802c542aUL /* TCGETS2 */) && arg) {
         *handled = 1;
-        struct starshell_k_termios *kp = (struct starshell_k_termios *)arg;
         struct termios tmp;
         sg_spin_lock(&g_vpty_lock);
         struct sg_vpty_slot *slot = (pid > 0) ? sg_vpty_find_locked(pid) : NULL;
         tmp = slot ? slot->term : g_sg_termios;
         sg_spin_unlock(&g_vpty_lock);
-        vsys_termios_to_k(&tmp, kp);
+        if (req == 0x802c542aUL) {
+            struct starshell_k_termios2 *kp2 = (struct starshell_k_termios2 *)arg;
+            vsys_termios_to_k(&tmp, (struct starshell_k_termios *)kp2);
+            kp2->c_ispeed = 38400;
+            kp2->c_ospeed = 38400;
+        } else {
+            vsys_termios_to_k(&tmp, (struct starshell_k_termios *)arg);
+        }
         return 0;
     }
-    if ((req == 0x5402 || req == 0x5403 || req == 0x5404) && arg) {
+    if ((req == 0x5402 || req == 0x5403 || req == 0x5404 ||
+         req == 0x402c542bUL || req == 0x402c542cUL || req == 0x402c542dUL) && arg) {
         *handled = 1;
         const struct starshell_k_termios *kp =
             (const struct starshell_k_termios *)arg;
