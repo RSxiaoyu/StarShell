@@ -57,6 +57,77 @@
  
      PAGE_FOR_EACH_TB(start, last, unused, tb, n) {
          tb_phys_invalidate__locked(tb);
+@@ -1057,6 +1066,9 @@
+     }
+ 
+     assert_memory_lock();
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++    starshell_fast_invalidate_all();
++#endif
+     current_tb = tcg_tb_lookup(pc);
+ 
+     last = addr | ~TARGET_PAGE_MASK;
+--- a/linux-user/signal.c
++++ b/linux-user/signal.c
+@@ -40,6 +40,9 @@
+ 
+ #include "accel/tcg/getpc.h"
+ #include "tcg/tcg.h"
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++#include "aarch64/starshell_fast.h"
++#endif
+ 
+ /* target_siginfo_t must fit in gdbstub's siginfo save area. */
+ QEMU_BUILD_BUG_ON(sizeof(target_siginfo_t) > MAX_SIGINFO_LENGTH);
+@@ -1029,6 +1032,22 @@
+     MMUAccessType access_type = adjust_signal_pc(&pc, is_write);
+     bool maperr;
+ 
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++    uintptr_t fast_pc = host_signal_pc(uc);
++    bool in_fast = starshell_fast_is_active() &&
++                   fast_pc >= (uintptr_t)starshell_fast_code_start &&
++                   fast_pc < (uintptr_t)starshell_fast_code_end;
++    if (in_fast) {
++        starshell_fast_handle_fault(cpu, uc);
++        pc = 0;
++        if (is_write && is_valid && info->si_code == SEGV_ACCERR &&
++            handle_sigsegv_accerr_write(cpu, host_signal_mask(uc),
++                                        fast_pc, guest_addr)) {
++            sigprocmask(SIG_SETMASK, host_signal_mask(uc), NULL);
++            cpu_loop_exit_noexc(cpu);
++        }
++    } else
++#endif
+     /* If this was a write to a TB protected page, restart. */
+     if (is_write
+         && is_valid
+@@ -1043,6 +1062,9 @@
+      * mapping of the generated code buffer, then it is a host bug.
+      */
+     if (access_type != MMU_INST_FETCH
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++        && !in_fast
++#endif
+         && !in_code_gen_buffer((void *)(pc - tcg_splitwx_diff))) {
+         die_from_signal(info);
+     }
+@@ -1071,6 +1093,15 @@
+     bool is_write = host_signal_write(info, uc);
+     MMUAccessType access_type = adjust_signal_pc(&pc, is_write);
+ 
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++    bool in_fast = starshell_fast_is_active() &&
++                   pc >= (uintptr_t)starshell_fast_code_start &&
++                   pc < (uintptr_t)starshell_fast_code_end;
++    if (in_fast) {
++        starshell_fast_handle_fault(cpu, uc);
++        pc = 0;
++    } else
++#endif
+     /*
+      * If the access was not on behalf of the guest, within the executable
+      * mapping of the generated code buffer, then it is a host bug.
 --- a/linux-user/aarch64/meson.build
 +++ b/linux-user/aarch64/meson.build
 @@ -10,7 +10,7 @@
@@ -81,9 +152,9 @@
          gdb_exit(code);
          qemu_plugin_user_exit();
          perf_exit();
---- /dev/null
+--- a/linux-user/aarch64/starshell_fast.h
 +++ b/linux-user/aarch64/starshell_fast.h
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,250 @@
 +#ifndef STARSHELL_FAST_H
 +#define STARSHELL_FAST_H
 +
@@ -123,10 +194,15 @@
 +    return ss_pack(rd, rn, rm, (uint8_t)(ra * 8u), imm32);
 +}
 +
++extern const char starshell_fast_code_start[];
++extern const char starshell_fast_code_end[];
++
 +bool starshell_fast_try_exec(CPUState *cpu);
 +void starshell_fast_invalidate_all(void);
 +void starshell_fast_record_tci(CPUState *cpu, uint64_t pc);
 +void starshell_fast_dump_stats(void);
++bool starshell_fast_is_active(void);
++void starshell_fast_handle_fault(CPUState *cpu, void *puc);
 +
 +extern uint64_t starshell_fast_enter(uint64_t *xregs,
 +                                     const ss_gadget_ins *stream,
@@ -329,9 +405,9 @@
 +SS_GADGET(ss_g_fused_cmp32_blt);
 +SS_GADGET(ss_g_fused_cmp32_ble);
 +#endif /* STARSHELL_FAST_H */
---- /dev/null
+--- a/linux-user/aarch64/starshell_fast.c
 +++ b/linux-user/aarch64/starshell_fast.c
-@@ -0,0 +1,1076 @@
+@@ -0,0 +1,1186 @@
 +/*
 + * StarShell AArch64->AArch64 direct-threaded gadget decoder & slab cache.
 + *
@@ -349,7 +425,9 @@
 +#include "user/guest-base.h"
 +#include "starshell_fast.h"
 +
++#include <pthread.h>
 +#include <sys/mman.h>
++#include <ucontext.h>
 +
 +_Static_assert(offsetof(CPUARMState, pc) - offsetof(CPUARMState, xregs) == 256,
 +               "starshell_fast_exec.S requires pc right after xregs[32]");
@@ -374,24 +452,96 @@
 +    uint32_t lru;
 +} ss_fast_block;
 +
++#define SS_ARENA_TOTAL_BYTES (SS_ARENA_SLOTS * (sizeof(ss_gadget_ins) + sizeof(uint64_t)))
++
 +typedef struct ss_thread_cache {
 +    ss_fast_block sets[SS_CACHE_SETS][2];
 +    ss_gadget_ins *arena;
++    uint64_t *slot_pc;
 +    uint32_t arena_used;
 +    uint32_t lru_clock;
 +    uint64_t local_epoch;
++    uint64_t arena_gen;
 +    bool initialized;
++    bool in_fast_path;
 +} ss_thread_cache;
 +
 +static uint64_t g_fast_epoch = 1;
 +static uint64_t g_total_fast_hits = 0;
 +static uint64_t g_total_tci_hits = 0;
++static int g_no_fast_path = 0;
++static int g_fast_stats = 0;
++static pthread_once_t g_env_once = PTHREAD_ONCE_INIT;
++static pthread_key_t g_cache_key;
++static pthread_once_t g_cache_key_once = PTHREAD_ONCE_INIT;
++
 +static __thread ss_thread_cache t_cache;
 +static __thread uint64_t t_fast_hits = 0;
 +static __thread uint64_t t_tci_hits = 0;
 +static __thread uint64_t t_tci_top_pc[16];
 +static __thread uint32_t t_tci_top_insn[16];
 +static __thread uint64_t t_tci_top_cnt[16];
++
++static void ss_env_init(void)
++{
++    g_no_fast_path = (getenv("STARSHELL_NO_FAST_PATH") != NULL);
++    g_fast_stats = (getenv("STARSHELL_FAST_STATS") != NULL);
++}
++
++static void ss_thread_cache_dtor(void *arg)
++{
++    ss_thread_cache *c = (ss_thread_cache *)arg;
++    __atomic_add_fetch(&g_total_fast_hits, t_fast_hits, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&g_total_tci_hits, t_tci_hits, __ATOMIC_RELAXED);
++    t_fast_hits = 0;
++    t_tci_hits = 0;
++    if (c) {
++        if (c->arena) {
++            munmap(c->arena, SS_ARENA_TOTAL_BYTES);
++            c->arena = NULL;
++            c->slot_pc = NULL;
++        }
++        c->in_fast_path = false;
++        c->initialized = false;
++    }
++}
++
++static void ss_cache_key_init(void)
++{
++    pthread_key_create(&g_cache_key, ss_thread_cache_dtor);
++}
++
++bool starshell_fast_is_active(void)
++{
++    return t_cache.in_fast_path;
++}
++
++void starshell_fast_handle_fault(CPUState *cpu, void *puc)
++{
++    CPUARMState *env = cpu_env(cpu);
++    ucontext_t *uc = (ucontext_t *)puc;
++    ss_thread_cache *c = &t_cache;
++
++    c->in_fast_path = false;
++
++    uint32_t v = (uint32_t)(uc->uc_mcontext.pstate & 0xf0000000ULL);
++    env->ZF = (~v) & 0x40000000U;
++    env->NF = v;
++    env->CF = (v >> 29) & 1U;
++    env->VF = (v << 3) & 0x80000000U;
++
++    t_fast_hits += uc->uc_mcontext.regs[24];
++
++    uintptr_t x20 = (uintptr_t)uc->uc_mcontext.regs[20];
++    if (c->slot_pc && c->arena &&
++        x20 > (uintptr_t)c->arena &&
++        x20 <= (uintptr_t)(c->arena + c->arena_used)) {
++        size_t slot_idx = ((x20 - (uintptr_t)c->arena) / sizeof(ss_gadget_ins)) - 1;
++        if (c->slot_pc[slot_idx] != 0) {
++            env->pc = c->slot_pc[slot_idx];
++        }
++    }
++}
 +
 +void starshell_fast_invalidate_all(void)
 +{
@@ -400,8 +550,9 @@
 +
 +void starshell_fast_record_tci(CPUState *cpu, uint64_t pc)
 +{
++    pthread_once(&g_env_once, ss_env_init);
 +    t_tci_hits++;
-+    if (t_tci_hits > 50000 && getenv("STARSHELL_FAST_STATS")) {
++    if (t_tci_hits > 50000 && g_fast_stats) {
 +        uint32_t i = (uint32_t)((pc >> 2) & 15u);
 +        if (t_tci_top_pc[i] == pc || t_tci_top_cnt[i] == 0) {
 +            if (t_tci_top_cnt[i] == 0) {
@@ -419,7 +570,8 @@
 +    uint64_t t = __atomic_add_fetch(&g_total_tci_hits, t_tci_hits, __ATOMIC_RELAXED);
 +    t_fast_hits = 0;
 +    t_tci_hits = 0;
-+    if (getenv("STARSHELL_FAST_STATS")) {
++    pthread_once(&g_env_once, ss_env_init);
++    if (g_fast_stats) {
 +        uint64_t tot = f + t;
 +        double pct = tot ? (100.0 * (double)f / (double)tot) : 0.0;
 +        fprintf(stderr,
@@ -441,16 +593,20 @@
 +static void ss_cache_reset(ss_thread_cache *c)
 +{
 +    if (!c->arena) {
-+        void *p = mmap(NULL, SS_ARENA_SLOTS * sizeof(ss_gadget_ins),
++        void *p = mmap(NULL, SS_ARENA_TOTAL_BYTES,
 +                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 +        if (p == MAP_FAILED) {
 +            return;
 +        }
 +        c->arena = (ss_gadget_ins *)p;
++        c->slot_pc = (uint64_t *)(c->arena + SS_ARENA_SLOTS);
++        pthread_once(&g_cache_key_once, ss_cache_key_init);
++        pthread_setspecific(g_cache_key, c);
 +    }
 +    memset(c->sets, 0, sizeof(c->sets));
 +    c->arena_used = 0;
 +    c->lru_clock = 0;
++    c->arena_gen++;
 +    c->local_epoch = __atomic_load_n(&g_fast_epoch, __ATOMIC_ACQUIRE);
 +    c->initialized = true;
 +}
@@ -1257,7 +1413,11 @@
 +                    } else {
 +                        fn = is64 ? ss_g_fused_umod64 : ss_g_fused_umod32;
 +                    }
++                    uint32_t s0 = pos;
 +                    emit(stream, &pos, fn, ss_pack_ra(rd_r, rn, rm, rd_q, 0));
++                    for (uint32_t k = s0; k < pos; k++) {
++                        c->slot_pc[c->arena_used + k] = cur_pc;
++                    }
 +                    cur_pc += 8;
 +                    count += 2;
 +                    continue;
@@ -1288,9 +1448,13 @@
 +                        else if (cond == 11) fn = is64 ? ss_g_fused_cmp64_blt : ss_g_fused_cmp32_blt;
 +                        else if (cond == 13) fn = is64 ? ss_g_fused_cmp64_ble : ss_g_fused_cmp32_ble;
 +                    }
++                    uint32_t s0 = pos;
 +                    emit(stream, &pos, fn, ss_pack(0, rn, rm, cond, 0));
 +                    emit_chain1(c, stream, &pos, taken_pc);
 +                    emit_chain1(c, stream, &pos, fall_pc);
++                    for (uint32_t k = s0; k < pos; k++) {
++                        c->slot_pc[c->arena_used + k] = cur_pc + 4;
++                    }
 +                    terminated = true;
 +                    break;
 +                }
@@ -1300,20 +1464,28 @@
 +                    uint32_t sh = (insn >> 22) & 3U;
 +                    uint32_t imm12 = ((insn >> 10) & 0xfffU) << (sh ? 12 : 0);
 +                    uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++                    uint32_t s0 = pos;
 +                    emit(stream, &pos,
 +                         is64 ? ss_g_fused_cmp64_imm_bcond : ss_g_fused_cmp32_imm_bcond,
 +                         ss_pack(0, rn, 0, cond, imm12));
 +                    emit_chain1(c, stream, &pos, taken_pc);
 +                    emit_chain1(c, stream, &pos, fall_pc);
++                    for (uint32_t k = s0; k < pos; k++) {
++                        c->slot_pc[c->arena_used + k] = cur_pc + 4;
++                    }
 +                    terminated = true;
 +                    break;
 +                }
 +            }
 +        }
 +
++        uint32_t s0 = pos;
 +        int rc = ss_decode_one(c, insn, cur_pc, stream, &pos);
 +        if (rc == 0) {
 +            break;
++        }
++        for (uint32_t k = s0; k < pos; k++) {
++            c->slot_pc[c->arena_used + k] = cur_pc;
 +        }
 +        cur_pc += 4;
 +        count++;
@@ -1334,8 +1506,12 @@
 +    }
 +
 +    if (!terminated) {
++        uint32_t s0 = pos;
 +        emit(stream, &pos, ss_g_b_chain, 0);
 +        emit_chain1(c, stream, &pos, cur_pc);
++        for (uint32_t k = s0; k < pos; k++) {
++            c->slot_pc[c->arena_used + k] = cur_pc;
++        }
 +    }
 +
 +    c->arena_used += pos;
@@ -1349,7 +1525,8 @@
 +    CPUARMState *env = cpu_env(cpu);
 +    ss_thread_cache *c = &t_cache;
 +
-+    if (getenv("STARSHELL_NO_FAST_PATH")) {
++    pthread_once(&g_env_once, ss_env_init);
++    if (g_no_fast_path) {
 +        return false;
 +    }
 +    if (!c->initialized ||
@@ -1362,6 +1539,7 @@
 +
 +    ss_gadget_ins *pending_patch = NULL;
 +    uint64_t pending_pc = 0;
++    uint64_t pending_gen = 0;
 +    bool executed_any = false;
 +
 +    for (;;) {
@@ -1373,8 +1551,13 @@
 +                return executed_any;
 +            }
 +        }
-+        if (pending_patch && blk->state == SS_BLK_VALID && pending_pc == pc) {
-+            pending_patch->fn = blk->stream;
++        if (pending_patch) {
++            if (c->arena_gen == pending_gen &&
++                blk->state == SS_BLK_VALID &&
++                pending_pc == pc) {
++                pending_patch->fn = blk->stream;
++            }
++            pending_patch = NULL;
 +        }
 +        if (blk->state != SS_BLK_VALID) {
 +            return executed_any;
@@ -1387,9 +1570,11 @@
 +
 +        ss_fast_exit_info exit_info = {0};
 +        exit_info.vfp_zregs = (uint64_t)(uintptr_t)env->vfp.zregs;
++        c->in_fast_path = true;
 +        uint64_t next_pc = starshell_fast_enter(env->xregs, blk->stream, guest_base,
 +                                                (volatile uint32_t *)&cpu->exit_request,
 +                                                nzcv_in, &exit_info);
++        c->in_fast_path = false;
 +        executed_any = true;
 +        t_fast_hits += exit_info.hits;
 +
@@ -1403,14 +1588,15 @@
 +        if (exit_info.patch_slot && !qatomic_read(&cpu->exit_request)) {
 +            pending_patch = exit_info.patch_slot;
 +            pending_pc = next_pc;
++            pending_gen = c->arena_gen;
 +            continue;
 +        }
 +        return true;
 +    }
 +}
---- /dev/null
+--- a/linux-user/aarch64/starshell_fast_exec.S
 +++ b/linux-user/aarch64/starshell_fast_exec.S
-@@ -0,0 +1,2082 @@
+@@ -0,0 +1,2088 @@
 +/*
 + * StarShell AArch64->AArch64 direct-threaded assembly gadget engine.
 + *
@@ -1499,6 +1685,9 @@
 + * Entry / Exit
 + * uint64_t starshell_fast_enter(env, stream, guest_base, exit_req, nzcv_in, exit_info)
 + * -------------------------------------------------------------------------- */
++.global starshell_fast_code_start
++starshell_fast_code_start:
++
 +.global starshell_fast_enter
 +.type starshell_fast_enter, %function
 +starshell_fast_enter:
@@ -2825,10 +3014,10 @@
 +    UNPACK_RN x5
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
-+    add  x3, x3, x4
-+    str  x3, [x19, x5]
-+    add  x3, x3, x21
++    add  x6, x3, x4
++    add  x3, x6, x21
 +    ldr  w0, [x3]
++    str  x6, [x19, x5]
 +    UNPACK_RD x2
 +    STORE_ZR32 w0, x2
 +    NEXT
@@ -2838,10 +3027,10 @@
 +    UNPACK_RN x5
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
-+    add  x3, x3, x4
-+    str  x3, [x19, x5]
-+    add  x3, x3, x21
++    add  x6, x3, x4
++    add  x3, x6, x21
 +    ldr  x0, [x3]
++    str  x6, [x19, x5]
 +    UNPACK_RD x2
 +    STORE_ZR x0, x2
 +    NEXT
@@ -2852,9 +3041,9 @@
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
 +    add  x6, x3, x4
-+    str  x6, [x19, x5]
 +    add  x3, x3, x21
 +    ldr  w0, [x3]
++    str  x6, [x19, x5]
 +    UNPACK_RD x2
 +    STORE_ZR32 w0, x2
 +    NEXT
@@ -2865,9 +3054,9 @@
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
 +    add  x6, x3, x4
-+    str  x6, [x19, x5]
 +    add  x3, x3, x21
 +    ldr  x0, [x3]
++    str  x6, [x19, x5]
 +    UNPACK_RD x2
 +    STORE_ZR x0, x2
 +    NEXT
@@ -2877,12 +3066,12 @@
 +    UNPACK_RN x5
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
-+    add  x3, x3, x4
-+    str  x3, [x19, x5]
-+    add  x3, x3, x21
++    add  x6, x3, x4
++    add  x3, x6, x21
 +    UNPACK_RD x2
 +    LOAD_ZR32 w0, x2
 +    str  w0, [x3]
++    str  x6, [x19, x5]
 +    NEXT
 +
 +.global ss_g_str64_pre
@@ -2890,12 +3079,12 @@
 +    UNPACK_RN x5
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
-+    add  x3, x3, x4
-+    str  x3, [x19, x5]
-+    add  x3, x3, x21
++    add  x6, x3, x4
++    add  x3, x6, x21
 +    UNPACK_RD x2
 +    LOAD_ZR x0, x2
 +    str  x0, [x3]
++    str  x6, [x19, x5]
 +    NEXT
 +
 +.global ss_g_str32_post
@@ -2904,11 +3093,11 @@
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
 +    add  x6, x3, x4
-+    str  x6, [x19, x5]
 +    add  x3, x3, x21
 +    UNPACK_RD x2
 +    LOAD_ZR32 w0, x2
 +    str  w0, [x3]
++    str  x6, [x19, x5]
 +    NEXT
 +
 +.global ss_g_str64_post
@@ -2917,11 +3106,11 @@
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
 +    add  x6, x3, x4
-+    str  x6, [x19, x5]
 +    add  x3, x3, x21
 +    UNPACK_RD x2
 +    LOAD_ZR x0, x2
 +    str  x0, [x3]
++    str  x6, [x19, x5]
 +    NEXT
 +
 +.macro EA_REGOFF dst
@@ -3009,10 +3198,10 @@
 +    UNPACK_RN x5
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
-+    add  x3, x3, x4
-+    str  x3, [x19, x5]
-+    add  x3, x3, x21
++    add  x6, x3, x4
++    add  x3, x6, x21
 +    ldp  w0, w1, [x3]
++    str  x6, [x19, x5]
 +    UNPACK_RD x2
 +    UNPACK_RM x4
 +    STORE_ZR32 w0, x2
@@ -3024,10 +3213,10 @@
 +    UNPACK_RN x5
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
-+    add  x3, x3, x4
-+    str  x3, [x19, x5]
-+    add  x3, x3, x21
++    add  x6, x3, x4
++    add  x3, x6, x21
 +    ldp  x0, x1, [x3]
++    str  x6, [x19, x5]
 +    UNPACK_RD x2
 +    UNPACK_RM x4
 +    STORE_ZR x0, x2
@@ -3040,9 +3229,9 @@
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
 +    add  x6, x3, x4
-+    str  x6, [x19, x5]
 +    add  x3, x3, x21
 +    ldp  w0, w1, [x3]
++    str  x6, [x19, x5]
 +    UNPACK_RD x2
 +    UNPACK_RM x4
 +    STORE_ZR32 w0, x2
@@ -3055,9 +3244,9 @@
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
 +    add  x6, x3, x4
-+    str  x6, [x19, x5]
 +    add  x3, x3, x21
 +    ldp  x0, x1, [x3]
++    str  x6, [x19, x5]
 +    UNPACK_RD x2
 +    UNPACK_RM x4
 +    STORE_ZR x0, x2
@@ -3089,14 +3278,14 @@
 +    UNPACK_RN x5
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
-+    add  x3, x3, x4
-+    str  x3, [x19, x5]
-+    add  x3, x3, x21
++    add  x6, x3, x4
++    add  x3, x6, x21
 +    UNPACK_RD x2
 +    UNPACK_RM x4
 +    LOAD_ZR32 w0, x2
 +    LOAD_ZR32 w1, x4
 +    stp  w0, w1, [x3]
++    str  x6, [x19, x5]
 +    NEXT
 +
 +.global ss_g_stp64_pre
@@ -3104,14 +3293,14 @@
 +    UNPACK_RN x5
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
-+    add  x3, x3, x4
-+    str  x3, [x19, x5]
-+    add  x3, x3, x21
++    add  x6, x3, x4
++    add  x3, x6, x21
 +    UNPACK_RD x2
 +    UNPACK_RM x4
 +    LOAD_ZR x0, x2
 +    LOAD_ZR x1, x4
 +    stp  x0, x1, [x3]
++    str  x6, [x19, x5]
 +    NEXT
 +
 +.global ss_g_stp32_post
@@ -3120,13 +3309,13 @@
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
 +    add  x6, x3, x4
-+    str  x6, [x19, x5]
 +    add  x3, x3, x21
 +    UNPACK_RD x2
 +    UNPACK_RM x4
 +    LOAD_ZR32 w0, x2
 +    LOAD_ZR32 w1, x4
 +    stp  w0, w1, [x3]
++    str  x6, [x19, x5]
 +    NEXT
 +
 +.global ss_g_stp64_post
@@ -3135,13 +3324,13 @@
 +    ldr  x3, [x19, x5]
 +    sbfx x4, x17, #32, #32
 +    add  x6, x3, x4
-+    str  x6, [x19, x5]
 +    add  x3, x3, x21
 +    UNPACK_RD x2
 +    UNPACK_RM x4
 +    LOAD_ZR x0, x2
 +    LOAD_ZR x1, x4
 +    stp  x0, x1, [x3]
++    str  x6, [x19, x5]
 +    NEXT
 +
 +/* --------------------------------------------------------------------------
@@ -3493,3 +3682,6 @@
 +DEF_FUSED_CMP32 ss_g_fused_cmp32_bhi, b.hi
 +DEF_FUSED_CMP32 ss_g_fused_cmp32_blt, b.lt
 +DEF_FUSED_CMP32 ss_g_fused_cmp32_ble, b.le
++
++.global starshell_fast_code_end
++starshell_fast_code_end:

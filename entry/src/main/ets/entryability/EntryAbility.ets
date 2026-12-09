@@ -33,6 +33,11 @@ export default class EntryAbility extends UIAbility {
             const f = fileIo.openSync(`${this.context.filesDir}/.selftest-qemu`,
               fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
             fileIo.closeSync(f);
+          } else {
+            try {
+              fileIo.unlinkSync(`${this.context.filesDir}/.selftest-qemu`);
+            } catch (_) {
+            }
           }
           termBridge.runStaticSelftest(this.context.filesDir, `${this.context.filesDir}/sysroot`);
         }

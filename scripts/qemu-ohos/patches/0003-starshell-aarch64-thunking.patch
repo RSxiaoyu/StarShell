@@ -1581,6 +1581,34 @@
 +    return (long)do_syscall(cpu_env(thread_cpu), (int)nr, a0, a1, a2, a3, a4, a5, 0, 0);
 +}
 +
++typedef long (*ss_svc_dispatch_fn)(long, long, long, long, long, long, long);
++static pthread_once_t ss_probe_once = PTHREAD_ONCE_INIT;
++static void *ss_probe_handle;
++static uint64_t (*ss_prime_fn)(uint32_t);
++static uint32_t (*ss_adler_fn)(uint32_t, const uint8_t *, uint32_t);
++static void (*ss_set_dispatch_fn)(ss_svc_dispatch_fn);
++
++static void ss_probe_init(void)
++{
++    ss_probe_handle = dlopen("libss_probe.so", RTLD_NOW);
++    if (!ss_probe_handle) {
++        ss_probe_handle = dlopen("/data/storage/el1/bundle/libs/arm64/libss_probe.so", RTLD_NOW);
++    }
++    if (ss_probe_handle) {
++        ss_prime_fn = (uint64_t (*)(uint32_t))dlsym(ss_probe_handle, "ss_aot_prime_sum");
++        ss_adler_fn = (uint32_t (*)(uint32_t, const uint8_t *, uint32_t))dlsym(ss_probe_handle, "ss_aot_adler32");
++        ss_set_dispatch_fn = (void (*)(ss_svc_dispatch_fn))dlsym(ss_probe_handle, "ss_set_svc_dispatch");
++        if (ss_set_dispatch_fn) {
++            /* Bind L1 AOT g_svc_dispatch to QEMU syscall emulation; no raw svc #0. */
++            ss_set_dispatch_fn(starshell_l1_svc_dispatch);
++        }
++    }
++    fprintf(stderr, "[L1_L2_THUNK] dlopen=%p prime=%p adler=%p guest_base=0x%lx\n",
++            ss_probe_handle, (void *)ss_prime_fn, (void *)ss_adler_fn,
++            (unsigned long)guest_base);
++    fflush(stderr);
++}
++
 +void helper_starshell_thunk(CPUARMState *env, uint32_t imm)
 +{
 +    CPUState *cs = env_cpu(env);
@@ -2526,34 +2554,7 @@
 +    }
 +    case (0x54f0 - THUNK_MAGIC_CALL_BASE):
 +    case (0x54f1 - THUNK_MAGIC_CALL_BASE): {
-+        typedef long (*ss_svc_dispatch_fn)(long, long, long, long, long, long, long);
-+        static void *ss_probe_handle;
-+        static uint64_t (*ss_prime_fn)(uint32_t);
-+        static uint32_t (*ss_adler_fn)(uint32_t, const uint8_t *, uint32_t);
-+        static void (*ss_set_dispatch_fn)(ss_svc_dispatch_fn);
-+        static int ss_logged;
-+        if (!ss_probe_handle) {
-+            ss_probe_handle = dlopen("libss_probe.so", RTLD_NOW);
-+            if (!ss_probe_handle) {
-+                ss_probe_handle = dlopen("/data/storage/el1/bundle/libs/arm64/libss_probe.so", RTLD_NOW);
-+            }
-+            if (ss_probe_handle) {
-+                ss_prime_fn = (uint64_t (*)(uint32_t))dlsym(ss_probe_handle, "ss_aot_prime_sum");
-+                ss_adler_fn = (uint32_t (*)(uint32_t, const uint8_t *, uint32_t))dlsym(ss_probe_handle, "ss_aot_adler32");
-+                ss_set_dispatch_fn = (void (*)(ss_svc_dispatch_fn))dlsym(ss_probe_handle, "ss_set_svc_dispatch");
-+                if (ss_set_dispatch_fn) {
-+                    /* Bind L1 AOT g_svc_dispatch to QEMU syscall emulation; no raw svc #0. */
-+                    ss_set_dispatch_fn(starshell_l1_svc_dispatch);
-+                }
-+            }
-+        }
-+        if (!ss_logged) {
-+            ss_logged = 1;
-+            fprintf(stderr, "[L1_L2_THUNK] dlopen=%p prime=%p adler=%p guest_base=0x%lx\n",
-+                    ss_probe_handle, (void *)ss_prime_fn, (void *)ss_adler_fn,
-+                    (unsigned long)guest_base);
-+            fflush(stderr);
-+        }
++        pthread_once(&ss_probe_once, ss_probe_init);
 +        if (id == (0x54f0 - THUNK_MAGIC_CALL_BASE) && ss_prime_fn) {
 +            x[0] = ss_prime_fn((uint32_t)x[0]);
 +        } else if (id == (0x54f1 - THUNK_MAGIC_CALL_BASE) && ss_adler_fn) {

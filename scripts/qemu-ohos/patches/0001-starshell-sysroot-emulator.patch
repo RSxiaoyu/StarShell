@@ -4022,7 +4022,7 @@ diff --git a/linux-user/elfload.c b/linux-user/elfload.c
               * Avoid collision with the loader by providing a different
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -7247,8 +7247,37 @@
+@@ -7247,8 +7247,39 @@
              return -QEMU_ERESTARTSYS;
          }
  
@@ -4054,6 +4054,8 @@ diff --git a/linux-user/elfload.c b/linux-user/elfload.c
 +                             (ss_saved_fl[i] & FD_CLOEXEC) ? O_CLOEXEC : 0);
 +                    }
 +                    close(ss_saved_fd[i]);
++                } else if (ret == 0 && fcntl(3 + i, F_GETFD) >= 0) {
++                    close(3 + i);
 +                }
 +            }
 +        }
