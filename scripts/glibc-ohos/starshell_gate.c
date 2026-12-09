@@ -2178,8 +2178,14 @@ sg_execve_with_vuid (const char *exec_path, char *const argv[], char *const envp
 #endif
 
 
-long
-__starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, long a5)
+typedef long (*starshell_svc_dispatch_fn) (long nr, long a0, long a1, long a2,
+                                           long a3, long a4, long a5);
+
+/* Indirect dispatch slot for HSL1 (default impl) vs HSL2 (UML RPC). */
+starshell_svc_dispatch_fn g_svc_dispatch = NULL;
+
+static long
+__starshell_syscall_gate_impl (long nr, long a0, long a1, long a2, long a3, long a4, long a5)
 {
   sg_refresh_env ();
 
@@ -2820,19 +2826,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
       return -ENOSYS;
 
     case __NR_fanotify_mark:
-      {
-        /* (fanotify_fd, flags, mask, dirfd, pathname): only the path needs the
-           guest->host mapping; fanotify itself is refused by the sandbox. */
-        const char *pathname = (const char *)a4;
-        char host[PATH_MAX];
-        if (!pathname)
-          break;
-        int rc = sg_resolve_path ((int)a3, pathname, 1, host, sizeof (host));
-        if (rc != 0)
-          return rc;
-        return RAW_SVC5 (__NR_fanotify_mark, a0, a1, a2, (long)AT_FDCWD,
-                         (long)host);
-      }
+      /* HarmonyOS seccomp seals fanotify_mark(2) with SIGSYS. */
+      return -ENOSYS;
 
     case __NR_setxattr:
     case __NR_lsetxattr:
@@ -3027,7 +3022,11 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
         unsigned int flags = (nr == __NR_fchmodat2) ? (unsigned int)a3 : 0;
         char host[PATH_MAX];
         if (!pathname)
-          break;
+          {
+            if (nr == __NR_fchmodat2)
+              return -ENOSYS;
+            break;
+          }
         if (nr == __NR_fchmodat2)
           {
             if ((flags & ~((unsigned int)AT_SYMLINK_NOFOLLOW
@@ -3036,7 +3035,7 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
             if (!*pathname)
               {
                 if (flags & AT_EMPTY_PATH)
-                  break;
+                  return -ENOSYS;
                 return -ENOENT;
               }
           }
@@ -3054,12 +3053,8 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
            AT_SYMLINK_NOFOLLOW addresses the virtual link itself. */
         if (!follow && sg_host_is_sidecar (host))
           return 0;
-        if (nr == __NR_fchmodat2)
-          {
-            long rc = RAW_SVC4 (__NR_fchmodat2, AT_FDCWD, (long)host, a2, flags);
-            if (rc != -ENOSYS || flags != 0)
-              return rc;
-          }
+        if (nr == __NR_fchmodat2 && flags != 0)
+          return -ENOSYS;
         return RAW_SVC3 (__NR_fchmodat, AT_FDCWD, (long)host, a2);
       }
 
@@ -3445,9 +3440,65 @@ __starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, 
     case __NR_close:
       return sg_close_guest_fd (a0);
 #endif
+
+    /* Stage-2 seccomp SIGSYS closure: privileged/namespace/clock -> -EPERM */
+    case 97:  /* unshare */
+    case 112: /* clock_settime */
+    case 161: /* sethostname */
+    case 162: /* setdomainname */
+    case 170: /* settimeofday */
+    case 171: /* adjtimex */
+    case 266: /* clock_adjtime */
+    case 268: /* setns */
+    case 272: /* kcmp */
+      return -EPERM;
+
+    /* Stage-2 seccomp SIGSYS closure: P0/P1/P2 unsupported -> -ENOSYS */
+    case 42:  /* nfsservctl */
+    case 58:  /* vhangup */
+    case 100: /* get_robust_list */
+    case 104: /* kexec_load */
+    case 105: /* init_module */
+    case 106: /* delete_module */
+    case 116: /* syslog */
+    case 180: case 181: case 182: case 183: case 184: case 185: /* mq_* */
+    case 186: case 187: case 188: case 189: /* msg* */
+    case 190: case 191: case 192: case 193: /* sem* */
+    case 194: case 195: case 196: case 197: /* shm* */
+    case 217: case 218: case 219: /* add_key, request_key, keyctl */
+    case 234: case 235: case 236: case 237: case 238: case 239: /* remap_file_pages / NUMA */
+    case 262: /* fanotify_init */
+    case 273: /* finit_module */
+    case 280: /* bpf */
+    case 288: case 289: case 290: /* pkey_mprotect, pkey_alloc, pkey_free */
+    case 292: /* io_pgetevents */
+    case 294: /* kexec_file_load */
+    case 444: case 445: case 446: /* landlock_* */
+    case 447: /* memfd_secret */
+    case 448: /* process_mrelease */
+    case 450: /* set_mempolicy_home_node */
+    case 451: /* cachestat */
+    case 453: /* map_shadow_stack */
+    case 454: case 455: case 456: /* futex_wake, futex_wait, futex_requeue */
+    case 459: case 460: case 461: /* lsm_* */
+    case 462: /* mseal */
+      return -ENOSYS;
     }
 
+  /* Unallocated slots (244..259) and 32-bit time64 / compat gap (295..423) */
+  if ((nr >= 244 && nr <= 259) || (nr >= 295 && nr <= 423))
+    return -ENOSYS;
+
   return RAW_SVC6 (nr, a0, a1, a2, a3, a4, a5);
+}
+
+long
+__starshell_syscall_gate (long nr, long a0, long a1, long a2, long a3, long a4, long a5)
+{
+  starshell_svc_dispatch_fn fn = __atomic_load_n (&g_svc_dispatch, __ATOMIC_ACQUIRE);
+  if (__builtin_expect (fn != NULL, 0))
+    return fn (nr, a0, a1, a2, a3, a4, a5);
+  return __starshell_syscall_gate_impl (nr, a0, a1, a2, a3, a4, a5);
 }
 #if IS_IN (libc)
 hidden_def (__starshell_syscall_gate)

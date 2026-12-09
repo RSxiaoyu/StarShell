@@ -81,6 +81,9 @@ export declare function prepareRuntimeAbi(dest: string, abi: string): boolean
 /** Runs the staged guest self-check script (experiment scaffolding); false when one already started. */
 export declare function runStaticSelftest(filesDir: string, sysroot: string): boolean
 
+/** Runs Stage-1 Pura X diagnostic probes (read-only/isolated); false when one already started. */
+export declare function runStage1Probes(filesDir: string, bundleCodeDir: string): boolean
+
 /** Returns the current background rootfs staging state. */
 export declare function rootfsStageStatus(): RootfsStage
 

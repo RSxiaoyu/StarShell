@@ -133,6 +133,20 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
       (await exists(`${sysroot}/usr/sbin/policy-rc.d`)) &&
       (!isX86(abi) || (await exists(`${glibcDir}/libfs_shim_glibc.so`))) &&
       (await exists(`${localeDir}/LC_CTYPE`))) {
+      if (ENABLE_STATIC_SELFTEST) {
+        try {
+          const installStage2 = async (rawPath: string, dest: string): Promise<void> => {
+            const data = await rm.getRawFileContent(rawPath);
+            const fd = await fileIo.open(`${dest}.tmp`, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+            try { await fileIo.write(fd.fd, data.buffer); } finally { await fileIo.close(fd); }
+            await fileIo.rename(`${dest}.tmp`, dest);
+          };
+          await installStage2('tests/stage2/starcheck.sh', `${sysroot}/usr/local/bin/starcheck.sh`);
+          await installStage2('tests/stage2/seccomp_scan_static', `${sysroot}/usr/local/bin/seccomp_scan_static`);
+          await installStage2('tests/stage2/seccomp_scan_dyn', `${sysroot}/usr/local/bin/seccomp_scan_dyn`);
+          await installStage2('tests/stage2/l1_l2_poc', `${sysroot}/usr/local/bin/l1_l2_poc`);
+        } catch (_err) {}
+      }
       return;
     }
     for (const dir of [`${filesDir}/tmp`, glibcDir, sysroot, `${sysroot}/root`, `${sysroot}/usr`,
@@ -168,9 +182,13 @@ export async function stageRuntimeAsync(ctx: common.UIAbilityContext, abi: strin
     } catch (_err) {
       hilog.info(DOMAIN, TAG, 'debug scripts absent from rawfile');
     }
-    // Static svc-gate regression assets (explicitly enabled debug builds only).
+    // Static svc-gate & stage2 regression assets (explicitly enabled debug builds only).
     if (ENABLE_STATIC_SELFTEST) {
       try {
+        await installRaw('tests/stage2/starcheck.sh', `${sysroot}/usr/local/bin/starcheck.sh`, true);
+        await installRaw('tests/stage2/seccomp_scan_static', `${sysroot}/usr/local/bin/seccomp_scan_static`, true);
+        await installRaw('tests/stage2/seccomp_scan_dyn', `${sysroot}/usr/local/bin/seccomp_scan_dyn`, true);
+        await installRaw('tests/stage2/l1_l2_poc', `${sysroot}/usr/local/bin/l1_l2_poc`, true);
         await installRaw('tests/static-gate/starcheck.sh', `${sysroot}/usr/local/bin/starcheck.sh`, refreshGlibc);
         await installRaw('tests/static-gate/staticgate-go', `${sysroot}/usr/local/bin/staticgate-go`, refreshGlibc);
         await installRaw('tests/static-gate/staticgate-asm', `${sysroot}/usr/local/bin/staticgate-asm`, refreshGlibc);

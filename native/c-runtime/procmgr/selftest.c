@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include "procmgr.h"
 #include "../elfloader/elfloader.h"
+#include "../elfloader/qemu_host.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -61,16 +62,30 @@ static void selftest_install_seccomp(void) {
  * calls only (no setenv, malloc, stdio, or snprintf). */
 static void selftest_child(const char *sysroot, const char *bash_host,
                            const char *script_guest, int wfd,
-                           char *const envp[]) {
+                           char *const envp[], int use_qemu) {
     (void)setsid();
     if (dup2(wfd, STDOUT_FILENO) < 0 || dup2(wfd, STDERR_FILENO) < 0) _exit(120);
     if (wfd > STDERR_FILENO) close(wfd);
 
     (void)chdir(sysroot);
-    syscall(SYS_prctl, 0x6a6974L, 0, 0, 0, 0);
+    (void)signal(SIGPIPE, SIG_DFL);
+    {
+        sigset_t empty;
+        sigemptyset(&empty);
+        (void)sigprocmask(SIG_SETMASK, &empty, NULL);
+    }
+    if (!use_qemu) {
+        syscall(SYS_prctl, 0x6a6974L, 0, 0, 0, 0);
+    }
     selftest_install_seccomp();
 
     char *argv[] = {"/bin/bash", (char *)script_guest, NULL};
+    if (use_qemu) {
+        (void)starshell_qemu_global_dispatch("/bin/bash", 2, argv, envp);
+        static const char qfail_msg[] = "[selftest] qemu global dispatch failed\n";
+        (void)write(STDERR_FILENO, qfail_msg, sizeof(qfail_msg) - 1);
+        _exit(126);
+    }
     (void)starshell_elf_load_and_exec(bash_host, 2, argv, envp);
     static const char fail_msg[] = "[selftest] ELF loader failed\n";
     (void)write(STDERR_FILENO, fail_msg, sizeof(fail_msg) - 1);
@@ -119,13 +134,14 @@ int starshell_selftest_run(const char *files_dir, const char *sysroot) {
         "COLUMNS=120",
         "LINES=30",
         "STARSHELL_FAKE_ROOT=1",
+        "STARSHELL_FULL_SVC_REWRITE=1",
         "STARSHELL_STATIC_GATE_DBG=1",
         env_sysroot,
-        env_glibc,
-        env_ld,
-        env_preload,
         NULL,
     };
+
+    const char *qemu_env = getenv("STARSHELL_SELFTEST_QEMU");
+    int use_qemu = (qemu_env && qemu_env[0] == '1') ? 1 : 0;
 
     int pfd[2];
     if (pipe(pfd) != 0) return -errno;
@@ -138,7 +154,7 @@ int starshell_selftest_run(const char *files_dir, const char *sysroot) {
     }
     if (pid == 0) {
         close(pfd[0]);
-        selftest_child(sysroot, bash_host, "/usr/local/bin/starcheck.sh", pfd[1], envp);
+        selftest_child(sysroot, bash_host, "/usr/local/bin/starcheck.sh", pfd[1], envp, use_qemu);
     }
     close(pfd[1]);
 
