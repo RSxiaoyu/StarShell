@@ -1,0 +1,3030 @@
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -43,6 +43,9 @@
+ #include "tb-jmp-cache.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++#include "../../linux-user/aarch64/starshell_fast.h"
++#endif
+ #include "tb-internal.h"
+ #include "internal-common.h"
+ 
+@@ -943,6 +946,14 @@
+             if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
+                 break;
+             }
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++            if (!cpu->singlestep_enabled && !(s.cflags & CF_NOIRQ) &&
++                starshell_fast_try_exec(cpu)) {
++                last_tb = NULL;
++                continue;
++            }
++            starshell_fast_record_tci();
++#endif
+ 
+             tb = tb_lookup(cpu, s);
+             if (tb == NULL) {
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -32,6 +32,9 @@
+ #include "tcg/tcg.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++extern void starshell_fast_invalidate_all(void);
++#endif
+ #include "tb-internal.h"
+ #include "internal-common.h"
+ #ifdef CONFIG_USER_ONLY
+@@ -788,6 +791,9 @@
+ 
+ void tb_flush(CPUState *cpu)
+ {
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++    starshell_fast_invalidate_all();
++#endif
+     if (tcg_enabled()) {
+         unsigned tb_flush_count = qatomic_read(&tb_ctx.tb_flush_count);
+ 
+@@ -1013,6 +1019,9 @@
+     PageForEachNext n;
+ 
+     assert_memory_lock();
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++    starshell_fast_invalidate_all();
++#endif
+ 
+     PAGE_FOR_EACH_TB(start, last, unused, tb, n) {
+         tb_phys_invalidate__locked(tb);
+--- a/linux-user/aarch64/meson.build
++++ b/linux-user/aarch64/meson.build
+@@ -10,7 +10,7 @@
+ 
+ linux_user_ss.add(when: 'TARGET_AARCH64', if_true: [vdso_be_inc, vdso_le_inc])
+ 
+-linux_user_ss.add(when: 'TARGET_AARCH64', if_true: [files('mte_user_helper.c')])
++linux_user_ss.add(when: 'TARGET_AARCH64', if_true: [files('mte_user_helper.c', 'starshell_fast.c', 'starshell_fast_exec.S')])
+ 
+ syscall_nr_generators += {
+   'aarch64': generator(sh,
+--- a/linux-user/exit.c
++++ b/linux-user/exit.c
+@@ -36,6 +36,10 @@
+         if (__llvm_profile_write_file) {
+                 __llvm_profile_write_file();
+         }
++#if defined(TARGET_AARCH64) && defined(CONFIG_TCG_INTERPRETER)
++        extern void starshell_fast_dump_stats(void);
++        starshell_fast_dump_stats();
++#endif
+         gdb_exit(code);
+         qemu_plugin_user_exit();
+         perf_exit();
+--- /dev/null
++++ b/linux-user/aarch64/starshell_fast.h
+@@ -0,0 +1,217 @@
++#ifndef STARSHELL_FAST_H
++#define STARSHELL_FAST_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++typedef struct CPUState CPUState;
++typedef struct CPUArchState CPUARMState;
++
++typedef struct ss_gadget_ins {
++    const void *fn;
++    uint64_t arg;
++} ss_gadget_ins;
++
++typedef struct ss_fast_exit_info {
++    uint64_t hits;
++    ss_gadget_ins *patch_slot;
++    uint32_t nzcv;
++    uint32_t pad;
++} ss_fast_exit_info;
++
++static inline uint64_t ss_pack(uint8_t rd, uint8_t rn, uint8_t rm,
++                               uint8_t aux, uint32_t imm32)
++{
++    return (uint64_t)(rd * 8u) |
++           ((uint64_t)(rn * 8u) << 8) |
++           ((uint64_t)(rm * 8u) << 16) |
++           ((uint64_t)aux << 24) |
++           ((uint64_t)imm32 << 32);
++}
++
++/* Pack with raw byte aux/ra (ra * 8) */
++static inline uint64_t ss_pack_ra(uint8_t rd, uint8_t rn, uint8_t rm,
++                                  uint8_t ra, uint32_t imm32)
++{
++    return ss_pack(rd, rn, rm, (uint8_t)(ra * 8u), imm32);
++}
++
++bool starshell_fast_try_exec(CPUState *cpu);
++void starshell_fast_invalidate_all(void);
++void starshell_fast_record_tci(void);
++void starshell_fast_dump_stats(void);
++
++extern uint64_t starshell_fast_enter(uint64_t *xregs,
++                                     const ss_gadget_ins *stream,
++                                     uintptr_t guest_base,
++                                     volatile uint32_t *exit_req,
++                                     uint32_t nzcv_in,
++                                     ss_fast_exit_info *exit_info);
++
++/* Macro-op & instruction gadget entry points exported from starshell_fast_exec.S */
++#define SS_GADGET(name) extern const char name[]
++
++SS_GADGET(ss_g_mov_imm64);
++SS_GADGET(ss_g_movz32);
++SS_GADGET(ss_g_movz64);
++SS_GADGET(ss_g_movn32);
++SS_GADGET(ss_g_movn64);
++SS_GADGET(ss_g_movk32);
++SS_GADGET(ss_g_movk64);
++
++SS_GADGET(ss_g_add_imm32);
++SS_GADGET(ss_g_add_imm64);
++SS_GADGET(ss_g_adds_imm32);
++SS_GADGET(ss_g_adds_imm64);
++SS_GADGET(ss_g_sub_imm32);
++SS_GADGET(ss_g_sub_imm64);
++SS_GADGET(ss_g_subs_imm32);
++SS_GADGET(ss_g_subs_imm64);
++SS_GADGET(ss_g_cmp_imm32);
++SS_GADGET(ss_g_cmp_imm64);
++SS_GADGET(ss_g_cmn_imm32);
++SS_GADGET(ss_g_cmn_imm64);
++
++SS_GADGET(ss_g_add_reg32);
++SS_GADGET(ss_g_add_reg64);
++SS_GADGET(ss_g_adds_reg32);
++SS_GADGET(ss_g_adds_reg64);
++SS_GADGET(ss_g_sub_reg32);
++SS_GADGET(ss_g_sub_reg64);
++SS_GADGET(ss_g_subs_reg32);
++SS_GADGET(ss_g_subs_reg64);
++SS_GADGET(ss_g_cmp_reg32);
++SS_GADGET(ss_g_cmp_reg64);
++SS_GADGET(ss_g_cmn_reg32);
++SS_GADGET(ss_g_cmn_reg64);
++
++SS_GADGET(ss_g_add_ext64);
++SS_GADGET(ss_g_sub_ext64);
++
++SS_GADGET(ss_g_mov_reg32);
++SS_GADGET(ss_g_mov_reg64);
++SS_GADGET(ss_g_and_reg32);
++SS_GADGET(ss_g_and_reg64);
++SS_GADGET(ss_g_ands_reg32);
++SS_GADGET(ss_g_ands_reg64);
++SS_GADGET(ss_g_tst_reg32);
++SS_GADGET(ss_g_tst_reg64);
++SS_GADGET(ss_g_bic_reg32);
++SS_GADGET(ss_g_bic_reg64);
++SS_GADGET(ss_g_orr_reg32);
++SS_GADGET(ss_g_orr_reg64);
++SS_GADGET(ss_g_eor_reg32);
++SS_GADGET(ss_g_eor_reg64);
++
++SS_GADGET(ss_g_and_imm32);
++SS_GADGET(ss_g_and_imm64);
++SS_GADGET(ss_g_ands_imm32);
++SS_GADGET(ss_g_ands_imm64);
++SS_GADGET(ss_g_tst_imm32);
++SS_GADGET(ss_g_tst_imm64);
++SS_GADGET(ss_g_orr_imm32);
++SS_GADGET(ss_g_orr_imm64);
++SS_GADGET(ss_g_eor_imm32);
++SS_GADGET(ss_g_eor_imm64);
++
++SS_GADGET(ss_g_lsl_imm32);
++SS_GADGET(ss_g_lsl_imm64);
++SS_GADGET(ss_g_lsr_imm32);
++SS_GADGET(ss_g_lsr_imm64);
++SS_GADGET(ss_g_asr_imm32);
++SS_GADGET(ss_g_asr_imm64);
++SS_GADGET(ss_g_ubfx32);
++SS_GADGET(ss_g_ubfx64);
++SS_GADGET(ss_g_sbfx32);
++SS_GADGET(ss_g_sbfx64);
++
++SS_GADGET(ss_g_lsl_reg32);
++SS_GADGET(ss_g_lsl_reg64);
++SS_GADGET(ss_g_lsr_reg32);
++SS_GADGET(ss_g_lsr_reg64);
++SS_GADGET(ss_g_asr_reg32);
++SS_GADGET(ss_g_asr_reg64);
++
++SS_GADGET(ss_g_madd32);
++SS_GADGET(ss_g_madd64);
++SS_GADGET(ss_g_msub32);
++SS_GADGET(ss_g_msub64);
++SS_GADGET(ss_g_umaddl);
++SS_GADGET(ss_g_smaddl);
++SS_GADGET(ss_g_udiv32);
++SS_GADGET(ss_g_udiv64);
++SS_GADGET(ss_g_sdiv32);
++SS_GADGET(ss_g_sdiv64);
++
++SS_GADGET(ss_g_csel32);
++SS_GADGET(ss_g_csel64);
++SS_GADGET(ss_g_csinc32);
++SS_GADGET(ss_g_csinc64);
++SS_GADGET(ss_g_csinv32);
++SS_GADGET(ss_g_csinv64);
++SS_GADGET(ss_g_csneg32);
++SS_GADGET(ss_g_csneg64);
++
++SS_GADGET(ss_g_ldr32_imm);
++SS_GADGET(ss_g_ldr64_imm);
++SS_GADGET(ss_g_ldrb_imm);
++SS_GADGET(ss_g_ldrh_imm);
++SS_GADGET(ss_g_ldrsw_imm);
++SS_GADGET(ss_g_ldrsb64_imm);
++SS_GADGET(ss_g_ldrsh64_imm);
++SS_GADGET(ss_g_str32_imm);
++SS_GADGET(ss_g_str64_imm);
++SS_GADGET(ss_g_strb_imm);
++SS_GADGET(ss_g_strh_imm);
++
++SS_GADGET(ss_g_ldr32_pre);
++SS_GADGET(ss_g_ldr64_pre);
++SS_GADGET(ss_g_ldr32_post);
++SS_GADGET(ss_g_ldr64_post);
++SS_GADGET(ss_g_str32_pre);
++SS_GADGET(ss_g_str64_pre);
++SS_GADGET(ss_g_str32_post);
++SS_GADGET(ss_g_str64_post);
++
++SS_GADGET(ss_g_ldr32_regoff);
++SS_GADGET(ss_g_ldr64_regoff);
++SS_GADGET(ss_g_ldrb_regoff);
++SS_GADGET(ss_g_str32_regoff);
++SS_GADGET(ss_g_str64_regoff);
++SS_GADGET(ss_g_strb_regoff);
++
++SS_GADGET(ss_g_ldp32_off);
++SS_GADGET(ss_g_ldp64_off);
++SS_GADGET(ss_g_ldp32_pre);
++SS_GADGET(ss_g_ldp64_pre);
++SS_GADGET(ss_g_ldp32_post);
++SS_GADGET(ss_g_ldp64_post);
++SS_GADGET(ss_g_stp32_off);
++SS_GADGET(ss_g_stp64_off);
++SS_GADGET(ss_g_stp32_pre);
++SS_GADGET(ss_g_stp64_pre);
++SS_GADGET(ss_g_stp32_post);
++SS_GADGET(ss_g_stp64_post);
++
++/* Branch & direct-chain gadgets */
++SS_GADGET(ss_g_b_chain);
++SS_GADGET(ss_g_bl_chain);
++SS_GADGET(ss_g_br_exit);
++SS_GADGET(ss_g_blr_exit);
++SS_GADGET(ss_g_bcond_chain);
++SS_GADGET(ss_g_cbz32_chain);
++SS_GADGET(ss_g_cbnz32_chain);
++SS_GADGET(ss_g_cbz64_chain);
++SS_GADGET(ss_g_cbnz64_chain);
++SS_GADGET(ss_g_tbz_chain);
++SS_GADGET(ss_g_tbnz_chain);
++
++/* Macro-op fusion gadgets */
++SS_GADGET(ss_g_fused_umod32);
++SS_GADGET(ss_g_fused_umod64);
++SS_GADGET(ss_g_fused_cmp32_bcond);
++SS_GADGET(ss_g_fused_cmp64_bcond);
++SS_GADGET(ss_g_fused_cmp32_imm_bcond);
++SS_GADGET(ss_g_fused_cmp64_imm_bcond);
++
++#endif /* STARSHELL_FAST_H */
+--- /dev/null
++++ b/linux-user/aarch64/starshell_fast.c
+@@ -0,0 +1,831 @@
++/*
++ * StarShell AArch64->AArch64 direct-threaded gadget decoder & slab cache.
++ *
++ * Bypasses TCG IR and TCI for supported AArch64 basic blocks in CONFIG_USER_ONLY.
++ * Any unsupported instruction at block entry falls back seamlessly to QEMU TCI;
++ * mid-block unsupported instructions end the fast block so the prefix still
++ * runs on the fast path.
++ */
++
++#include "qemu/osdep.h"
++#include "cpu.h"
++#include "exec/page-protection.h"
++#include "qemu.h"
++#include "user-internals.h"
++#include "user/guest-base.h"
++#include "starshell_fast.h"
++
++#include <sys/mman.h>
++
++_Static_assert(offsetof(CPUARMState, pc) - offsetof(CPUARMState, xregs) == 256,
++               "starshell_fast_exec.S requires pc right after xregs[32]");
++
++#define SS_CACHE_SETS       2048u
++#define SS_CACHE_MASK       (SS_CACHE_SETS - 1u)
++#define SS_ARENA_SLOTS      32768u
++#define SS_MAX_BLOCK_INSNS  64u
++
++enum {
++    SS_BLK_EMPTY    = 0,
++    SS_BLK_VALID    = 1,
++    SS_BLK_FALLBACK = 2,
++};
++
++typedef struct ss_fast_block {
++    uint64_t pc;
++    ss_gadget_ins *stream;
++    uint32_t state;
++    uint32_t lru;
++} ss_fast_block;
++
++typedef struct ss_thread_cache {
++    ss_fast_block sets[SS_CACHE_SETS][2];
++    ss_gadget_ins *arena;
++    uint32_t arena_used;
++    uint32_t lru_clock;
++    uint64_t local_epoch;
++    bool initialized;
++} ss_thread_cache;
++
++static uint64_t g_fast_epoch = 1;
++static uint64_t g_total_fast_hits = 0;
++static uint64_t g_total_tci_hits = 0;
++static __thread ss_thread_cache t_cache;
++static __thread uint64_t t_fast_hits = 0;
++static __thread uint64_t t_tci_hits = 0;
++
++void starshell_fast_invalidate_all(void)
++{
++    __atomic_add_fetch(&g_fast_epoch, 1, __ATOMIC_RELEASE);
++}
++
++void starshell_fast_record_tci(void)
++{
++    t_tci_hits++;
++}
++
++void starshell_fast_dump_stats(void)
++{
++    uint64_t f = __atomic_add_fetch(&g_total_fast_hits, t_fast_hits, __ATOMIC_RELAXED);
++    uint64_t t = __atomic_add_fetch(&g_total_tci_hits, t_tci_hits, __ATOMIC_RELAXED);
++    t_fast_hits = 0;
++    t_tci_hits = 0;
++    if (getenv("STARSHELL_FAST_STATS")) {
++        uint64_t tot = f + t;
++        double pct = tot ? (100.0 * (double)f / (double)tot) : 0.0;
++        fprintf(stderr,
++                "[starshell-fast] fast_tb_hits=%" PRIu64 " tci_tb_hits=%" PRIu64
++                " total_tb_exec=%" PRIu64 " hit_rate=%.2f%%\n",
++                f, t, tot, pct);
++        fflush(stderr);
++    }
++}
++
++static inline uint32_t ss_hash_pc(uint64_t pc)
++{
++    uint64_t x = pc >> 2;
++    x ^= x >> 17;
++    x *= 0xed5ad4bbULL;
++    return (uint32_t)(x & SS_CACHE_MASK);
++}
++
++static void ss_cache_reset(ss_thread_cache *c)
++{
++    if (!c->arena) {
++        void *p = mmap(NULL, SS_ARENA_SLOTS * sizeof(ss_gadget_ins),
++                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        if (p == MAP_FAILED) {
++            return;
++        }
++        c->arena = (ss_gadget_ins *)p;
++    }
++    memset(c->sets, 0, sizeof(c->sets));
++    c->arena_used = 0;
++    c->lru_clock = 0;
++    c->local_epoch = __atomic_load_n(&g_fast_epoch, __ATOMIC_ACQUIRE);
++    c->initialized = true;
++}
++
++static inline ss_fast_block *ss_cache_lookup(ss_thread_cache *c, uint64_t pc)
++{
++    uint32_t idx = ss_hash_pc(pc);
++    ss_fast_block *way = c->sets[idx];
++    if (way[0].state != SS_BLK_EMPTY && way[0].pc == pc) {
++        way[0].lru = ++c->lru_clock;
++        return &way[0];
++    }
++    if (way[1].state != SS_BLK_EMPTY && way[1].pc == pc) {
++        way[1].lru = ++c->lru_clock;
++        return &way[1];
++    }
++    return NULL;
++}
++
++static ss_fast_block *ss_cache_alloc_entry(ss_thread_cache *c, uint64_t pc)
++{
++    uint32_t idx = ss_hash_pc(pc);
++    ss_fast_block *way = c->sets[idx];
++    if (way[0].state == SS_BLK_EMPTY) {
++        return &way[0];
++    }
++    if (way[1].state == SS_BLK_EMPTY) {
++        return &way[1];
++    }
++    return (way[0].lru <= way[1].lru) ? &way[0] : &way[1];
++}
++
++/* Sign-extend n-bit value */
++static inline int64_t ss_sext64(uint32_t val, int bits)
++{
++    int shift = 64 - bits;
++    return ((int64_t)val << shift) >> shift;
++}
++
++/* ARMv8 DecodeBitMasks (returns false on invalid encoding) */
++static bool ss_decode_bitmasks(uint32_t N, uint32_t imms, uint32_t immr,
++                               bool is64, uint64_t *out_wmask)
++{
++    uint32_t len_bits = (N << 6) | (~imms & 0x3f);
++    int len = 31 - __builtin_clz(len_bits);
++    if (len < 1 || (!is64 && len > 5) || len > 6) {
++        return false;
++    }
++    uint32_t levels = (1u << len) - 1u;
++    uint32_t s = imms & levels;
++    uint32_t r = immr & levels;
++    if (s == levels) {
++        return false;
++    }
++    uint32_t esize = 1u << len;
++    uint64_t welem = (s + 1u == 64u) ? ~0ULL : ((1ULL << (s + 1u)) - 1ULL);
++    uint64_t w = welem;
++    if (r != 0) {
++        uint64_t mask = (esize == 64) ? ~0ULL : ((1ULL << esize) - 1ULL);
++        w = ((welem >> r) | (welem << (esize - r))) & mask;
++    }
++    uint64_t res = 0;
++    for (uint32_t off = 0; off < (is64 ? 64u : 32u); off += esize) {
++        res |= (w << off);
++    }
++    *out_wmask = res;
++    return true;
++}
++
++static inline void emit(ss_gadget_ins *buf, uint32_t *pos, const void *fn, uint64_t arg)
++{
++    buf[*pos].fn = fn;
++    buf[*pos].arg = arg;
++    (*pos)++;
++}
++
++static inline void emit_u64(ss_gadget_ins *buf, uint32_t *pos, uint64_t val)
++{
++    buf[*pos].fn = (const void *)(uintptr_t)val;
++    buf[*pos].arg = val;
++    (*pos)++;
++}
++
++static inline ss_gadget_ins *ss_resolve_stream(ss_thread_cache *c, uint64_t pc)
++{
++    ss_fast_block *b = ss_cache_lookup(c, pc);
++    return (b && b->state == SS_BLK_VALID) ? b->stream : NULL;
++}
++
++static inline void emit_chain1(ss_thread_cache *c, ss_gadget_ins *buf,
++                               uint32_t *pos, uint64_t target_pc)
++{
++    buf[*pos].fn = ss_resolve_stream(c, target_pc);
++    buf[*pos].arg = target_pc;
++    (*pos)++;
++}
++
++/* Decode one instruction; returns 0=unsupported, 1=normal, 2=terminator */
++static int ss_decode_one(ss_thread_cache *c, uint32_t insn, uint64_t pc,
++                         ss_gadget_ins *buf, uint32_t *pos)
++{
++    /* NOP / HINT (keep HLT/BRK/SVC on TCI) */
++    if (insn == 0xd503201fU) {
++        return 1; /* NOP */
++    }
++
++    /* Unconditional Branch imm: B (000101) / BL (100101) */
++    if ((insn & 0x7c000000U) == 0x14000000U) {
++        int64_t off = ss_sext64(insn & 0x03ffffffU, 26) << 2;
++        uint64_t target = pc + (uint64_t)off;
++        if (insn & 0x80000000U) {
++            emit(buf, pos, ss_g_bl_chain, 0);
++            emit(buf, pos, NULL, pc + 4);
++            emit_chain1(c, buf, pos, target);
++        } else {
++            emit(buf, pos, ss_g_b_chain, 0);
++            emit_chain1(c, buf, pos, target);
++        }
++        return 2;
++    }
++
++    /* B.cond: 01010100 imm19 0 cond */
++    if ((insn & 0xff000010U) == 0x54000000U) {
++        int64_t off = ss_sext64((insn >> 5) & 0x7ffffU, 19) << 2;
++        uint8_t cond = (uint8_t)(insn & 0xfU);
++        emit(buf, pos, ss_g_bcond_chain, ss_pack(0, 0, 0, cond, 0));
++        emit_chain1(c, buf, pos, pc + (uint64_t)off);
++        emit_chain1(c, buf, pos, pc + 4);
++        return 2;
++    }
++
++    /* CBZ / CBNZ: sf 011010 op imm19 Rt */
++    if ((insn & 0x7e000000U) == 0x34000000U) {
++        bool is64 = (insn >> 31) & 1;
++        bool nz = (insn >> 24) & 1;
++        int64_t off = ss_sext64((insn >> 5) & 0x7ffffU, 19) << 2;
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        const void *fn = is64 ? (nz ? ss_g_cbnz64_chain : ss_g_cbz64_chain)
++                              : (nz ? ss_g_cbnz32_chain : ss_g_cbz32_chain);
++        emit(buf, pos, fn, ss_pack(rt, 0, 0, 0, 0));
++        emit_chain1(c, buf, pos, pc + (uint64_t)off);
++        emit_chain1(c, buf, pos, pc + 4);
++        return 2;
++    }
++
++    /* TBZ / TBNZ: b5 011011 op b40 imm14 Rt */
++    if ((insn & 0x7e000000U) == 0x36000000U) {
++        bool nz = (insn >> 24) & 1;
++        uint8_t bit = (uint8_t)(((insn >> 31) << 5) | ((insn >> 19) & 0x1fU));
++        int64_t off = ss_sext64((insn >> 5) & 0x3fffU, 14) << 2;
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        emit(buf, pos, nz ? ss_g_tbnz_chain : ss_g_tbz_chain, ss_pack(rt, 0, 0, bit, 0));
++        emit_chain1(c, buf, pos, pc + (uint64_t)off);
++        emit_chain1(c, buf, pos, pc + 4);
++        return 2;
++    }
++
++    /* Unconditional branch register: BR / BLR / RET */
++    if ((insn & 0xff9ffc1fU) == 0xd61f0000U || insn == 0xd65f03c0U ||
++        (insn & 0xfffffc1fU) == 0xd65f0000U) {
++        uint32_t opc = (insn >> 21) & 3;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        if (opc == 0 || opc == 2) {
++            emit(buf, pos, ss_g_br_exit, ss_pack(0, rn, 0, 0, 0));
++            return 2;
++        } else if (opc == 1) {
++            emit(buf, pos, ss_g_blr_exit, ss_pack(0, rn, 0, 0, 0));
++            emit(buf, pos, NULL, pc + 4);
++            return 2;
++        }
++        return 0;
++    }
++
++    /* ADR / ADRP */
++    if ((insn & 0x1f000000U) == 0x10000000U) {
++        bool is_adrp = (insn >> 31) & 1;
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint32_t immhi = (insn >> 5) & 0x7ffffU;
++        uint32_t immlo = (insn >> 29) & 3U;
++        int64_t imm = ss_sext64((immhi << 2) | immlo, 21);
++        uint64_t val = is_adrp ? ((pc & ~0xfffULL) + (uint64_t)(imm << 12))
++                               : (pc + (uint64_t)imm);
++        emit(buf, pos, ss_g_mov_imm64, ss_pack(rd, 0, 0, 0, 0));
++        emit_u64(buf, pos, val);
++        return 1;
++    }
++
++    /* ADD / ADDS / SUB / SUBS (immediate): sf op S 10001 sh imm12 Rn Rd */
++    if ((insn & 0x1f000000U) == 0x11000000U) {
++        bool is64 = (insn >> 31) & 1;
++        bool sub = (insn >> 30) & 1;
++        bool setf = (insn >> 29) & 1;
++        uint32_t sh = (insn >> 22) & 3U;
++        if (sh > 1) return 0;
++        uint32_t imm12 = ((insn >> 10) & 0xfffU) << (sh ? 12 : 0);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        const void *fn;
++        if (setf && rd == 31) {
++            fn = sub ? (is64 ? ss_g_cmp_imm64 : ss_g_cmp_imm32)
++                     : (is64 ? ss_g_cmn_imm64 : ss_g_cmn_imm32);
++        } else if (setf) {
++            fn = sub ? (is64 ? ss_g_subs_imm64 : ss_g_subs_imm32)
++                     : (is64 ? ss_g_adds_imm64 : ss_g_adds_imm32);
++        } else {
++            fn = sub ? (is64 ? ss_g_sub_imm64 : ss_g_sub_imm32)
++                     : (is64 ? ss_g_add_imm64 : ss_g_add_imm32);
++        }
++        emit(buf, pos, fn, ss_pack(rd, rn, 0, 0, imm12));
++        return 1;
++    }
++
++    /* Move wide (MOVN / MOVZ / MOVK): sf opc 100101 hw imm16 Rd */
++    if ((insn & 0x1f800000U) == 0x12800000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t opc = (insn >> 29) & 3U;
++        uint32_t hw = (insn >> 21) & 3U;
++        if (!is64 && hw > 1) return 0;
++        uint32_t imm16 = (insn >> 5) & 0xffffU;
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t shift = (uint8_t)(hw * 16u);
++        const void *fn = NULL;
++        if (opc == 0) fn = is64 ? ss_g_movn64 : ss_g_movn32;
++        else if (opc == 2) fn = is64 ? ss_g_movz64 : ss_g_movz32;
++        else if (opc == 3) fn = is64 ? ss_g_movk64 : ss_g_movk32;
++        else return 0;
++        emit(buf, pos, fn, ss_pack(rd, 0, 0, shift, imm16));
++        return 1;
++    }
++
++    /* Logical (immediate): sf opc 100100 N immr imms Rn Rd */
++    if ((insn & 0x1f800000U) == 0x12000000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t opc = (insn >> 29) & 3U;
++        uint32_t N = (insn >> 22) & 1U;
++        uint32_t immr = (insn >> 16) & 0x3fU;
++        uint32_t imms = (insn >> 10) & 0x3fU;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint64_t mask = 0;
++        if (!ss_decode_bitmasks(N, imms, immr, is64, &mask)) return 0;
++        const void *fn = NULL;
++        if (opc == 0) fn = is64 ? ss_g_and_imm64 : ss_g_and_imm32;
++        else if (opc == 1) fn = is64 ? ss_g_orr_imm64 : ss_g_orr_imm32;
++        else if (opc == 2) fn = is64 ? ss_g_eor_imm64 : ss_g_eor_imm32;
++        else {
++            fn = (rd == 31) ? (is64 ? ss_g_tst_imm64 : ss_g_tst_imm32)
++                            : (is64 ? ss_g_ands_imm64 : ss_g_ands_imm32);
++        }
++        emit(buf, pos, fn, ss_pack(rd, rn, 0, 0, 0));
++        emit_u64(buf, pos, mask);
++        return 1;
++    }
++
++    /* Bitfield: SBFM (opc=0), UBFM (opc=2) -> LSL/LSR/ASR/UBFX/SBFX */
++    if ((insn & 0x1f800000U) == 0x13000000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t opc = (insn >> 29) & 3U;
++        uint32_t N = (insn >> 22) & 1U;
++        if (N != (uint32_t)is64) return 0;
++        uint32_t immr = (insn >> 16) & 0x3fU;
++        uint32_t imms = (insn >> 10) & 0x3fU;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint32_t bits = is64 ? 64u : 32u;
++        if (opc == 1) return 0; /* BFM */
++        if (opc == 2) {
++            if (imms == bits - 1) {
++                emit(buf, pos, is64 ? ss_g_lsr_imm64 : ss_g_lsr_imm32,
++                     ss_pack(rd, rn, 0, (uint8_t)immr, 0));
++                return 1;
++            }
++            if (imms + 1 == immr) {
++                uint8_t sh = (uint8_t)(bits - immr);
++                emit(buf, pos, is64 ? ss_g_lsl_imm64 : ss_g_lsl_imm32,
++                     ss_pack(rd, rn, 0, sh, 0));
++                return 1;
++            }
++            if (imms >= immr) {
++                uint32_t w = imms - immr + 1;
++                emit(buf, pos, is64 ? ss_g_ubfx64 : ss_g_ubfx32,
++                     ss_pack(rd, rn, 0, (uint8_t)immr, w));
++                return 1;
++            }
++            return 0;
++        }
++        /* opc == 0: SBFM */
++        if (imms == bits - 1) {
++            emit(buf, pos, is64 ? ss_g_asr_imm64 : ss_g_asr_imm32,
++                 ss_pack(rd, rn, 0, (uint8_t)immr, 0));
++            return 1;
++        }
++        if (imms >= immr) {
++            uint32_t w = imms - immr + 1;
++            emit(buf, pos, is64 ? ss_g_sbfx64 : ss_g_sbfx32,
++                 ss_pack(rd, rn, 0, (uint8_t)immr, w));
++            return 1;
++        }
++        return 0;
++    }
++
++    /* ADD / ADDS / SUB / SUBS (shifted register): sf op S 01011 shift 0 Rm imm6 Rn Rd */
++    if ((insn & 0x1f200000U) == 0x0b000000U) {
++        bool is64 = (insn >> 31) & 1;
++        bool sub = (insn >> 30) & 1;
++        bool setf = (insn >> 29) & 1;
++        uint32_t shift = (insn >> 22) & 3U;
++        if (shift == 3) return 0;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint32_t imm6 = (insn >> 10) & 0x3fU;
++        if (!is64 && imm6 >= 32) return 0;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t aux = (uint8_t)((shift << 6) | imm6);
++        const void *fn;
++        if (setf && rd == 31) {
++            fn = sub ? (is64 ? ss_g_cmp_reg64 : ss_g_cmp_reg32)
++                     : (is64 ? ss_g_cmn_reg64 : ss_g_cmn_reg32);
++        } else if (setf) {
++            fn = sub ? (is64 ? ss_g_subs_reg64 : ss_g_subs_reg32)
++                     : (is64 ? ss_g_adds_reg64 : ss_g_adds_reg32);
++        } else {
++            fn = sub ? (is64 ? ss_g_sub_reg64 : ss_g_sub_reg32)
++                     : (is64 ? ss_g_add_reg64 : ss_g_add_reg32);
++        }
++        emit(buf, pos, fn, ss_pack(rd, rn, rm, aux, 0));
++        return 1;
++    }
++
++    /* ADD / SUB (extended register, 64-bit, non-flag): 1 op 0 01011 00 1 Rm option imm3 Rn Rd */
++    if ((insn & 0xbf200000U) == 0x8b200000U) {
++        bool sub = (insn >> 30) & 1;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint32_t opt = (insn >> 13) & 7U;
++        uint32_t imm3 = (insn >> 10) & 7U;
++        if (imm3 > 4) return 0;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        emit(buf, pos, sub ? ss_g_sub_ext64 : ss_g_add_ext64,
++             ss_pack(rd, rn, rm, (uint8_t)((opt << 3) | imm3), 0));
++        return 1;
++    }
++
++    /* Logical (shifted register): sf opc 01010 shift N Rm imm6 Rn Rd */
++    if ((insn & 0x1f000000U) == 0x0a000000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t opc = (insn >> 29) & 3U;
++        uint32_t shift = (insn >> 22) & 3U;
++        uint32_t N = (insn >> 21) & 1U;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint32_t imm6 = (insn >> 10) & 0x3fU;
++        if (!is64 && imm6 >= 32) return 0;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t aux = (uint8_t)((shift << 6) | imm6);
++        const void *fn = NULL;
++        if (opc == 1 && N == 0 && rn == 31 && aux == 0) {
++            fn = is64 ? ss_g_mov_reg64 : ss_g_mov_reg32;
++            emit(buf, pos, fn, ss_pack(rd, 0, rm, 0, 0));
++            return 1;
++        }
++        if (N == 0) {
++            if (opc == 0) fn = is64 ? ss_g_and_reg64 : ss_g_and_reg32;
++            else if (opc == 1) fn = is64 ? ss_g_orr_reg64 : ss_g_orr_reg32;
++            else if (opc == 2) fn = is64 ? ss_g_eor_reg64 : ss_g_eor_reg32;
++            else fn = (rd == 31) ? (is64 ? ss_g_tst_reg64 : ss_g_tst_reg32)
++                                 : (is64 ? ss_g_ands_reg64 : ss_g_ands_reg32);
++        } else {
++            if (opc == 0) fn = is64 ? ss_g_bic_reg64 : ss_g_bic_reg32;
++            else return 0;
++        }
++        emit(buf, pos, fn, ss_pack(rd, rn, rm, aux, 0));
++        return 1;
++    }
++
++    /* Data-processing (2 source): UDIV/SDIV, LSLV/LSRV/ASRV */
++    if ((insn & 0x5fe00000U) == 0x1ac00000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t op = (insn >> 10) & 0x3fU;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (op == 2) fn = is64 ? ss_g_udiv64 : ss_g_udiv32;
++        else if (op == 3) fn = is64 ? ss_g_sdiv64 : ss_g_sdiv32;
++        else if (op == 8) fn = is64 ? ss_g_lsl_reg64 : ss_g_lsl_reg32;
++        else if (op == 9) fn = is64 ? ss_g_lsr_reg64 : ss_g_lsr_reg32;
++        else if (op == 10) fn = is64 ? ss_g_asr_reg64 : ss_g_asr_reg32;
++        else return 0;
++        emit(buf, pos, fn, ss_pack(rd, rn, rm, 0, 0));
++        return 1;
++    }
++
++    /* Data-processing (3 source): MADD / MSUB / UMADDL / SMADDL */
++    if ((insn & 0x1f000000U) == 0x1b000000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t op31 = (insn >> 21) & 7U;
++        bool o0 = (insn >> 15) & 1;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint8_t ra = (uint8_t)((insn >> 10) & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (op31 == 0) {
++            fn = o0 ? (is64 ? ss_g_msub64 : ss_g_msub32)
++                    : (is64 ? ss_g_madd64 : ss_g_madd32);
++        } else if (is64 && op31 == 1 && !o0) {
++            fn = ss_g_smaddl;
++        } else if (is64 && op31 == 5 && !o0) {
++            fn = ss_g_umaddl;
++        } else {
++            return 0;
++        }
++        emit(buf, pos, fn, ss_pack_ra(rd, rn, rm, ra, 0));
++        return 1;
++    }
++
++    /* Conditional select: CSEL / CSINC / CSINV / CSNEG */
++    if ((insn & 0x1fe00000U) == 0x1a800000U) {
++        bool is64 = (insn >> 31) & 1;
++        bool op = (insn >> 30) & 1;
++        bool o2 = (insn >> 10) & 1;
++        if (insn & 0x20000000U) return 0;
++        uint8_t cond = (uint8_t)((insn >> 12) & 0xfU);
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        const void *fn;
++        if (!op && !o2) fn = is64 ? ss_g_csel64 : ss_g_csel32;
++        else if (!op && o2) fn = is64 ? ss_g_csinc64 : ss_g_csinc32;
++        else if (op && !o2) fn = is64 ? ss_g_csinv64 : ss_g_csinv32;
++        else fn = is64 ? ss_g_csneg64 : ss_g_csneg32;
++        emit(buf, pos, fn, ss_pack(rd, rn, rm, cond, 0));
++        return 1;
++    }
++
++    /* Load/Store Pair (non-FP): opc 101 0 mode imm7 Rt2 Rn Rt */
++    if ((insn & 0x3e000000U) == 0x28000000U && ((insn >> 26) & 1) == 0) {
++        uint32_t opc = (insn >> 30) & 3U;
++        if (opc == 3 || opc == 1) return 0; /* ignore LDPSW for now */
++        bool is64 = (opc == 2);
++        bool is_load = (insn >> 22) & 1;
++        uint32_t mode = (insn >> 23) & 3U; /* 1=post, 2=off, 3=pre */
++        if (mode == 0) return 0;
++        int32_t imm7 = (int32_t)ss_sext64((insn >> 15) & 0x7fU, 7);
++        int32_t off = imm7 << (is64 ? 3 : 2);
++        uint8_t rt2 = (uint8_t)((insn >> 10) & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (is_load) {
++            if (mode == 2) fn = is64 ? ss_g_ldp64_off : ss_g_ldp32_off;
++            else if (mode == 3) fn = is64 ? ss_g_ldp64_pre : ss_g_ldp32_pre;
++            else fn = is64 ? ss_g_ldp64_post : ss_g_ldp32_post;
++        } else {
++            if (mode == 2) fn = is64 ? ss_g_stp64_off : ss_g_stp32_off;
++            else if (mode == 3) fn = is64 ? ss_g_stp64_pre : ss_g_stp32_pre;
++            else fn = is64 ? ss_g_stp64_post : ss_g_stp32_post;
++        }
++        emit(buf, pos, fn, ss_pack(rt, rn, rt2, 0, (uint32_t)off));
++        return 1;
++    }
++
++    /* Load/Store (unsigned immediate): size 111 0 01 opc imm12 Rn Rt */
++    if ((insn & 0x3b000000U) == 0x39000000U) {
++        uint32_t size = (insn >> 30) & 3U;
++        uint32_t opc = (insn >> 22) & 3U;
++        uint32_t off = ((insn >> 10) & 0xfffU) << size;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (size == 3) {
++            if (opc == 1) fn = ss_g_ldr64_imm;
++            else if (opc == 0) fn = ss_g_str64_imm;
++        } else if (size == 2) {
++            if (opc == 1) fn = ss_g_ldr32_imm;
++            else if (opc == 0) fn = ss_g_str32_imm;
++            else if (opc == 2) fn = ss_g_ldrsw_imm;
++        } else if (size == 1) {
++            if (opc == 1) fn = ss_g_ldrh_imm;
++            else if (opc == 0) fn = ss_g_strh_imm;
++            else if (opc == 2) fn = ss_g_ldrsh64_imm;
++        } else {
++            if (opc == 1) fn = ss_g_ldrb_imm;
++            else if (opc == 0) fn = ss_g_strb_imm;
++            else if (opc == 2) fn = ss_g_ldrsb64_imm;
++        }
++        if (!fn) return 0;
++        emit(buf, pos, fn, ss_pack(rt, rn, 0, 0, off));
++        return 1;
++    }
++
++    /* Load/Store (unscaled / pre / post immediate): size 111 0 00 opc 0 imm9 mode Rn Rt */
++    if ((insn & 0x3b200000U) == 0x38000000U) {
++        uint32_t size = (insn >> 30) & 3U;
++        uint32_t opc = (insn >> 22) & 3U;
++        uint32_t mode = (insn >> 10) & 3U; /* 0=unscaled, 1=post, 3=pre */
++        if (mode == 2) return 0;
++        int32_t off = (int32_t)ss_sext64((insn >> 12) & 0x1ffU, 9);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (mode == 0) {
++            if (size == 3 && opc == 1) fn = ss_g_ldr64_imm;
++            else if (size == 3 && opc == 0) fn = ss_g_str64_imm;
++            else if (size == 2 && opc == 1) fn = ss_g_ldr32_imm;
++            else if (size == 2 && opc == 0) fn = ss_g_str32_imm;
++            else if (size == 2 && opc == 2) fn = ss_g_ldrsw_imm;
++            else if (size == 1 && opc == 1) fn = ss_g_ldrh_imm;
++            else if (size == 1 && opc == 0) fn = ss_g_strh_imm;
++            else if (size == 0 && opc == 1) fn = ss_g_ldrb_imm;
++            else if (size == 0 && opc == 0) fn = ss_g_strb_imm;
++        } else if (size == 3 && opc <= 1) {
++            fn = (opc == 1) ? ((mode == 3) ? ss_g_ldr64_pre : ss_g_ldr64_post)
++                            : ((mode == 3) ? ss_g_str64_pre : ss_g_str64_post);
++        } else if (size == 2 && opc <= 1) {
++            fn = (opc == 1) ? ((mode == 3) ? ss_g_ldr32_pre : ss_g_ldr32_post)
++                            : ((mode == 3) ? ss_g_str32_pre : ss_g_str32_post);
++        }
++        if (!fn) return 0;
++        emit(buf, pos, fn, ss_pack(rt, rn, 0, 0, (uint32_t)off));
++        return 1;
++    }
++
++    /* Load/Store (register offset): size 111 0 00 opc 1 Rm opt S 10 Rn Rt */
++    if ((insn & 0x3b200c00U) == 0x38200800U) {
++        uint32_t size = (insn >> 30) & 3U;
++        uint32_t opc = (insn >> 22) & 3U;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint32_t opt = (insn >> 13) & 7U;
++        bool S = (insn >> 12) & 1;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        if (opc > 1 || (opt != 2 && opt != 3 && opt != 6)) return 0;
++        uint8_t sh = S ? (uint8_t)size : 0;
++        const void *fn = NULL;
++        if (size == 3) fn = opc ? ss_g_ldr64_regoff : ss_g_str64_regoff;
++        else if (size == 2) fn = opc ? ss_g_ldr32_regoff : ss_g_str32_regoff;
++        else if (size == 0) fn = opc ? ss_g_ldrb_regoff : ss_g_strb_regoff;
++        if (!fn) return 0;
++        emit(buf, pos, fn, ss_pack(rt, rn, rm, (uint8_t)((opt << 3) | sh), 0));
++        return 1;
++    }
++
++    return 0;
++}
++
++static ss_fast_block *ss_translate_block(CPUState *cpu, ss_thread_cache *c, uint64_t start_pc)
++{
++    if (c->arena_used + (SS_MAX_BLOCK_INSNS * 2 + 8) >= SS_ARENA_SLOTS) {
++        ss_cache_reset(c);
++        if (!c->arena) {
++            return NULL;
++        }
++    }
++
++    ss_gadget_ins *stream = &c->arena[c->arena_used];
++    uint32_t pos = 0;
++    uint64_t cur_pc = start_pc;
++    uint64_t page_base = start_pc & ~0xfffULL;
++    uint32_t count = 0;
++    bool terminated = false;
++
++    while (count < SS_MAX_BLOCK_INSNS && (cur_pc & ~0xfffULL) == page_base) {
++        if (!guest_addr_valid_untagged(cur_pc) || !(page_get_flags(cur_pc) & PAGE_EXEC)) {
++            break;
++        }
++        uint32_t insn = *(const uint32_t *)g2h(cpu, cur_pc);
++
++        /* Macro-op fusion 1: UDIV + MSUB -> ss_g_fused_umod{32,64} */
++        if ((insn & 0x7fe0fc00U) == 0x1ac00800U &&
++            ((cur_pc + 4) & ~0xfffULL) == page_base &&
++            count + 1 < SS_MAX_BLOCK_INSNS) {
++            uint32_t insn1 = *(const uint32_t *)g2h(cpu, cur_pc + 4);
++            if ((insn1 & 0x7fe08000U) == 0x1b008000U &&
++                (insn >> 31) == (insn1 >> 31)) {
++                bool is64 = (insn >> 31) & 1;
++                uint8_t rd_q = (uint8_t)(insn & 0x1fU);
++                uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++                uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++                uint8_t rd_r = (uint8_t)(insn1 & 0x1fU);
++                uint8_t ra2 = (uint8_t)((insn1 >> 10) & 0x1fU);
++                uint8_t rn1 = (uint8_t)((insn1 >> 5) & 0x1fU);
++                uint8_t rm1 = (uint8_t)((insn1 >> 16) & 0x1fU);
++                if (rd_q != 31 && rn1 == rd_q && rm1 == rm && ra2 == rn) {
++                    emit(stream, &pos, is64 ? ss_g_fused_umod64 : ss_g_fused_umod32,
++                         ss_pack_ra(rd_r, rn, rm, rd_q, 0));
++                    cur_pc += 8;
++                    count += 2;
++                    continue;
++                }
++            }
++        }
++
++        /* Macro-op fusion 2: CMP (unshifted reg or imm) + B.cond */
++        if (((cur_pc + 4) & ~0xfffULL) == page_base) {
++            uint32_t insn1 = *(const uint32_t *)g2h(cpu, cur_pc + 4);
++            if ((insn1 & 0xff000010U) == 0x54000000U) {
++                uint8_t cond = (uint8_t)(insn1 & 0xfU);
++                int64_t off = ss_sext64((insn1 >> 5) & 0x7ffffU, 19) << 2;
++                uint64_t taken_pc = (cur_pc + 4) + (uint64_t)off;
++                uint64_t fall_pc = cur_pc + 8;
++
++                /* CMP reg (SUBS XZR, Xn, Xm with shift=0, imm6=0) */
++                if ((insn & 0x7fe0fc1fU) == 0x6b00001fU) {
++                    bool is64 = (insn >> 31) & 1;
++                    uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++                    uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++                    emit(stream, &pos,
++                         is64 ? ss_g_fused_cmp64_bcond : ss_g_fused_cmp32_bcond,
++                         ss_pack(0, rn, rm, cond, 0));
++                    emit_chain1(c, stream, &pos, taken_pc);
++                    emit_chain1(c, stream, &pos, fall_pc);
++                    terminated = true;
++                    break;
++                }
++                /* CMP imm (SUBS XZR, Xn, #imm12) */
++                if ((insn & 0x7f00001fU) == 0x7100001fU && (((insn >> 22) & 3U) <= 1U)) {
++                    bool is64 = (insn >> 31) & 1;
++                    uint32_t sh = (insn >> 22) & 3U;
++                    uint32_t imm12 = ((insn >> 10) & 0xfffU) << (sh ? 12 : 0);
++                    uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++                    emit(stream, &pos,
++                         is64 ? ss_g_fused_cmp64_imm_bcond : ss_g_fused_cmp32_imm_bcond,
++                         ss_pack(0, rn, 0, cond, imm12));
++                    emit_chain1(c, stream, &pos, taken_pc);
++                    emit_chain1(c, stream, &pos, fall_pc);
++                    terminated = true;
++                    break;
++                }
++            }
++        }
++
++        int rc = ss_decode_one(c, insn, cur_pc, stream, &pos);
++        if (rc == 0) {
++            break;
++        }
++        cur_pc += 4;
++        count++;
++        if (rc == 2) {
++            terminated = true;
++            break;
++        }
++    }
++
++    ss_fast_block *blk = ss_cache_alloc_entry(c, start_pc);
++    blk->pc = start_pc;
++    blk->lru = ++c->lru_clock;
++
++    if (count == 0) {
++        blk->state = SS_BLK_FALLBACK;
++        blk->stream = NULL;
++        return blk;
++    }
++
++    if (!terminated) {
++        emit(stream, &pos, ss_g_b_chain, 0);
++        emit_chain1(c, stream, &pos, cur_pc);
++    }
++
++    c->arena_used += pos;
++    blk->state = SS_BLK_VALID;
++    blk->stream = stream;
++    return blk;
++}
++
++bool starshell_fast_try_exec(CPUState *cpu)
++{
++    CPUARMState *env = cpu_env(cpu);
++    ss_thread_cache *c = &t_cache;
++
++    if (getenv("STARSHELL_NO_FAST_PATH")) {
++        return false;
++    }
++    if (!c->initialized ||
++        c->local_epoch != __atomic_load_n(&g_fast_epoch, __ATOMIC_ACQUIRE)) {
++        ss_cache_reset(c);
++        if (!c->initialized) {
++            return false;
++        }
++    }
++
++    ss_gadget_ins *pending_patch = NULL;
++    uint64_t pending_pc = 0;
++
++    for (;;) {
++        uint64_t pc = env->pc;
++        ss_fast_block *blk = ss_cache_lookup(c, pc);
++        if (!blk) {
++            blk = ss_translate_block(cpu, c, pc);
++            if (!blk) {
++                return false;
++            }
++        }
++        if (pending_patch && blk->state == SS_BLK_VALID && pending_pc == pc) {
++            pending_patch->fn = blk->stream;
++        }
++        if (blk->state != SS_BLK_VALID) {
++            return false;
++        }
++
++        uint32_t nzcv_in = (env->NF & 0x80000000U)
++                         | ((env->ZF == 0) ? 0x40000000U : 0U)
++                         | ((env->CF & 1U) << 29)
++                         | ((env->VF & 0x80000000U) >> 3);
++
++        ss_fast_exit_info exit_info = {0};
++        uint64_t next_pc = starshell_fast_enter(env->xregs, blk->stream, guest_base,
++                                                (volatile uint32_t *)&cpu->exit_request,
++                                                nzcv_in, &exit_info);
++        t_fast_hits += exit_info.hits;
++
++        uint32_t v = exit_info.nzcv;
++        env->ZF = (~v) & 0x40000000U;
++        env->NF = v;
++        env->CF = (v >> 29) & 1U;
++        env->VF = (v << 3) & 0x80000000U;
++        env->pc = next_pc;
++
++        if (exit_info.patch_slot && !qatomic_read(&cpu->exit_request)) {
++            pending_patch = exit_info.patch_slot;
++            pending_pc = next_pc;
++            continue;
++        }
++        return true;
++    }
++}
+--- /dev/null
++++ b/linux-user/aarch64/starshell_fast_exec.S
+@@ -0,0 +1,1890 @@
++/*
++ * StarShell AArch64->AArch64 direct-threaded assembly gadget engine.
++ *
++ * Register pinning inside engine:
++ *   x19 = CPUARMState *env (xregs[0..31] at offset 0, pc at offset 256)
++ *   x20 = ss_gadget_ins *ip (16-byte stride: {fn, arg})
++ *   x21 = guest_base
++ *   x22 = volatile uint32_t *exit_req (&cpu->exit_request)
++ *   x23 = ss_fast_exit_info *exit_info
++ *   x24 = hit_counter
++ *   x25 = block_budget
++ *   x17 = current gadget's 64-bit arg (loaded by NEXT)
++ *
++ * Invariant: non-flag-setting gadgets NEVER clobber hardware NZCV!
++ * (Uses sub/cbz/cbnz instead of cmp/subs for XZR checks.)
++ */
++
++.text
++.align 4
++
++.macro NEXT
++    ldp x16, x17, [x20], #16
++    br  x16
++.endm
++
++.macro LOAD_ZR dst, off
++    ldr \dst, [x19, \off]
++    sub x15, \off, #248
++    cbnz x15, 98f
++    mov \dst, #0
++98:
++.endm
++
++.macro LOAD_ZR32 dst, off
++    ldr \dst, [x19, \off]
++    sub x15, \off, #248
++    cbnz x15, 98f
++    mov \dst, #0
++98:
++.endm
++
++.macro STORE_ZR src, off
++    sub x15, \off, #248
++    cbz x15, 99f
++    str \src, [x19, \off]
++99:
++.endm
++
++.macro STORE_ZR32 src, off
++    sub x15, \off, #248
++    cbz x15, 99f
++    mov w14, \src
++    str x14, [x19, \off]
++99:
++.endm
++
++.macro UNPACK_RD dst
++    and \dst, x17, #0xff
++.endm
++
++.macro UNPACK_RN dst
++    ubfx \dst, x17, #8, #8
++.endm
++
++.macro UNPACK_RM dst
++    ubfx \dst, x17, #16, #8
++.endm
++
++.macro UNPACK_RA dst
++    ubfx \dst, x17, #24, #8
++.endm
++
++/* Chain jump: x1 = target_stream, x0 = target_pc, x20 = &chain_slot */
++.macro CHAIN_TRY
++    cbz  x1, ss_exit_patch
++    ldr  w2, [x22]
++    cbnz w2, ss_exit_done
++    sub  x25, x25, #1
++    cbz  x25, ss_exit_done
++    add  x24, x24, #1
++    mov  x20, x1
++    NEXT
++.endm
++
++/* --------------------------------------------------------------------------
++ * Entry / Exit
++ * uint64_t starshell_fast_enter(env, stream, guest_base, exit_req, nzcv_in, exit_info)
++ * -------------------------------------------------------------------------- */
++.global starshell_fast_enter
++.type starshell_fast_enter, %function
++starshell_fast_enter:
++    stp x29, x30, [sp, #-80]!
++    mov x29, sp
++    stp x19, x20, [sp, #16]
++    stp x21, x22, [sp, #32]
++    stp x23, x24, [sp, #48]
++    str x25,      [sp, #64]
++
++    mov x19, x0
++    mov x20, x1
++    mov x21, x2
++    mov x22, x3
++    msr nzcv, x4
++    mov x23, x5
++    mov x24, #1
++    mov x25, #65536
++
++    NEXT
++
++ss_exit_patch:
++    str x20, [x23, #8]      /* exit_info->patch_slot = x20 */
++    b   ss_exit_common
++
++ss_exit_done:
++    str xzr, [x23, #8]      /* exit_info->patch_slot = NULL */
++
++ss_exit_common:
++    mrs x1, nzcv
++    str w1,  [x23, #16]     /* exit_info->nzcv */
++    str x24, [x23, #0]      /* exit_info->hits */
++    str x0,  [x19, #256]    /* env->pc = next_pc */
++
++    ldr x25,      [sp, #64]
++    ldp x23, x24, [sp, #48]
++    ldp x21, x22, [sp, #32]
++    ldp x19, x20, [sp, #16]
++    ldp x29, x30, [sp], #80
++    ret
++
++/* --------------------------------------------------------------------------
++ * Macro-op: load 64-bit constant (used for ADR/ADRP/decoded bitmasks)
++ * Next slot holds raw 64-bit constant!
++ * -------------------------------------------------------------------------- */
++.global ss_g_mov_imm64
++ss_g_mov_imm64:
++    ldr  x0, [x20], #16
++    UNPACK_RD x1
++    STORE_ZR x0, x1
++    NEXT
++
++.global ss_g_movz32
++ss_g_movz32:
++    ubfx x0, x17, #32, #16
++    ubfx x1, x17, #24, #8
++    lsl  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_movz64
++ss_g_movz64:
++    ubfx x0, x17, #32, #16
++    ubfx x1, x17, #24, #8
++    lsl  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_movn32
++ss_g_movn32:
++    ubfx x0, x17, #32, #16
++    ubfx x1, x17, #24, #8
++    lsl  w0, w0, w1
++    mvn  w0, w0
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_movn64
++ss_g_movn64:
++    ubfx x0, x17, #32, #16
++    ubfx x1, x17, #24, #8
++    lsl  x0, x0, x1
++    mvn  x0, x0
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_movk32
++ss_g_movk32:
++    UNPACK_RD x2
++    ldr  x3, [x19, x2]
++    ubfx x0, x17, #32, #16
++    ubfx x1, x17, #24, #8
++    mov  w4, #0xffff
++    lsl  w4, w4, w1
++    lsl  w0, w0, w1
++    bic  w3, w3, w4
++    orr  w3, w3, w0
++    STORE_ZR32 w3, x2
++    NEXT
++
++.global ss_g_movk64
++ss_g_movk64:
++    UNPACK_RD x2
++    ldr  x3, [x19, x2]
++    ubfx x0, x17, #32, #16
++    ubfx x1, x17, #24, #8
++    mov  x4, #0xffff
++    lsl  x4, x4, x1
++    lsl  x0, x0, x1
++    bic  x3, x3, x4
++    orr  x3, x3, x0
++    STORE_ZR x3, x2
++    NEXT
++
++/* --------------------------------------------------------------------------
++ * ADD/SUB/CMP/CMN Immediate (Rn=31 is SP; Rd=31 is SP for ADD/SUB, XZR for ADDS/SUBS)
++ * -------------------------------------------------------------------------- */
++.global ss_g_add_imm32
++ss_g_add_imm32:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    add  w0, w0, w1
++    UNPACK_RD x2
++    mov  w0, w0
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_add_imm64
++ss_g_add_imm64:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    add  x0, x0, x1
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_adds_imm32
++ss_g_adds_imm32:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    adds w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_adds_imm64
++ss_g_adds_imm64:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    adds x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_sub_imm32
++ss_g_sub_imm32:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    sub  w0, w0, w1
++    UNPACK_RD x2
++    mov  w0, w0
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_sub_imm64
++ss_g_sub_imm64:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    sub  x0, x0, x1
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_subs_imm32
++ss_g_subs_imm32:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    subs w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_subs_imm64
++ss_g_subs_imm64:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    subs x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_cmp_imm32
++ss_g_cmp_imm32:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    cmp  w0, w1
++    NEXT
++
++.global ss_g_cmp_imm64
++ss_g_cmp_imm64:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    cmp  x0, x1
++    NEXT
++
++.global ss_g_cmn_imm32
++ss_g_cmn_imm32:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    cmn  w0, w1
++    NEXT
++
++.global ss_g_cmn_imm64
++ss_g_cmn_imm64:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    cmn  x0, x1
++    NEXT
++
++/* --------------------------------------------------------------------------
++ * ADD/SUB/CMP/CMN Register (supports shift in aux: [7:6]=type, [5:0]=imm6)
++ * -------------------------------------------------------------------------- */
++.macro APPLY_SHIFT32 reg, aux
++    cbz  \aux, 1f
++    ubfx x3, \aux, #6, #2
++    and  x4, \aux, #0x3f
++    cbz  x3, 2f
++    sub  x3, x3, #1
++    cbz  x3, 3f
++    sub  x3, x3, #1
++    cbz  x3, 4f
++    ror  \reg, \reg, w4
++    b    1f
++2:  lsl  \reg, \reg, w4
++    b    1f
++3:  lsr  \reg, \reg, w4
++    b    1f
++4:  asr  \reg, \reg, w4
++1:
++.endm
++
++.macro APPLY_SHIFT64 reg, aux
++    cbz  \aux, 1f
++    ubfx x3, \aux, #6, #2
++    and  x4, \aux, #0x3f
++    cbz  x3, 2f
++    sub  x3, x3, #1
++    cbz  x3, 3f
++    sub  x3, x3, #1
++    cbz  x3, 4f
++    ror  \reg, \reg, x4
++    b    1f
++2:  lsl  \reg, \reg, x4
++    b    1f
++3:  lsr  \reg, \reg, x4
++    b    1f
++4:  asr  \reg, \reg, x4
++1:
++.endm
++
++.global ss_g_add_reg32
++ss_g_add_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    add  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_add_reg64
++ss_g_add_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    add  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_adds_reg32
++ss_g_adds_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    adds w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_adds_reg64
++ss_g_adds_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    adds x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_sub_reg32
++ss_g_sub_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    sub  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_sub_reg64
++ss_g_sub_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    sub  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_subs_reg32
++ss_g_subs_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    subs w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_subs_reg64
++ss_g_subs_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    subs x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_cmp_reg32
++ss_g_cmp_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    cmp  w0, w1
++    NEXT
++
++.global ss_g_cmp_reg64
++ss_g_cmp_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    cmp  x0, x1
++    NEXT
++
++.global ss_g_cmn_reg32
++ss_g_cmn_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    cmn  w0, w1
++    NEXT
++
++.global ss_g_cmn_reg64
++ss_g_cmn_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    cmn  x0, x1
++    NEXT
++
++/* ADD/SUB extended register 64-bit: aux = (option << 3) | imm3 */
++.macro EXTEND64 reg, aux
++    ubfx x3, \aux, #3, #3
++    and  x4, \aux, #7
++    adr  x5, 10f
++    add  x5, x5, x3, lsl #3
++    br   x5
++10:
++    ubfx \reg, \reg, #0, #8
++    b    11f
++    ubfx \reg, \reg, #0, #16
++    b    11f
++    ubfx \reg, \reg, #0, #32
++    b    11f
++    nop
++    b    11f
++    sbfx \reg, \reg, #0, #8
++    b    11f
++    sbfx \reg, \reg, #0, #16
++    b    11f
++    sbfx \reg, \reg, #0, #32
++    b    11f
++    nop
++11:
++    lsl  \reg, \reg, x4
++.endm
++
++.global ss_g_add_ext64
++ss_g_add_ext64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    ldr  x0, [x19, x0]
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    EXTEND64 x1, x2
++    add  x0, x0, x1
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_sub_ext64
++ss_g_sub_ext64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    ldr  x0, [x19, x0]
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    EXTEND64 x1, x2
++    sub  x0, x0, x1
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++/* --------------------------------------------------------------------------
++ * Logical & Move Register
++ * -------------------------------------------------------------------------- */
++.global ss_g_mov_reg32
++ss_g_mov_reg32:
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_mov_reg64
++ss_g_mov_reg64:
++    UNPACK_RM x1
++    LOAD_ZR x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_and_reg32
++ss_g_and_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    and  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_and_reg64
++ss_g_and_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    and  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_ands_reg32
++ss_g_ands_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    ands w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_ands_reg64
++ss_g_ands_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    ands x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_tst_reg32
++ss_g_tst_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    tst  w0, w1
++    NEXT
++
++.global ss_g_tst_reg64
++ss_g_tst_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    tst  x0, x1
++    NEXT
++
++.global ss_g_bic_reg32
++ss_g_bic_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    bic  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_bic_reg64
++ss_g_bic_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    bic  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_orr_reg32
++ss_g_orr_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    orr  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_orr_reg64
++ss_g_orr_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    orr  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_eor_reg32
++ss_g_eor_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    eor  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_eor_reg64
++ss_g_eor_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    eor  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++/* Logical Immediate: 2nd slot holds 64-bit bitmask */
++.global ss_g_and_imm32
++ss_g_and_imm32:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    and  w0, w0, w1
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_and_imm64
++ss_g_and_imm64:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    and  x0, x0, x1
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_ands_imm32
++ss_g_ands_imm32:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    ands w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_ands_imm64
++ss_g_ands_imm64:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    ands x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_tst_imm32
++ss_g_tst_imm32:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    tst  w0, w1
++    NEXT
++
++.global ss_g_tst_imm64
++ss_g_tst_imm64:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    tst  x0, x1
++    NEXT
++
++.global ss_g_orr_imm32
++ss_g_orr_imm32:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    orr  w0, w0, w1
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_orr_imm64
++ss_g_orr_imm64:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    orr  x0, x0, x1
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_eor_imm32
++ss_g_eor_imm32:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    eor  w0, w0, w1
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_eor_imm64
++ss_g_eor_imm64:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    eor  x0, x0, x1
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++/* --------------------------------------------------------------------------
++ * Shifts & Bitfield (LSL/LSR/ASR imm & reg, UBFX/SBFX)
++ * -------------------------------------------------------------------------- */
++.global ss_g_lsl_imm32
++ss_g_lsl_imm32:
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    ubfx x1, x17, #24, #8
++    lsl  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_lsl_imm64
++ss_g_lsl_imm64:
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    ubfx x1, x17, #24, #8
++    lsl  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_lsr_imm32
++ss_g_lsr_imm32:
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    ubfx x1, x17, #24, #8
++    lsr  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_lsr_imm64
++ss_g_lsr_imm64:
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    ubfx x1, x17, #24, #8
++    lsr  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_asr_imm32
++ss_g_asr_imm32:
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    ubfx x1, x17, #24, #8
++    asr  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_asr_imm64
++ss_g_asr_imm64:
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    ubfx x1, x17, #24, #8
++    asr  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++/* UBFX/SBFX: aux = lsb, imm32 = width (1..64) */
++.global ss_g_ubfx32
++ss_g_ubfx32:
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    ubfx x1, x17, #24, #8     /* lsb */
++    ubfx x2, x17, #32, #8     /* width */
++    lsr  w0, w0, w1
++    sub  x3, x2, #32
++    cbz  x3, 1f
++    mov  w4, #1
++    lsl  w4, w4, w2
++    sub  w4, w4, #1
++    and  w0, w0, w4
++1:  UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_ubfx64
++ss_g_ubfx64:
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    ubfx x1, x17, #24, #8
++    ubfx x2, x17, #32, #8
++    lsr  x0, x0, x1
++    sub  x3, x2, #64
++    cbz  x3, 1f
++    mov  x4, #1
++    lsl  x4, x4, x2
++    sub  x4, x4, #1
++    and  x0, x0, x4
++1:  UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_sbfx32
++ss_g_sbfx32:
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    ubfx x1, x17, #24, #8     /* lsb */
++    ubfx x2, x17, #32, #8     /* width */
++    add  x3, x1, x2
++    mov  w4, #32
++    sub  w4, w4, w3
++    lsl  w0, w0, w4
++    add  w4, w4, w1
++    asr  w0, w0, w4
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_sbfx64
++ss_g_sbfx64:
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    ubfx x1, x17, #24, #8
++    ubfx x2, x17, #32, #8
++    add  x3, x1, x2
++    mov  x4, #64
++    sub  x4, x4, x3
++    lsl  x0, x0, x4
++    add  x4, x4, x1
++    asr  x0, x0, x4
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_lsl_reg32
++ss_g_lsl_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    lsl  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_lsl_reg64
++ss_g_lsl_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    lsl  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_lsr_reg32
++ss_g_lsr_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    lsr  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_lsr_reg64
++ss_g_lsr_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    lsr  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_asr_reg32
++ss_g_asr_reg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    asr  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_asr_reg64
++ss_g_asr_reg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    asr  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++/* --------------------------------------------------------------------------
++ * Multiply / Divide
++ * -------------------------------------------------------------------------- */
++.global ss_g_madd32
++ss_g_madd32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    UNPACK_RA x2
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    LOAD_ZR32 w2, x2
++    madd w0, w0, w1, w2
++    UNPACK_RD x3
++    STORE_ZR32 w0, x3
++    NEXT
++
++.global ss_g_madd64
++ss_g_madd64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    UNPACK_RA x2
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    LOAD_ZR x2, x2
++    madd x0, x0, x1, x2
++    UNPACK_RD x3
++    STORE_ZR x0, x3
++    NEXT
++
++.global ss_g_msub32
++ss_g_msub32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    UNPACK_RA x2
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    LOAD_ZR32 w2, x2
++    msub w0, w0, w1, w2
++    UNPACK_RD x3
++    STORE_ZR32 w0, x3
++    NEXT
++
++.global ss_g_msub64
++ss_g_msub64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    UNPACK_RA x2
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    LOAD_ZR x2, x2
++    msub x0, x0, x1, x2
++    UNPACK_RD x3
++    STORE_ZR x0, x3
++    NEXT
++
++.global ss_g_umaddl
++ss_g_umaddl:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    UNPACK_RA x2
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    LOAD_ZR x2, x2
++    umaddl x0, w0, w1, x2
++    UNPACK_RD x3
++    STORE_ZR x0, x3
++    NEXT
++
++.global ss_g_smaddl
++ss_g_smaddl:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    UNPACK_RA x2
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    LOAD_ZR x2, x2
++    smaddl x0, w0, w1, x2
++    UNPACK_RD x3
++    STORE_ZR x0, x3
++    NEXT
++
++.global ss_g_udiv32
++ss_g_udiv32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    udiv w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_udiv64
++ss_g_udiv64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    udiv x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_sdiv32
++ss_g_sdiv32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    sdiv w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_sdiv64
++ss_g_sdiv64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    sdiv x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++/* --------------------------------------------------------------------------
++ * Macro-op Fusion: UDIV + MSUB (modulo: Xq = Xn / Xm; Xr = Xn - Xq * Xm)
++ * arg: rd_r*8 | (rn*8 << 8) | (rm*8 << 16) | (rd_q*8 << 24)
++ * -------------------------------------------------------------------------- */
++.global ss_g_fused_umod32
++ss_g_fused_umod32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    udiv w3, w0, w1
++    msub w0, w3, w1, w0
++    UNPACK_RA x4
++    STORE_ZR32 w3, x4
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_fused_umod64
++ss_g_fused_umod64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    udiv x3, x0, x1
++    msub x0, x3, x1, x0
++    UNPACK_RA x4
++    STORE_ZR x3, x4
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++/* --------------------------------------------------------------------------
++ * Conditional Select (CSEL / CSINC / CSINV / CSNEG)
++ * -------------------------------------------------------------------------- */
++.Lcond_test_tbl:
++    b.eq .Lcond_t; b .Lcond_f
++    b.ne .Lcond_t; b .Lcond_f
++    b.cs .Lcond_t; b .Lcond_f
++    b.cc .Lcond_t; b .Lcond_f
++    b.mi .Lcond_t; b .Lcond_f
++    b.pl .Lcond_t; b .Lcond_f
++    b.vs .Lcond_t; b .Lcond_f
++    b.vc .Lcond_t; b .Lcond_f
++    b.hi .Lcond_t; b .Lcond_f
++    b.ls .Lcond_t; b .Lcond_f
++    b.ge .Lcond_t; b .Lcond_f
++    b.lt .Lcond_t; b .Lcond_f
++    b.gt .Lcond_t; b .Lcond_f
++    b.le .Lcond_t; b .Lcond_f
++    b    .Lcond_t; nop
++    b    .Lcond_t; nop
++
++.global ss_g_csel32
++ss_g_csel32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #4
++    adr  x7, .Lcond_test_tbl
++    add  x7, x7, x2, lsl #3
++    br   x7
++.Lcond_t:
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++.Lcond_f:
++    UNPACK_RD x2
++    STORE_ZR x1, x2
++    NEXT
++
++.global ss_g_csel64
++ss_g_csel64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #4
++    adr  x7, .Lcond_test_tbl
++    add  x7, x7, x2, lsl #3
++    br   x7
++
++.global ss_g_csinc32
++ss_g_csinc32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    add  w1, w1, #1
++    ubfx x2, x17, #24, #4
++    adr  x7, .Lcond_test_tbl
++    add  x7, x7, x2, lsl #3
++    br   x7
++
++.global ss_g_csinc64
++ss_g_csinc64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    add  x1, x1, #1
++    ubfx x2, x17, #24, #4
++    adr  x7, .Lcond_test_tbl
++    add  x7, x7, x2, lsl #3
++    br   x7
++
++.global ss_g_csinv32
++ss_g_csinv32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    mvn  w1, w1
++    ubfx x2, x17, #24, #4
++    adr  x7, .Lcond_test_tbl
++    add  x7, x7, x2, lsl #3
++    br   x7
++
++.global ss_g_csinv64
++ss_g_csinv64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    mvn  x1, x1
++    ubfx x2, x17, #24, #4
++    adr  x7, .Lcond_test_tbl
++    add  x7, x7, x2, lsl #3
++    br   x7
++
++.global ss_g_csneg32
++ss_g_csneg32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    neg  w1, w1
++    ubfx x2, x17, #24, #4
++    adr  x7, .Lcond_test_tbl
++    add  x7, x7, x2, lsl #3
++    br   x7
++
++.global ss_g_csneg64
++ss_g_csneg64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    neg  x1, x1
++    ubfx x2, x17, #24, #4
++    adr  x7, .Lcond_test_tbl
++    add  x7, x7, x2, lsl #3
++    br   x7
++
++/* --------------------------------------------------------------------------
++ * Loads & Stores (imm offset, pre/post-index, reg-offset, LDP/STP)
++ * -------------------------------------------------------------------------- */
++.macro EA_IMM dst
++    UNPACK_RN x3
++    ldr  x3, [x19, x3]
++    sbfx x4, x17, #32, #32
++    add  x3, x3, x4
++    add  \dst, x3, x21
++.endm
++
++.global ss_g_ldr32_imm
++ss_g_ldr32_imm:
++    EA_IMM x3
++    ldr  w0, [x3]
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_ldr64_imm
++ss_g_ldr64_imm:
++    EA_IMM x3
++    ldr  x0, [x3]
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_ldrb_imm
++ss_g_ldrb_imm:
++    EA_IMM x3
++    ldrb w0, [x3]
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_ldrh_imm
++ss_g_ldrh_imm:
++    EA_IMM x3
++    ldrh w0, [x3]
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_ldrsw_imm
++ss_g_ldrsw_imm:
++    EA_IMM x3
++    ldrsw x0, [x3]
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_ldrsb64_imm
++ss_g_ldrsb64_imm:
++    EA_IMM x3
++    ldrsb x0, [x3]
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_ldrsh64_imm
++ss_g_ldrsh64_imm:
++    EA_IMM x3
++    ldrsh x0, [x3]
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_str32_imm
++ss_g_str32_imm:
++    EA_IMM x3
++    UNPACK_RD x2
++    LOAD_ZR32 w0, x2
++    str  w0, [x3]
++    NEXT
++
++.global ss_g_str64_imm
++ss_g_str64_imm:
++    EA_IMM x3
++    UNPACK_RD x2
++    LOAD_ZR x0, x2
++    str  x0, [x3]
++    NEXT
++
++.global ss_g_strb_imm
++ss_g_strb_imm:
++    EA_IMM x3
++    UNPACK_RD x2
++    LOAD_ZR32 w0, x2
++    strb w0, [x3]
++    NEXT
++
++.global ss_g_strh_imm
++ss_g_strh_imm:
++    EA_IMM x3
++    UNPACK_RD x2
++    LOAD_ZR32 w0, x2
++    strh w0, [x3]
++    NEXT
++
++.global ss_g_ldr32_pre
++ss_g_ldr32_pre:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x3, x3, x4
++    str  x3, [x19, x5]
++    add  x3, x3, x21
++    ldr  w0, [x3]
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_ldr64_pre
++ss_g_ldr64_pre:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x3, x3, x4
++    str  x3, [x19, x5]
++    add  x3, x3, x21
++    ldr  x0, [x3]
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_ldr32_post
++ss_g_ldr32_post:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    str  x6, [x19, x5]
++    add  x3, x3, x21
++    ldr  w0, [x3]
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_ldr64_post
++ss_g_ldr64_post:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    str  x6, [x19, x5]
++    add  x3, x3, x21
++    ldr  x0, [x3]
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_str32_pre
++ss_g_str32_pre:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x3, x3, x4
++    str  x3, [x19, x5]
++    add  x3, x3, x21
++    UNPACK_RD x2
++    LOAD_ZR32 w0, x2
++    str  w0, [x3]
++    NEXT
++
++.global ss_g_str64_pre
++ss_g_str64_pre:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x3, x3, x4
++    str  x3, [x19, x5]
++    add  x3, x3, x21
++    UNPACK_RD x2
++    LOAD_ZR x0, x2
++    str  x0, [x3]
++    NEXT
++
++.global ss_g_str32_post
++ss_g_str32_post:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    str  x6, [x19, x5]
++    add  x3, x3, x21
++    UNPACK_RD x2
++    LOAD_ZR32 w0, x2
++    str  w0, [x3]
++    NEXT
++
++.global ss_g_str64_post
++ss_g_str64_post:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    str  x6, [x19, x5]
++    add  x3, x3, x21
++    UNPACK_RD x2
++    LOAD_ZR x0, x2
++    str  x0, [x3]
++    NEXT
++
++.macro EA_REGOFF dst
++    UNPACK_RN x3
++    UNPACK_RM x4
++    ldr  x3, [x19, x3]
++    LOAD_ZR x4, x4
++    ubfx x5, x17, #24, #8
++    EXTEND64 x4, x5
++    add  x3, x3, x4
++    add  \dst, x3, x21
++.endm
++
++.global ss_g_ldr32_regoff
++ss_g_ldr32_regoff:
++    EA_REGOFF x3
++    ldr  w0, [x3]
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_ldr64_regoff
++ss_g_ldr64_regoff:
++    EA_REGOFF x3
++    ldr  x0, [x3]
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_ldrb_regoff
++ss_g_ldrb_regoff:
++    EA_REGOFF x3
++    ldrb w0, [x3]
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_str32_regoff
++ss_g_str32_regoff:
++    EA_REGOFF x3
++    UNPACK_RD x2
++    LOAD_ZR32 w0, x2
++    str  w0, [x3]
++    NEXT
++
++.global ss_g_str64_regoff
++ss_g_str64_regoff:
++    EA_REGOFF x3
++    UNPACK_RD x2
++    LOAD_ZR x0, x2
++    str  x0, [x3]
++    NEXT
++
++.global ss_g_strb_regoff
++ss_g_strb_regoff:
++    EA_REGOFF x3
++    UNPACK_RD x2
++    LOAD_ZR32 w0, x2
++    strb w0, [x3]
++    NEXT
++
++/* LDP / STP: arg = rt*8 | (rn*8 << 8) | (rt2*8 << 16) | (imm32 << 32) */
++.global ss_g_ldp32_off
++ss_g_ldp32_off:
++    EA_IMM x3
++    ldp  w0, w1, [x3]
++    UNPACK_RD x2
++    UNPACK_RM x4
++    STORE_ZR32 w0, x2
++    STORE_ZR32 w1, x4
++    NEXT
++
++.global ss_g_ldp64_off
++ss_g_ldp64_off:
++    EA_IMM x3
++    ldp  x0, x1, [x3]
++    UNPACK_RD x2
++    UNPACK_RM x4
++    STORE_ZR x0, x2
++    STORE_ZR x1, x4
++    NEXT
++
++.global ss_g_ldp32_pre
++ss_g_ldp32_pre:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x3, x3, x4
++    str  x3, [x19, x5]
++    add  x3, x3, x21
++    ldp  w0, w1, [x3]
++    UNPACK_RD x2
++    UNPACK_RM x4
++    STORE_ZR32 w0, x2
++    STORE_ZR32 w1, x4
++    NEXT
++
++.global ss_g_ldp64_pre
++ss_g_ldp64_pre:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x3, x3, x4
++    str  x3, [x19, x5]
++    add  x3, x3, x21
++    ldp  x0, x1, [x3]
++    UNPACK_RD x2
++    UNPACK_RM x4
++    STORE_ZR x0, x2
++    STORE_ZR x1, x4
++    NEXT
++
++.global ss_g_ldp32_post
++ss_g_ldp32_post:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    str  x6, [x19, x5]
++    add  x3, x3, x21
++    ldp  w0, w1, [x3]
++    UNPACK_RD x2
++    UNPACK_RM x4
++    STORE_ZR32 w0, x2
++    STORE_ZR32 w1, x4
++    NEXT
++
++.global ss_g_ldp64_post
++ss_g_ldp64_post:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    str  x6, [x19, x5]
++    add  x3, x3, x21
++    ldp  x0, x1, [x3]
++    UNPACK_RD x2
++    UNPACK_RM x4
++    STORE_ZR x0, x2
++    STORE_ZR x1, x4
++    NEXT
++
++.global ss_g_stp32_off
++ss_g_stp32_off:
++    EA_IMM x3
++    UNPACK_RD x2
++    UNPACK_RM x4
++    LOAD_ZR32 w0, x2
++    LOAD_ZR32 w1, x4
++    stp  w0, w1, [x3]
++    NEXT
++
++.global ss_g_stp64_off
++ss_g_stp64_off:
++    EA_IMM x3
++    UNPACK_RD x2
++    UNPACK_RM x4
++    LOAD_ZR x0, x2
++    LOAD_ZR x1, x4
++    stp  x0, x1, [x3]
++    NEXT
++
++.global ss_g_stp32_pre
++ss_g_stp32_pre:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x3, x3, x4
++    str  x3, [x19, x5]
++    add  x3, x3, x21
++    UNPACK_RD x2
++    UNPACK_RM x4
++    LOAD_ZR32 w0, x2
++    LOAD_ZR32 w1, x4
++    stp  w0, w1, [x3]
++    NEXT
++
++.global ss_g_stp64_pre
++ss_g_stp64_pre:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x3, x3, x4
++    str  x3, [x19, x5]
++    add  x3, x3, x21
++    UNPACK_RD x2
++    UNPACK_RM x4
++    LOAD_ZR x0, x2
++    LOAD_ZR x1, x4
++    stp  x0, x1, [x3]
++    NEXT
++
++.global ss_g_stp32_post
++ss_g_stp32_post:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    str  x6, [x19, x5]
++    add  x3, x3, x21
++    UNPACK_RD x2
++    UNPACK_RM x4
++    LOAD_ZR32 w0, x2
++    LOAD_ZR32 w1, x4
++    stp  w0, w1, [x3]
++    NEXT
++
++.global ss_g_stp64_post
++ss_g_stp64_post:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    str  x6, [x19, x5]
++    add  x3, x3, x21
++    UNPACK_RD x2
++    UNPACK_RM x4
++    LOAD_ZR x0, x2
++    LOAD_ZR x1, x4
++    stp  x0, x1, [x3]
++    NEXT
++
++/* --------------------------------------------------------------------------
++ * Branches & Direct Block Chaining
++ * -------------------------------------------------------------------------- */
++.global ss_g_b_chain
++ss_g_b_chain:
++    ldp  x1, x0, [x20]
++    CHAIN_TRY
++
++.global ss_g_bl_chain
++ss_g_bl_chain:
++    ldr  x0, [x20, #8]
++    str  x0, [x19, #240]
++    add  x20, x20, #16
++    ldp  x1, x0, [x20]
++    CHAIN_TRY
++
++.global ss_g_br_exit
++ss_g_br_exit:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    b    ss_exit_done
++
++.global ss_g_blr_exit
++ss_g_blr_exit:
++    ldr  x1, [x20, #8]
++    str  x1, [x19, #240]
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    b    ss_exit_done
++
++.Lb_taken:
++    ldp  x1, x0, [x20]
++    CHAIN_TRY
++
++.Lb_fall:
++    add  x20, x20, #16
++    ldp  x1, x0, [x20]
++    CHAIN_TRY
++
++.global ss_g_bcond_chain
++ss_g_bcond_chain:
++    ubfx x2, x17, #24, #4
++    adr  x3, .Lbcond_tbl
++    add  x3, x3, x2, lsl #3
++    br   x3
++
++.Lbcond_tbl:
++    b.eq .Lb_taken; b .Lb_fall
++    b.ne .Lb_taken; b .Lb_fall
++    b.cs .Lb_taken; b .Lb_fall
++    b.cc .Lb_taken; b .Lb_fall
++    b.mi .Lb_taken; b .Lb_fall
++    b.pl .Lb_taken; b .Lb_fall
++    b.vs .Lb_taken; b .Lb_fall
++    b.vc .Lb_taken; b .Lb_fall
++    b.hi .Lb_taken; b .Lb_fall
++    b.ls .Lb_taken; b .Lb_fall
++    b.ge .Lb_taken; b .Lb_fall
++    b.lt .Lb_taken; b .Lb_fall
++    b.gt .Lb_taken; b .Lb_fall
++    b.le .Lb_taken; b .Lb_fall
++    b    .Lb_taken; nop
++    b    .Lb_taken; nop
++
++.global ss_g_cbz32_chain
++ss_g_cbz32_chain:
++    UNPACK_RD x0
++    LOAD_ZR32 w0, x0
++    cbz  w0, .Lb_taken
++    b    .Lb_fall
++
++.global ss_g_cbnz32_chain
++ss_g_cbnz32_chain:
++    UNPACK_RD x0
++    LOAD_ZR32 w0, x0
++    cbnz w0, .Lb_taken
++    b    .Lb_fall
++
++.global ss_g_cbz64_chain
++ss_g_cbz64_chain:
++    UNPACK_RD x0
++    LOAD_ZR x0, x0
++    cbz  x0, .Lb_taken
++    b    .Lb_fall
++
++.global ss_g_cbnz64_chain
++ss_g_cbnz64_chain:
++    UNPACK_RD x0
++    LOAD_ZR x0, x0
++    cbnz x0, .Lb_taken
++    b    .Lb_fall
++
++.global ss_g_tbz_chain
++ss_g_tbz_chain:
++    UNPACK_RD x0
++    LOAD_ZR x0, x0
++    ubfx x1, x17, #24, #6
++    lsr  x0, x0, x1
++    tbz  x0, #0, .Lb_taken
++    b    .Lb_fall
++
++.global ss_g_tbnz_chain
++ss_g_tbnz_chain:
++    UNPACK_RD x0
++    LOAD_ZR x0, x0
++    ubfx x1, x17, #24, #6
++    lsr  x0, x0, x1
++    tbnz x0, #0, .Lb_taken
++    b    .Lb_fall
++
++/* --------------------------------------------------------------------------
++ * Macro-op Fusion: CMP + B.cond
++ * -------------------------------------------------------------------------- */
++.global ss_g_fused_cmp32_bcond
++ss_g_fused_cmp32_bcond:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    cmp  w0, w1
++    ubfx x2, x17, #24, #4
++    adr  x3, .Lbcond_tbl
++    add  x3, x3, x2, lsl #3
++    br   x3
++
++.global ss_g_fused_cmp64_bcond
++ss_g_fused_cmp64_bcond:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    cmp  x0, x1
++    ubfx x2, x17, #24, #4
++    adr  x3, .Lbcond_tbl
++    add  x3, x3, x2, lsl #3
++    br   x3
++
++.global ss_g_fused_cmp32_imm_bcond
++ss_g_fused_cmp32_imm_bcond:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    cmp  w0, w1
++    ubfx x2, x17, #24, #4
++    adr  x3, .Lbcond_tbl
++    add  x3, x3, x2, lsl #3
++    br   x3
++
++.global ss_g_fused_cmp64_imm_bcond
++ss_g_fused_cmp64_imm_bcond:
++    UNPACK_RN x0
++    ldr  x0, [x19, x0]
++    ubfx x1, x17, #32, #32
++    cmp  x0, x1
++    ubfx x2, x17, #24, #4
++    adr  x3, .Lbcond_tbl
++    add  x3, x3, x2, lsl #3
++    br   x3
