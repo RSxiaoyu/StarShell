@@ -626,6 +626,29 @@ pub fn prepare_runtime_abi(dest: String, abi: String) -> bool {
 unsafe extern "C" {
     /// procmgr: regression self-check launcher (blocking).
     fn starshell_selftest_run(files_dir: *const c_char, sysroot: *const c_char) -> c_int;
+    /// probes: Stage-1 Pura X diagnostic probes (read-only/isolated).
+    fn starshell_stage1_probes_run(files_dir: *const c_char, bundle_code_dir: *const c_char) -> c_int;
+}
+
+/// Runs Stage-1 diagnostic probes (Arch A/B + Seccomp 0..465) once in background.
+#[napi]
+pub fn run_stage1_probes(files_dir: String, bundle_code_dir: String) -> bool {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    std::thread::spawn(move || {
+        let Ok(c_files) = CString::new(files_dir) else {
+            return;
+        };
+        let Ok(c_bundle) = CString::new(bundle_code_dir) else {
+            return;
+        };
+        shell_log!(LOG_INFO, "stage1 probes starting");
+        let rc = unsafe { starshell_stage1_probes_run(c_files.as_ptr(), c_bundle.as_ptr()) };
+        shell_log!(LOG_INFO, "stage1 probes finished rc={rc}");
+    });
+    true
 }
 
 /// Runs the staged guest self-check script (sysroot/usr/local/bin/starcheck.sh)

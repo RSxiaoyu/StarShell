@@ -249,7 +249,7 @@ diff --git a/linux-user/main.c b/linux-user/main.c
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -136,7 +136,137 @@
+@@ -136,7 +136,213 @@
  
  #include "qemu.h"
  #include "user-internals.h"
@@ -308,6 +308,82 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +{
 +    return (pid_t)syscall(SYS_getpid);
 +}
++
++#ifdef __OHOS__
++static inline bool starshell_ohos_seccomp_guard(int num, abi_long *out_ret)
++{
++#ifdef TARGET_AARCH64
++    switch (num) {
++    /* Privileged / namespace / clock -> -TARGET_EPERM */
++    case 89:  /* acct */
++    case 97:  /* unshare */
++    case 112: /* clock_settime */
++    case 161: /* sethostname */
++    case 162: /* setdomainname */
++    case 170: /* settimeofday */
++    case 171: /* adjtimex */
++    case 224: /* swapon */
++    case 225: /* swapoff */
++    case 266: /* clock_adjtime */
++    case 268: /* setns */
++    case 272: /* kcmp */
++        *out_ret = -TARGET_EPERM;
++        return true;
++
++    /* P0/P1/P2 unsupported / seccomp-sealed -> -TARGET_ENOSYS */
++    case 18:  /* lookup_dcookie */
++    case 42:  /* nfsservctl */
++    case 58:  /* vhangup */
++    case 100: /* get_robust_list */
++    case 104: /* kexec_load */
++    case 105: /* init_module */
++    case 106: /* delete_module */
++    case 116: /* syslog */
++    case 180: case 181: case 182: case 183: case 184: case 185: /* mq_* */
++    case 186: case 187: case 188: case 189: /* msg* */
++    case 190: case 191: case 192: case 193: /* sem* */
++    case 194: case 195: case 196: case 197: /* shm* */
++    case 217: case 218: case 219: /* add_key, request_key, keyctl */
++    case 234: case 235: case 236: case 237: case 238: case 239: /* remap_file_pages / NUMA */
++    case 262: /* fanotify_init */
++    case 263: /* fanotify_mark */
++    case 264: case 265: /* name_to_handle_at, open_by_handle_at */
++    case 273: /* finit_module */
++    case 280: /* bpf */
++    case 288: case 289: case 290: /* pkey_mprotect, pkey_alloc, pkey_free */
++    case 292: /* io_pgetevents */
++    case 293: /* rseq */
++    case 294: /* kexec_file_load */
++    case 425: case 426: case 427: /* io_uring_* */
++    case 428: case 429: case 430: case 431: case 432: case 433: /* open_tree..fspick */
++    case 442: /* mount_setattr */
++    case 443: /* quotactl_fd */
++    case 444: case 445: case 446: /* landlock_* */
++    case 447: /* memfd_secret */
++    case 448: /* process_mrelease */
++    case 450: /* set_mempolicy_home_node */
++    case 451: /* cachestat */
++    case 452: /* fchmodat2 */
++    case 453: /* map_shadow_stack */
++    case 454: case 455: case 456: /* futex_wake, futex_wait, futex_requeue */
++    case 457: case 458: /* statmount, listmount */
++    case 459: case 460: case 461: /* lsm_* */
++    case 462: /* mseal */
++    case 463: case 464: case 465: /* setxattrat, getxattrat, listxattrat */
++        *out_ret = -TARGET_ENOSYS;
++        return true;
++    }
++    if ((num >= 244 && num <= 259) || (num >= 295 && num <= 423)) {
++        *out_ret = -TARGET_ENOSYS;
++        return true;
++    }
++#else
++    (void)num;
++    (void)out_ret;
++#endif
++    return false;
++}
++#endif
 +
 +static pid_t starshell_getppid_raw(void)
 +{
@@ -1271,10 +1347,26 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      tdirp = lock_user(VERIFY_WRITE, arg2, count, 0);
      if (!tdirp) {
          return -TARGET_EFAULT;
-@@ -9576,6 +10246,27 @@
+@@ -9431,5 +10101,11 @@
+     char reloc[PATH_MAX];
+     char reloc2[PATH_MAX];
+ 
++#ifdef __OHOS__
++    if (starshell_ohos_seccomp_guard(num, &ret)) {
++        return ret;
++    }
++#endif
++
+     switch(num) {
+     case TARGET_NR_exit:
+@@ -9576,6 +10246,31 @@
  #if defined(__NR_close_range) && defined(TARGET_NR_close_range)
      case TARGET_NR_close_range:
++#ifdef __OHOS__
++        ret = -TARGET_ENOSYS;
++#else
          ret = get_errno(sys_close_range(arg1, arg2, arg3));
++#endif
 +        if (ret == -TARGET_ENOSYS || ret == -TARGET_EPERM ||
 +            ret == -TARGET_EINVAL) {
 +            /* The HarmonyOS sandbox denies the host close_range(2); emulate. */
@@ -1883,7 +1975,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 diff --git a/linux-user/signal.c b/linux-user/signal.c
 --- a/linux-user/signal.c
 +++ b/linux-user/signal.c
-@@ -670,6 +670,28 @@
+@@ -670,6 +670,40 @@
      trace_signal_table_init(count);
  }
  
@@ -1894,15 +1986,27 @@ diff --git a/linux-user/signal.c b/linux-user/signal.c
 +void starshell_signal_reset_after_exec(void)
 +{
 +    TaskState *ts = get_task_state(thread_cpu);
++    struct sigaction dfl;
 +    int i;
++
++    memset(&dfl, 0, sizeof(dfl));
++    dfl.sa_handler = SIG_DFL;
++    sigemptyset(&dfl.sa_mask);
 +
 +    memset(sigact_table, 0, sizeof(sigact_table));
 +    for (i = 0; i < TARGET_NSIG; i++) {
++        int tsig = i + 1;
++        int hsig = target_to_host_signal(tsig);
 +        sigact_table[i]._sa_handler = TARGET_SIG_DFL;
++        if (hsig > 0 && hsig < _NSIG && !core_dump_signal(tsig) &&
++            hsig != host_interrupt_signal) {
++            sigaction(hsig, &dfl, NULL);
++        }
 +    }
 +    memset(ts->sigtab, 0, sizeof(ts->sigtab));
 +    memset(&ts->sync_signal, 0, sizeof(ts->sync_signal));
 +    sigemptyset(&ts->signal_mask);
++    sigprocmask(SIG_SETMASK, &ts->signal_mask, NULL);
 +    sigemptyset(&ts->sigsuspend_mask);
 +    ts->in_sigsuspend = 0;
 +    ts->signal_pending = 0;
@@ -2004,7 +2108,7 @@ diff --git a/linux-user/starshell_entry.c b/linux-user/starshell_entry.c
 new file mode 100644
 --- /dev/null
 +++ b/linux-user/starshell_entry.c
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,125 @@
 +/*
 + * StarShell entry point for the OHOS linux-user QEMU shared library.
 + *
@@ -2061,6 +2165,23 @@ new file mode 100644
 +    }
 +
 +    starshell_host_ops = ops;
++
++    /*
++     * Reset SIGPIPE to SIG_DFL and unblock it: Rust/NAPI host runtimes set
++     * SIGPIPE=SIG_IGN, which would otherwise leak into emulated guests (e.g.
++     * tar -> gzip pipelines failing with EPIPE / Broken pipe).
++     */
++    {
++        struct sigaction dfl;
++        sigset_t unblk;
++        memset(&dfl, 0, sizeof(dfl));
++        dfl.sa_handler = SIG_DFL;
++        sigemptyset(&dfl.sa_mask);
++        sigaction(SIGPIPE, &dfl, NULL);
++        sigemptyset(&unblk);
++        sigaddset(&unblk, SIGPIPE);
++        sigprocmask(SIG_UNBLOCK, &unblk, NULL);
++    }
 +
 +    /*
 +     * The caller's environment is the guest environment: linux-user's main()
@@ -3865,3 +3986,37 @@ diff --git a/linux-user/exit.c b/linux-user/exit.c
          qemu_plugin_user_exit();
          perf_exit();
  }
+diff --git a/linux-user/elfload.c b/linux-user/elfload.c
+--- a/linux-user/elfload.c
++++ b/linux-user/elfload.c
+@@ -3380,15 +3380,29 @@
+         if (ehdr->e_type == ET_EXEC) {
+             /*
+              * Make sure that the low address does not conflict with
+              * MMAP_MIN_ADDR or the QEMU application itself.
++             * StarShell: if guest_base==0 was requested, allow dynamic
++             * fallback for ET_EXEC instead of failing on in-use low VAs.
+              */
++            if (have_guest_base && guest_base == 0) {
++                have_guest_base = false;
++            }
+             probe_guest_base(image_name, loaddr, hiaddr);
+         } else {
+             /*
+              * The binary is dynamic, but we still need to
+              * select guest_base.  In this case we pass a size.
++             * StarShell: PIE (ET_DYN) defaults to guest_base==0 zero-copy
++             * when no explicit guest_base/reserved_va is configured.
+              */
+-            probe_guest_base(image_name, 0, hiaddr - loaddr);
++            if (!have_guest_base && reserved_va == 0) {
++                guest_base = 0;
++                if (!init_guest_commpage()) {
++                    probe_guest_base(image_name, 0, hiaddr - loaddr);
++                }
++            } else {
++                probe_guest_base(image_name, 0, hiaddr - loaddr);
++            }
+ 
+             /*
+              * Avoid collision with the loader by providing a different

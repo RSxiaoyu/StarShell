@@ -1,9 +1,11 @@
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AppStorageV2, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { initRuntimeAsync, runtimeAbi } from '../platform/RootfsManager';
 import { RuntimeShellState } from '../state/AppShellState';
 import { BackgroundKeepAlive } from '../platform/BackgroundKeepAlive';
+import * as termBridge from 'libterm_bridge.so';
 
 const DOMAIN = 0x0000;
 
@@ -22,7 +24,15 @@ export default class EntryAbility extends UIAbility {
     BackgroundKeepAlive.init(this.context);
     const abi = runtimeAbi();
     hilog.info(DOMAIN, 'StarShell', 'runtime ABI: %{public}s', abi);
-    initRuntimeAsync(this.context, abi).catch((err: Error) => {
+    initRuntimeAsync(this.context, abi).then(() => {
+      try {
+        if (fileIo.accessSync(`${this.context.filesDir}/.run-selftest`)) {
+          termBridge.runStaticSelftest(this.context.filesDir, `${this.context.filesDir}/sysroot`);
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, 'StarShell', 'runStaticSelftest failed: %{public}s', JSON.stringify(e));
+      }
+    }).catch((err: Error) => {
       hilog.error(DOMAIN, 'StarShell', 'init runtime failed: %{public}s', JSON.stringify(err));
     });
   }
