@@ -112,14 +112,15 @@
          && !in_code_gen_buffer((void *)(pc - tcg_splitwx_diff))) {
          die_from_signal(info);
      }
-@@ -1071,6 +1093,15 @@
+@@ -1071,6 +1093,16 @@
      bool is_write = host_signal_write(info, uc);
      MMUAccessType access_type = adjust_signal_pc(&pc, is_write);
  
 +#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++    uintptr_t fast_pc = host_signal_pc(uc);
 +    bool in_fast = starshell_fast_is_active() &&
-+                   pc >= (uintptr_t)starshell_fast_code_start &&
-+                   pc < (uintptr_t)starshell_fast_code_end;
++                   fast_pc >= (uintptr_t)starshell_fast_code_start &&
++                   fast_pc < (uintptr_t)starshell_fast_code_end;
 +    if (in_fast) {
 +        starshell_fast_handle_fault(cpu, uc);
 +        pc = 0;
