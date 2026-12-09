@@ -24,9 +24,16 @@ export default class EntryAbility extends UIAbility {
     BackgroundKeepAlive.init(this.context);
     const abi = runtimeAbi();
     hilog.info(DOMAIN, 'StarShell', 'runtime ABI: %{public}s', abi);
+    const selftestMode = want?.parameters?.['selftest'] as string | undefined;
     initRuntimeAsync(this.context, abi).then(() => {
       try {
-        if (fileIo.accessSync(`${this.context.filesDir}/.run-selftest`)) {
+        if (selftestMode === 'qemu' || selftestMode === 'jit' ||
+            fileIo.accessSync(`${this.context.filesDir}/.run-selftest`)) {
+          if (selftestMode === 'qemu') {
+            const f = fileIo.openSync(`${this.context.filesDir}/.selftest-qemu`,
+              fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+            fileIo.closeSync(f);
+          }
           termBridge.runStaticSelftest(this.context.filesDir, `${this.context.filesDir}/sysroot`);
         }
       } catch (e) {

@@ -4020,3 +4020,43 @@ diff --git a/linux-user/elfload.c b/linux-user/elfload.c
  
              /*
               * Avoid collision with the loader by providing a different
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -7247,8 +7247,37 @@
+             return -QEMU_ERESTARTSYS;
+         }
+ 
++        int ss_saved_fd[2] = { -1, -1 };
++        int ss_saved_fl[2] = { 0, 0 };
++        if (starshell_active()) {
++            /*
++             * Host-app pthread_atfork() child handlers (e.g. libuv/ArkTS
++             * self-pipes originally opened on fd 3/4 in the parent app) may
++             * close(3)/pipe() during libc fork(), clobbering guest fds such
++             * as tar->gzip pipes. Keep a backup reference >= 128 across
++             * fork() and restore fd 3/4 in the child.
++             */
++            for (int i = 0; i < 2; i++) {
++                int fl = fcntl(3 + i, F_GETFD);
++                if (fl >= 0) {
++                    ss_saved_fl[i] = fl;
++                    ss_saved_fd[i] = fcntl(3 + i, F_DUPFD_CLOEXEC, 128);
++                }
++            }
++        }
+         fork_start();
+         ret = fork();
++        if (starshell_active()) {
++            for (int i = 0; i < 2; i++) {
++                if (ss_saved_fd[i] >= 0) {
++                    if (ret == 0) {
++                        dup3(ss_saved_fd[i], 3 + i,
++                             (ss_saved_fl[i] & FD_CLOEXEC) ? O_CLOEXEC : 0);
++                    }
++                    close(ss_saved_fd[i]);
++                }
++            }
++        }
+         if (ret == 0) {
+             /* Child Process.  */
+             cpu_clone_regs_child(env, newsp, flags);

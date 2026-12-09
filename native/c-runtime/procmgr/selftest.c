@@ -141,7 +141,29 @@ int starshell_selftest_run(const char *files_dir, const char *sysroot) {
     };
 
     const char *qemu_env = getenv("STARSHELL_SELFTEST_QEMU");
-    int use_qemu = (qemu_env && qemu_env[0] == '1') ? 1 : 0;
+    char qemu_flag_path[PATH_MAX];
+    snprintf(qemu_flag_path, sizeof(qemu_flag_path), "%s/.selftest-qemu", files_dir);
+    int use_qemu = ((qemu_env && qemu_env[0] == '1') || access(qemu_flag_path, F_OK) == 0) ? 1 : 0;
+
+    char *const envp_qemu[] = {
+        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME=/root",
+        "PWD=/root",
+        "TMPDIR=/tmp",
+        "SHELL=/bin/bash",
+        "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+        "LANG=C.UTF-8",
+        "GLIBC_TUNABLES=glibc.pthread.rseq=0",
+        "TERM=xterm-256color",
+        "COLUMNS=120",
+        "LINES=30",
+        "STARSHELL_FAKE_ROOT=1",
+        "STARSHELL_FULL_SVC_REWRITE=1",
+        "STARSHELL_STATIC_GATE_DBG=1",
+        "STARSHELL_FAST_STATS=1",
+        env_sysroot,
+        NULL,
+    };
 
     int pfd[2];
     if (pipe(pfd) != 0) return -errno;
@@ -154,7 +176,8 @@ int starshell_selftest_run(const char *files_dir, const char *sysroot) {
     }
     if (pid == 0) {
         close(pfd[0]);
-        selftest_child(sysroot, bash_host, "/usr/local/bin/starcheck.sh", pfd[1], envp, use_qemu);
+        selftest_child(sysroot, bash_host, "/usr/local/bin/starcheck.sh", pfd[1],
+                       use_qemu ? envp_qemu : envp, use_qemu);
     }
     close(pfd[1]);
 

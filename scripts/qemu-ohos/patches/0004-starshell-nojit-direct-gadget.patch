@@ -20,7 +20,7 @@
 +                last_tb = NULL;
 +                continue;
 +            }
-+            starshell_fast_record_tci();
++            starshell_fast_record_tci(cpu, s.pc);
 +#endif
  
              tb = tb_lookup(cpu, s);
@@ -83,7 +83,7 @@
          perf_exit();
 --- /dev/null
 +++ b/linux-user/aarch64/starshell_fast.h
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,245 @@
 +#ifndef STARSHELL_FAST_H
 +#define STARSHELL_FAST_H
 +
@@ -103,6 +103,7 @@
 +    ss_gadget_ins *patch_slot;
 +    uint32_t nzcv;
 +    uint32_t pad;
++    uint64_t vfp_zregs;
 +} ss_fast_exit_info;
 +
 +static inline uint64_t ss_pack(uint8_t rd, uint8_t rn, uint8_t rm,
@@ -124,7 +125,7 @@
 +
 +bool starshell_fast_try_exec(CPUState *cpu);
 +void starshell_fast_invalidate_all(void);
-+void starshell_fast_record_tci(void);
++void starshell_fast_record_tci(CPUState *cpu, uint64_t pc);
 +void starshell_fast_dump_stats(void);
 +
 +extern uint64_t starshell_fast_enter(uint64_t *xregs,
@@ -300,10 +301,37 @@
 +SS_GADGET(ss_g_fused_cmp32_imm_bcond);
 +SS_GADGET(ss_g_fused_cmp64_imm_bcond);
 +
++
++SS_GADGET(ss_g_ucvtf_d_w);
++SS_GADGET(ss_g_ucvtf_d_x);
++SS_GADGET(ss_g_scvtf_d_w);
++SS_GADGET(ss_g_scvtf_d_x);
++SS_GADGET(ss_g_fsqrt_d);
++SS_GADGET(ss_g_fcvtzu_w_d);
++SS_GADGET(ss_g_fcvtzu_x_d);
++SS_GADGET(ss_g_fcvtzs_w_d);
++SS_GADGET(ss_g_fcvtzs_x_d);
++SS_GADGET(ss_g_fcmp_d);
++SS_GADGET(ss_g_fcmp_d_zero);
++SS_GADGET(ss_g_fmov_d);
++SS_GADGET(ss_g_fused_umod32_nzr);
++SS_GADGET(ss_g_fused_umod64_nzr);
++SS_GADGET(ss_g_fused_cmp64_beq);
++SS_GADGET(ss_g_fused_cmp64_bne);
++SS_GADGET(ss_g_fused_cmp64_bls);
++SS_GADGET(ss_g_fused_cmp64_bhi);
++SS_GADGET(ss_g_fused_cmp64_blt);
++SS_GADGET(ss_g_fused_cmp64_ble);
++SS_GADGET(ss_g_fused_cmp32_beq);
++SS_GADGET(ss_g_fused_cmp32_bne);
++SS_GADGET(ss_g_fused_cmp32_bls);
++SS_GADGET(ss_g_fused_cmp32_bhi);
++SS_GADGET(ss_g_fused_cmp32_blt);
++SS_GADGET(ss_g_fused_cmp32_ble);
 +#endif /* STARSHELL_FAST_H */
 --- /dev/null
 +++ b/linux-user/aarch64/starshell_fast.c
-@@ -0,0 +1,831 @@
+@@ -0,0 +1,1076 @@
 +/*
 + * StarShell AArch64->AArch64 direct-threaded gadget decoder & slab cache.
 + *
@@ -325,6 +353,8 @@
 +
 +_Static_assert(offsetof(CPUARMState, pc) - offsetof(CPUARMState, xregs) == 256,
 +               "starshell_fast_exec.S requires pc right after xregs[32]");
++_Static_assert(sizeof(ARMVectorReg) == 256,
++               "starshell_fast_exec.S requires 256-byte ARMVectorReg");
 +
 +#define SS_CACHE_SETS       2048u
 +#define SS_CACHE_MASK       (SS_CACHE_SETS - 1u)
@@ -359,15 +389,28 @@
 +static __thread ss_thread_cache t_cache;
 +static __thread uint64_t t_fast_hits = 0;
 +static __thread uint64_t t_tci_hits = 0;
++static __thread uint64_t t_tci_top_pc[16];
++static __thread uint32_t t_tci_top_insn[16];
++static __thread uint64_t t_tci_top_cnt[16];
 +
 +void starshell_fast_invalidate_all(void)
 +{
 +    __atomic_add_fetch(&g_fast_epoch, 1, __ATOMIC_RELEASE);
 +}
 +
-+void starshell_fast_record_tci(void)
++void starshell_fast_record_tci(CPUState *cpu, uint64_t pc)
 +{
 +    t_tci_hits++;
++    if (t_tci_hits > 50000 && getenv("STARSHELL_FAST_STATS")) {
++        uint32_t i = (uint32_t)((pc >> 2) & 15u);
++        if (t_tci_top_pc[i] == pc || t_tci_top_cnt[i] == 0) {
++            if (t_tci_top_cnt[i] == 0) {
++                t_tci_top_pc[i] = pc;
++                t_tci_top_insn[i] = guest_addr_valid_untagged(pc) ? *(const uint32_t *)g2h(cpu, pc) : 0;
++            }
++            t_tci_top_cnt[i]++;
++        }
++    }
 +}
 +
 +void starshell_fast_dump_stats(void)
@@ -509,9 +552,9 @@
 +static int ss_decode_one(ss_thread_cache *c, uint32_t insn, uint64_t pc,
 +                         ss_gadget_ins *buf, uint32_t *pos)
 +{
-+    /* NOP / HINT (keep HLT/BRK/SVC on TCI) */
++    /* NOP (keep BTI/PACIASP/AUTIASP/HLT/BRK/SVC on TCI) */
 +    if (insn == 0xd503201fU) {
-+        return 1; /* NOP */
++        return 1;
 +    }
 +
 +    /* Unconditional Branch imm: B (000101) / BL (100101) */
@@ -578,7 +621,50 @@
 +            emit(buf, pos, NULL, pc + 4);
 +            return 2;
 +        }
-+        return 0;
++        /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
++    if ((insn & 0x5f600000U) == 0x1e600000U) {
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        if ((insn & 0xfffffc00U) == 0x1e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
++            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e604000U) {
++            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
++            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
++            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
++        }
++    }
++
++    return 0;
 +    }
 +
 +    /* ADR / ADRP */
@@ -692,7 +778,50 @@
 +                     ss_pack(rd, rn, 0, (uint8_t)immr, w));
 +                return 1;
 +            }
-+            return 0;
++            /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
++    if ((insn & 0x5f600000U) == 0x1e600000U) {
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        if ((insn & 0xfffffc00U) == 0x1e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
++            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e604000U) {
++            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
++            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
++            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
++        }
++    }
++
++    return 0;
 +        }
 +        /* opc == 0: SBFM */
 +        if (imms == bits - 1) {
@@ -706,7 +835,50 @@
 +                 ss_pack(rd, rn, 0, (uint8_t)immr, w));
 +            return 1;
 +        }
-+        return 0;
++        /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
++    if ((insn & 0x5f600000U) == 0x1e600000U) {
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        if ((insn & 0xfffffc00U) == 0x1e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
++            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e604000U) {
++            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
++            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
++            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
++        }
++    }
++
++    return 0;
 +    }
 +
 +    /* ADD / ADDS / SUB / SUBS (shifted register): sf op S 01011 shift 0 Rm imm6 Rn Rd */
@@ -738,7 +910,7 @@
 +    }
 +
 +    /* ADD / SUB (extended register, 64-bit, non-flag): 1 op 0 01011 00 1 Rm option imm3 Rn Rd */
-+    if ((insn & 0xbf200000U) == 0x8b200000U) {
++    if ((insn & 0xbfe00000U) == 0x8b200000U) {
 +        bool sub = (insn >> 30) & 1;
 +        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
 +        uint32_t opt = (insn >> 13) & 7U;
@@ -819,7 +991,50 @@
 +        } else if (is64 && op31 == 5 && !o0) {
 +            fn = ss_g_umaddl;
 +        } else {
-+            return 0;
++            /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
++    if ((insn & 0x5f600000U) == 0x1e600000U) {
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        if ((insn & 0xfffffc00U) == 0x1e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
++            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e604000U) {
++            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
++            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
++            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
++        }
++    }
++
++    return 0;
 +        }
 +        emit(buf, pos, fn, ss_pack_ra(rd, rn, rm, ra, 0));
 +        return 1;
@@ -871,8 +1086,8 @@
 +        return 1;
 +    }
 +
-+    /* Load/Store (unsigned immediate): size 111 0 01 opc imm12 Rn Rt */
-+    if ((insn & 0x3b000000U) == 0x39000000U) {
++    /* Load/Store (unsigned immediate, V=0): size 111 0 01 opc imm12 Rn Rt */
++    if ((insn & 0x3f000000U) == 0x39000000U) {
 +        uint32_t size = (insn >> 30) & 3U;
 +        uint32_t opc = (insn >> 22) & 3U;
 +        uint32_t off = ((insn >> 10) & 0xfffU) << size;
@@ -900,8 +1115,8 @@
 +        return 1;
 +    }
 +
-+    /* Load/Store (unscaled / pre / post immediate): size 111 0 00 opc 0 imm9 mode Rn Rt */
-+    if ((insn & 0x3b200000U) == 0x38000000U) {
++    /* Load/Store (unscaled / pre / post immediate, V=0): size 111 0 00 opc 0 imm9 mode Rn Rt */
++    if ((insn & 0x3f200000U) == 0x38000000U) {
 +        uint32_t size = (insn >> 30) & 3U;
 +        uint32_t opc = (insn >> 22) & 3U;
 +        uint32_t mode = (insn >> 10) & 3U; /* 0=unscaled, 1=post, 3=pre */
@@ -932,8 +1147,8 @@
 +        return 1;
 +    }
 +
-+    /* Load/Store (register offset): size 111 0 00 opc 1 Rm opt S 10 Rn Rt */
-+    if ((insn & 0x3b200c00U) == 0x38200800U) {
++    /* Load/Store (register offset, V=0): size 111 0 00 opc 1 Rm opt S 10 Rn Rt */
++    if ((insn & 0x3f200c00U) == 0x38200800U) {
 +        uint32_t size = (insn >> 30) & 3U;
 +        uint32_t opc = (insn >> 22) & 3U;
 +        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
@@ -950,6 +1165,49 @@
 +        if (!fn) return 0;
 +        emit(buf, pos, fn, ss_pack(rt, rn, rm, (uint8_t)((opt << 3) | sh), 0));
 +        return 1;
++    }
++
++    /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
++    if ((insn & 0x5f600000U) == 0x1e600000U) {
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        if ((insn & 0xfffffc00U) == 0x1e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
++            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e604000U) {
++            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
++            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
++            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
++        }
 +    }
 +
 +    return 0;
@@ -993,8 +1251,13 @@
 +                uint8_t rn1 = (uint8_t)((insn1 >> 5) & 0x1fU);
 +                uint8_t rm1 = (uint8_t)((insn1 >> 16) & 0x1fU);
 +                if (rd_q != 31 && rn1 == rd_q && rm1 == rm && ra2 == rn) {
-+                    emit(stream, &pos, is64 ? ss_g_fused_umod64 : ss_g_fused_umod32,
-+                         ss_pack_ra(rd_r, rn, rm, rd_q, 0));
++                    const void *fn;
++                    if (rn != 31 && rm != 31 && rd_r != 31) {
++                        fn = is64 ? ss_g_fused_umod64_nzr : ss_g_fused_umod32_nzr;
++                    } else {
++                        fn = is64 ? ss_g_fused_umod64 : ss_g_fused_umod32;
++                    }
++                    emit(stream, &pos, fn, ss_pack_ra(rd_r, rn, rm, rd_q, 0));
 +                    cur_pc += 8;
 +                    count += 2;
 +                    continue;
@@ -1016,9 +1279,16 @@
 +                    bool is64 = (insn >> 31) & 1;
 +                    uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
 +                    uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+                    emit(stream, &pos,
-+                         is64 ? ss_g_fused_cmp64_bcond : ss_g_fused_cmp32_bcond,
-+                         ss_pack(0, rn, rm, cond, 0));
++                    const void *fn = is64 ? ss_g_fused_cmp64_bcond : ss_g_fused_cmp32_bcond;
++                    if (rn != 31 && rm != 31) {
++                        if (cond == 0) fn = is64 ? ss_g_fused_cmp64_beq : ss_g_fused_cmp32_beq;
++                        else if (cond == 1) fn = is64 ? ss_g_fused_cmp64_bne : ss_g_fused_cmp32_bne;
++                        else if (cond == 8) fn = is64 ? ss_g_fused_cmp64_bhi : ss_g_fused_cmp32_bhi;
++                        else if (cond == 9) fn = is64 ? ss_g_fused_cmp64_bls : ss_g_fused_cmp32_bls;
++                        else if (cond == 11) fn = is64 ? ss_g_fused_cmp64_blt : ss_g_fused_cmp32_blt;
++                        else if (cond == 13) fn = is64 ? ss_g_fused_cmp64_ble : ss_g_fused_cmp32_ble;
++                    }
++                    emit(stream, &pos, fn, ss_pack(0, rn, rm, cond, 0));
 +                    emit_chain1(c, stream, &pos, taken_pc);
 +                    emit_chain1(c, stream, &pos, fall_pc);
 +                    terminated = true;
@@ -1092,6 +1362,7 @@
 +
 +    ss_gadget_ins *pending_patch = NULL;
 +    uint64_t pending_pc = 0;
++    bool executed_any = false;
 +
 +    for (;;) {
 +        uint64_t pc = env->pc;
@@ -1099,14 +1370,14 @@
 +        if (!blk) {
 +            blk = ss_translate_block(cpu, c, pc);
 +            if (!blk) {
-+                return false;
++                return executed_any;
 +            }
 +        }
 +        if (pending_patch && blk->state == SS_BLK_VALID && pending_pc == pc) {
 +            pending_patch->fn = blk->stream;
 +        }
 +        if (blk->state != SS_BLK_VALID) {
-+            return false;
++            return executed_any;
 +        }
 +
 +        uint32_t nzcv_in = (env->NF & 0x80000000U)
@@ -1115,9 +1386,11 @@
 +                         | ((env->VF & 0x80000000U) >> 3);
 +
 +        ss_fast_exit_info exit_info = {0};
++        exit_info.vfp_zregs = (uint64_t)(uintptr_t)env->vfp.zregs;
 +        uint64_t next_pc = starshell_fast_enter(env->xregs, blk->stream, guest_base,
 +                                                (volatile uint32_t *)&cpu->exit_request,
 +                                                nzcv_in, &exit_info);
++        executed_any = true;
 +        t_fast_hits += exit_info.hits;
 +
 +        uint32_t v = exit_info.nzcv;
@@ -1137,7 +1410,7 @@
 +}
 --- /dev/null
 +++ b/linux-user/aarch64/starshell_fast_exec.S
-@@ -0,0 +1,1890 @@
+@@ -0,0 +1,2082 @@
 +/*
 + * StarShell AArch64->AArch64 direct-threaded assembly gadget engine.
 + *
@@ -1164,18 +1437,18 @@
 +.endm
 +
 +.macro LOAD_ZR dst, off
-+    ldr \dst, [x19, \off]
-+    sub x15, \off, #248
++    sub  x15, \off, #248
++    ldr  \dst, [x19, \off]
 +    cbnz x15, 98f
-+    mov \dst, #0
++    mov  \dst, #0
 +98:
 +.endm
 +
 +.macro LOAD_ZR32 dst, off
-+    ldr \dst, [x19, \off]
-+    sub x15, \off, #248
++    sub  x15, \off, #248
++    ldr  \dst, [x19, \off]
 +    cbnz x15, 98f
-+    mov \dst, #0
++    mov  \dst, #0
 +98:
 +.endm
 +
@@ -1234,7 +1507,7 @@
 +    stp x19, x20, [sp, #16]
 +    stp x21, x22, [sp, #32]
 +    stp x23, x24, [sp, #48]
-+    str x25,      [sp, #64]
++    stp x25, x26, [sp, #64]
 +
 +    mov x19, x0
 +    mov x20, x1
@@ -1242,6 +1515,7 @@
 +    mov x22, x3
 +    msr nzcv, x4
 +    mov x23, x5
++    ldr x26, [x23, #24]     /* exit_info->vfp_zregs */
 +    mov x24, #1
 +    mov x25, #65536
 +
@@ -1260,7 +1534,7 @@
 +    str x24, [x23, #0]      /* exit_info->hits */
 +    str x0,  [x19, #256]    /* env->pc = next_pc */
 +
-+    ldr x25,      [sp, #64]
++    ldp x25, x26, [sp, #64]
 +    ldp x23, x24, [sp, #48]
 +    ldp x21, x22, [sp, #32]
 +    ldp x19, x20, [sp, #16]
@@ -1650,13 +1924,13 @@
 +    cmn  x0, x1
 +    NEXT
 +
-+/* ADD/SUB extended register 64-bit: aux = (option << 3) | imm3 */
++/* ADD/SUB extended register 64-bit: aux = (option << 3) | imm3 (uses x8..x10) */
 +.macro EXTEND64 reg, aux
-+    ubfx x3, \aux, #3, #3
-+    and  x4, \aux, #7
-+    adr  x5, 10f
-+    add  x5, x5, x3, lsl #3
-+    br   x5
++    ubfx x8, \aux, #3, #3
++    and  x9, \aux, #7
++    adr  x10, 10f
++    add  x10, x10, x8, lsl #3
++    br   x10
 +10:
 +    ubfx \reg, \reg, #0, #8
 +    b    11f
@@ -1674,7 +1948,7 @@
 +    b    11f
 +    nop
 +11:
-+    lsl  \reg, \reg, x4
++    lsl  \reg, \reg, x9
 +.endm
 +
 +.global ss_g_add_ext64
@@ -3028,3 +3302,194 @@
 +    adr  x3, .Lbcond_tbl
 +    add  x3, x3, x2, lsl #3
 +    br   x3
++
++/* --------------------------------------------------------------------------
++ * Scalar Double-Precision FP Gadgets (for sysbench sqrt(c) etc.)
++ * x26 = env->vfp.zregs (256 bytes/reg; rd*8 << 5 == rd * 256)
++ * -------------------------------------------------------------------------- */
++.global ss_g_ucvtf_d_w
++ss_g_ucvtf_d_w:
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    ucvtf d0, w0
++    UNPACK_RD x1
++    add  x1, x26, x1, lsl #5
++    str  d0, [x1]
++    NEXT
++
++.global ss_g_ucvtf_d_x
++ss_g_ucvtf_d_x:
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    ucvtf d0, x0
++    UNPACK_RD x1
++    add  x1, x26, x1, lsl #5
++    str  d0, [x1]
++    NEXT
++
++.global ss_g_scvtf_d_w
++ss_g_scvtf_d_w:
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    scvtf d0, w0
++    UNPACK_RD x1
++    add  x1, x26, x1, lsl #5
++    str  d0, [x1]
++    NEXT
++
++.global ss_g_scvtf_d_x
++ss_g_scvtf_d_x:
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    scvtf d0, x0
++    UNPACK_RD x1
++    add  x1, x26, x1, lsl #5
++    str  d0, [x1]
++    NEXT
++
++.global ss_g_fsqrt_d
++ss_g_fsqrt_d:
++    UNPACK_RN x0
++    add  x0, x26, x0, lsl #5
++    ldr  d0, [x0]
++    fsqrt d0, d0
++    UNPACK_RD x1
++    add  x1, x26, x1, lsl #5
++    str  d0, [x1]
++    NEXT
++
++.global ss_g_fcvtzu_w_d
++ss_g_fcvtzu_w_d:
++    UNPACK_RN x0
++    add  x0, x26, x0, lsl #5
++    ldr  d0, [x0]
++    fcvtzu w0, d0
++    UNPACK_RD x1
++    STORE_ZR32 w0, x1
++    NEXT
++
++.global ss_g_fcvtzu_x_d
++ss_g_fcvtzu_x_d:
++    UNPACK_RN x0
++    add  x0, x26, x0, lsl #5
++    ldr  d0, [x0]
++    fcvtzu x0, d0
++    UNPACK_RD x1
++    STORE_ZR x0, x1
++    NEXT
++
++.global ss_g_fcvtzs_w_d
++ss_g_fcvtzs_w_d:
++    UNPACK_RN x0
++    add  x0, x26, x0, lsl #5
++    ldr  d0, [x0]
++    fcvtzs w0, d0
++    UNPACK_RD x1
++    STORE_ZR32 w0, x1
++    NEXT
++
++.global ss_g_fcvtzs_x_d
++ss_g_fcvtzs_x_d:
++    UNPACK_RN x0
++    add  x0, x26, x0, lsl #5
++    ldr  d0, [x0]
++    fcvtzs x0, d0
++    UNPACK_RD x1
++    STORE_ZR x0, x1
++    NEXT
++
++.global ss_g_fcmp_d
++ss_g_fcmp_d:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    add  x0, x26, x0, lsl #5
++    add  x1, x26, x1, lsl #5
++    ldr  d0, [x0]
++    ldr  d1, [x1]
++    fcmp d0, d1
++    NEXT
++
++.global ss_g_fcmp_d_zero
++ss_g_fcmp_d_zero:
++    UNPACK_RN x0
++    add  x0, x26, x0, lsl #5
++    ldr  d0, [x0]
++    fcmp d0, #0.0
++    NEXT
++
++.global ss_g_fmov_d
++ss_g_fmov_d:
++    UNPACK_RN x0
++    add  x0, x26, x0, lsl #5
++    ldr  d0, [x0]
++    UNPACK_RD x1
++    add  x1, x26, x1, lsl #5
++    str  d0, [x1]
++    NEXT
++
++/* Fast non-ZR fused umod & direct-branch fused cmp+bcond */
++.global ss_g_fused_umod32_nzr
++ss_g_fused_umod32_nzr:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    ldr  w0, [x19, x0]
++    ldr  w1, [x19, x1]
++    udiv w3, w0, w1
++    msub w0, w3, w1, w0
++    UNPACK_RA x4
++    str  x3, [x19, x4]
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++.global ss_g_fused_umod64_nzr
++ss_g_fused_umod64_nzr:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    ldr  x0, [x19, x0]
++    ldr  x1, [x19, x1]
++    udiv x3, x0, x1
++    msub x0, x3, x1, x0
++    UNPACK_RA x4
++    str  x3, [x19, x4]
++    UNPACK_RD x2
++    str  x0, [x19, x2]
++    NEXT
++
++.macro DEF_FUSED_CMP64 name, binst
++.global \name
++\name:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    ldr  x0, [x19, x0]
++    ldr  x1, [x19, x1]
++    cmp  x0, x1
++    \binst .Lb_taken
++    b    .Lb_fall
++.endm
++
++.macro DEF_FUSED_CMP32 name, binst
++.global \name
++\name:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    ldr  w0, [x19, x0]
++    ldr  w1, [x19, x1]
++    cmp  w0, w1
++    \binst .Lb_taken
++    b    .Lb_fall
++.endm
++
++DEF_FUSED_CMP64 ss_g_fused_cmp64_beq, b.eq
++DEF_FUSED_CMP64 ss_g_fused_cmp64_bne, b.ne
++DEF_FUSED_CMP64 ss_g_fused_cmp64_bls, b.ls
++DEF_FUSED_CMP64 ss_g_fused_cmp64_bhi, b.hi
++DEF_FUSED_CMP64 ss_g_fused_cmp64_blt, b.lt
++DEF_FUSED_CMP64 ss_g_fused_cmp64_ble, b.le
++
++DEF_FUSED_CMP32 ss_g_fused_cmp32_beq, b.eq
++DEF_FUSED_CMP32 ss_g_fused_cmp32_bne, b.ne
++DEF_FUSED_CMP32 ss_g_fused_cmp32_bls, b.ls
++DEF_FUSED_CMP32 ss_g_fused_cmp32_bhi, b.hi
++DEF_FUSED_CMP32 ss_g_fused_cmp32_blt, b.lt
++DEF_FUSED_CMP32 ss_g_fused_cmp32_ble, b.le
