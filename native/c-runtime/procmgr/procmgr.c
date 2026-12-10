@@ -402,6 +402,10 @@ static void launcher_loop(int cmd_fd) {
     sa.sa_flags = SA_NOCLDWAIT;
     (void)sigaction(SIGCHLD, &sa, NULL);
 
+    if (starshell_qemu_global_mode() == 1) {
+        (void)starshell_qemu_library_preload();
+    }
+
     for (;;) {
         struct launcher_req_hdr hdr;
         int fds[4] = {-1, -1, -1, -1}; /* master_fd, exit_wfd, [event_fd], [shm_fd] */
@@ -485,6 +489,9 @@ static void launcher_loop(int cmd_fd) {
            or update nothing if they already do; actually child inherits fds[2..3]
            at arbitrary numbers unless dup2'd to the envp numbers, so let's keep
            FD_CLOEXEC cleared and let envp match? Wait: dup2 in child! */
+        if (hdr.global_mode == 1) {
+            (void)starshell_qemu_library_preload();
+        }
         pid_t cpid = fork();
         if (cpid == 0) {
             close(cmd_fd);
