@@ -1,6 +1,8 @@
-﻿--- a/b/linux-user/meson.build	2026-12-01 21:29:37.550556464 +0800
-+++ b/linux-user/meson.build	2026-12-01 21:29:37.550600903 +0800
-@@ -17,6 +17,7 @@
+diff --git a/linux-user/meson.build b/linux-user/meson.build
+index 6eef48f..ac20fe5 100644
+--- a/linux-user/meson.build
++++ b/linux-user/meson.build
+@@ -17,6 +17,7 @@ linux_user_ss.add(files(
    'signal.c',
    'strace.c',
    'syscall.c',
@@ -8,8 +10,10 @@
    'execve.c',
    'thunk.c',
    'uaccess.c',
---- a/b/linux-user/mmap.c	2026-12-01 21:29:37.550929048 +0800
-+++ b/linux-user/mmap.c	2026-12-01 21:29:37.551174563 +0800
+diff --git a/linux-user/mmap.c b/linux-user/mmap.c
+index 26154aa..da66867 100644
+--- a/linux-user/mmap.c
++++ b/linux-user/mmap.c
 @@ -28,6 +28,7 @@
  #include "user/page-protection.h"
  #include "user-internals.h"
@@ -18,7 +22,7 @@
  #include "target_mman.h"
  #include "qemu/interval-tree.h"
  
-@@ -1033,6 +1034,10 @@
+@@ -1033,6 +1034,10 @@ abi_long target_mmap(abi_ulong start, abi_ulong len, int target_prot,
  
      mmap_unlock();
  
@@ -29,67 +33,12 @@
      /*
       * If we're mapping shared memory, ensure we generate code for parallel
       * execution and flush old translations.  This will work up to the level
---- a/b/linux-user/syscall.c	2026-12-01 21:29:37.552285776 +0800
-+++ b/linux-user/syscall.c	2026-12-01 21:29:37.552297268 +0800
-@@ -139,6 +139,7 @@
- #include "loader.h"
- #include "strace.h"
- #include "starshell_host.h"
-+#include "starshell_thunk.h"
- 
- /* The host-ops descriptor is provided by starshell_entry.c inside the
-  * dlopen()able emulator library; the standalone executable has no native
-@@ -9360,6 +9361,7 @@
-     exec_path = g_strdup(host_path);
-     target_set_brk(info->brk);
-     starshell_signal_reset_after_exec();
-+    starshell_thunk_reset();
-     tb_flush(thread_cpu);
-     target_cpu_copy_regs(cpu_env(thread_cpu), &regs);
-     siglongjmp(starshell_exec_jmp, 1);
---- a/b/target/arm/tcg/helper-a64.h	2026-12-01 21:29:37.556318477 +0800
-+++ b/target/arm/tcg/helper-a64.h	2026-12-01 21:29:37.556373667 +0800
-@@ -145,3 +145,7 @@
- DEF_HELPER_FLAGS_5(gvec_fmulx_idx_h, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
- DEF_HELPER_FLAGS_5(gvec_fmulx_idx_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
- DEF_HELPER_FLAGS_5(gvec_fmulx_idx_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
-+
-+#ifdef CONFIG_USER_ONLY
-+DEF_HELPER_2(starshell_thunk, void, env, i32)
-+#endif
---- a/b/target/arm/tcg/translate-a64.c	2026-12-01 21:29:37.557337496 +0800
-+++ b/target/arm/tcg/translate-a64.c	2026-12-01 21:29:37.557756742 +0800
-@@ -2858,6 +2858,14 @@
-      * it is required for halting debug disabled: it will UNDEF.
-      * Secondly, "HLT 0xf000" is the A64 semihosting syscall instruction.
-      */
-+#ifdef CONFIG_USER_ONLY
-+    if (a->imm >= 0x5300 && a->imm < 0x5500) {
-+        gen_helper_starshell_thunk(tcg_env, tcg_constant_i32(a->imm));
-+        tcg_gen_mov_i64(cpu_pc, cpu_X[30]);
-+        s->base.is_jmp = DISAS_JUMP;
-+        return true;
-+    }
-+#endif
-     if (semihosting_enabled(s->current_el == 0) && a->imm == 0xf000) {
-         gen_exception_internal_insn(s, EXCP_SEMIHOST);
-     } else {
---- /dev/null	2026-12-01 21:29:36.705921437 +0800
-+++ b/linux-user/starshell_thunk.h	2026-12-01 21:29:37.550358018 +0800
-@@ -0,0 +1,10 @@
-+#ifndef STARSHELL_THUNK_H
-+#define STARSHELL_THUNK_H
-+
-+#include "qemu/osdep.h"
-+
-+void starshell_thunk_on_mmap(int fd, off_t offset, abi_ulong len,
-+                             abi_ulong mapped_va);
-+void starshell_thunk_reset(void);
-+
-+#endif
---- /dev/null	2026-12-01 22:25:33.409616352 +0800
-+++ b/linux-user/starshell_thunk.c	2026-12-01 22:25:34.676316338 +0800
-@@ -0,0 +1,2478 @@
+diff --git a/linux-user/starshell_thunk.c b/linux-user/starshell_thunk.c
+new file mode 100644
+index 0000000..8c6b7c6
+--- /dev/null
++++ b/linux-user/starshell_thunk.c
+@@ -0,0 +1,2481 @@
 +#include "qemu/osdep.h"
 +#include "qemu.h"
 +#include "user-internals.h"
@@ -1603,10 +1552,12 @@
 +            ss_set_dispatch_fn(starshell_l1_svc_dispatch);
 +        }
 +    }
-+    fprintf(stderr, "[L1_L2_THUNK] dlopen=%p prime=%p adler=%p guest_base=0x%lx\n",
-+            ss_probe_handle, (void *)ss_prime_fn, (void *)ss_adler_fn,
-+            (unsigned long)guest_base);
-+    fflush(stderr);
++    if (getenv("STARSHELL_THUNK_DEBUG")) {
++        fprintf(stderr, "[L1_L2_THUNK] dlopen=%p prime=%p adler=%p guest_base=0x%lx\n",
++                ss_probe_handle, (void *)ss_prime_fn, (void *)ss_adler_fn,
++                (unsigned long)guest_base);
++        fflush(stderr);
++    }
 +}
 +
 +void helper_starshell_thunk(CPUARMState *env, uint32_t imm)
@@ -2569,3 +2520,70 @@
 +        break;
 +    }
 +}
+diff --git a/linux-user/starshell_thunk.h b/linux-user/starshell_thunk.h
+new file mode 100644
+index 0000000..48495f5
+--- /dev/null
++++ b/linux-user/starshell_thunk.h
+@@ -0,0 +1,10 @@
++#ifndef STARSHELL_THUNK_H
++#define STARSHELL_THUNK_H
++
++#include "qemu/osdep.h"
++
++void starshell_thunk_on_mmap(int fd, off_t offset, abi_ulong len,
++                             abi_ulong mapped_va);
++void starshell_thunk_reset(void);
++
++#endif
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+index d41b513..f4ce459 100644
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -139,6 +139,7 @@
+ #include "loader.h"
+ #include "strace.h"
+ #include "starshell_host.h"
++#include "starshell_thunk.h"
+ 
+ /* The host-ops descriptor is provided by starshell_entry.c inside the
+  * dlopen()able emulator library; the standalone executable has no native
+@@ -9637,6 +9638,7 @@ static int starshell_exec_static_image(const char *host_path, char **argp,
+     exec_path = g_strdup(host_path);
+     target_set_brk(info->brk);
+     starshell_signal_reset_after_exec();
++    starshell_thunk_reset();
+     tb_flush(thread_cpu);
+     target_cpu_copy_regs(cpu_env(thread_cpu), &regs);
+     siglongjmp(starshell_exec_jmp, 1);
+diff --git a/target/arm/tcg/helper-a64.h b/target/arm/tcg/helper-a64.h
+index 8502346..0de91f3 100644
+--- a/target/arm/tcg/helper-a64.h
++++ b/target/arm/tcg/helper-a64.h
+@@ -145,3 +145,7 @@ DEF_HELPER_FLAGS_5(gvec_fmulx_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32
+ DEF_HELPER_FLAGS_5(gvec_fmulx_idx_h, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
+ DEF_HELPER_FLAGS_5(gvec_fmulx_idx_s, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
+ DEF_HELPER_FLAGS_5(gvec_fmulx_idx_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i32)
++
++#ifdef CONFIG_USER_ONLY
++DEF_HELPER_2(starshell_thunk, void, env, i32)
++#endif
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index dbf4759..dafdf56 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -2858,6 +2858,14 @@ static bool trans_HLT(DisasContext *s, arg_i *a)
+      * it is required for halting debug disabled: it will UNDEF.
+      * Secondly, "HLT 0xf000" is the A64 semihosting syscall instruction.
+      */
++#ifdef CONFIG_USER_ONLY
++    if (a->imm >= 0x5300 && a->imm < 0x5500) {
++        gen_helper_starshell_thunk(tcg_env, tcg_constant_i32(a->imm));
++        tcg_gen_mov_i64(cpu_pc, cpu_X[30]);
++        s->base.is_jmp = DISAS_JUMP;
++        return true;
++    }
++#endif
+     if (semihosting_enabled(s->current_el == 0) && a->imm == 0xf000) {
+         gen_exception_internal_insn(s, EXCP_SEMIHOST);
+     } else {
