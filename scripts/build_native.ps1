@@ -3,12 +3,13 @@
 # On arm64-v8a it also rebuilds the glibc guest shim used by the staged rootfs,
 # and packs the pure-static-ELF fallback libqemu_aarch64.so into entry/libs.
 # Usage: pwsh -NoProfile -File scripts/build_native.ps1 [-Arch arm64-v8a|x86_64]
-#          [-QemuStaticLib <path>] [-SkipQemuStatic]
+#          [-QemuStaticLib <path>] [-SkipQemuStatic] [-IncludeProbes[:$false]]
 param(
     [ValidateSet('arm64-v8a', 'x86_64')][string]$Arch = 'arm64-v8a',
     # QEMU linux-user fallback; defaults to the WSL build output location.
     [string]$QemuStaticLib = '',
-    [switch]$SkipQemuStatic
+    [switch]$SkipQemuStatic,
+    [switch]$IncludeProbes = $true
 )
 $ErrorActionPreference = 'Stop'
 
@@ -137,29 +138,54 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: static_gate_entry.S' }
     & $clang @clangBase @freestandingFlags ('-c', '../elfloader/static_rewrite.c', '-o', (Join-Path $procBuild 'static_rewrite.o'))
     if ($LASTEXITCODE -ne 0) { throw 'compile failed: static_rewrite.c' }
-    & $clang @clangBase ('-I', '../probes', '-c', '../probes/arch_probe.c', '-o', (Join-Path $procBuild 'arch_probe.o'))
-    if ($LASTEXITCODE -ne 0) { throw 'compile failed: arch_probe.c' }
-    & $clang @clangBase ('-I', '../probes', '-c', '../probes/seccomp_scan.c', '-o', (Join-Path $procBuild 'seccomp_scan.o'))
-    if ($LASTEXITCODE -ne 0) { throw 'compile failed: seccomp_scan.c' }
+    if ($IncludeProbes) {
+        & $clang @clangBase ('-I', '../probes', '-c', '../probes/arch_probe.c', '-o', (Join-Path $procBuild 'arch_probe.o'))
+        if ($LASTEXITCODE -ne 0) { throw 'compile failed: arch_probe.c' }
+        & $clang @clangBase ('-I', '../probes', '-c', '../probes/seccomp_scan.c', '-o', (Join-Path $procBuild 'seccomp_scan.o'))
+        if ($LASTEXITCODE -ne 0) { throw 'compile failed: seccomp_scan.c' }
+    }
 } finally { Pop-Location }
 $archive = Join-Path $procBuild 'libprocmgr.a'
 Remove-Item -Force $archive -ErrorAction SilentlyContinue
-& $llvmAr rcs $archive (Join-Path $procBuild 'procmgr.o') (Join-Path $procBuild 'caps.o') (Join-Path $procBuild 'selftest.o') (Join-Path $procBuild 'elfloader.o') (Join-Path $procBuild 'qemu_dispatch.o') (Join-Path $procBuild 'guest_switch.o') (Join-Path $procBuild 'static_gate.o') (Join-Path $procBuild 'static_gate_entry.o') (Join-Path $procBuild 'static_rewrite.o') (Join-Path $procBuild 'arch_probe.o') (Join-Path $procBuild 'seccomp_scan.o')
+$archiveObjs = @(
+    (Join-Path $procBuild 'procmgr.o'),
+    (Join-Path $procBuild 'caps.o'),
+    (Join-Path $procBuild 'selftest.o'),
+    (Join-Path $procBuild 'elfloader.o'),
+    (Join-Path $procBuild 'qemu_dispatch.o'),
+    (Join-Path $procBuild 'guest_switch.o'),
+    (Join-Path $procBuild 'static_gate.o'),
+    (Join-Path $procBuild 'static_gate_entry.o'),
+    (Join-Path $procBuild 'static_rewrite.o')
+)
+if ($IncludeProbes) {
+    $archiveObjs += @(
+        (Join-Path $procBuild 'arch_probe.o'),
+        (Join-Path $procBuild 'seccomp_scan.o')
+    )
+}
+& $llvmAr rcs $archive @archiveObjs
 if ($LASTEXITCODE -ne 0) { throw 'archive failed' }
 Show-Hash $archive
 
 $probeSo = Join-Path $libsDir 'libss_probe.so'
-& $clang @clangBase '-shared' '-Wl,-soname,libss_probe.so' (Join-Path $root 'native\c-runtime\probes\ss_probe_lib.c') '-o' $probeSo
-if ($LASTEXITCODE -ne 0) { throw 'compile failed: libss_probe.so' }
-$llvmObjdump = Join-Path $nativeRoot 'llvm\bin\llvm-objdump.exe'
-$svcCount = (& $llvmObjdump -d $probeSo | Select-String -Pattern '\bsvc\s+#0\b').Count
-if ($svcCount -gt 0) { throw "libss_probe.so contains $svcCount unrewritten svc #0" }
-Write-Host "    offline svc #0 audit: libss_probe.so svc_count=$svcCount" -ForegroundColor Green
-Show-Hash $probeSo
+if ($IncludeProbes) {
+    & $clang @clangBase '-shared' '-Wl,-soname,libss_probe.so' (Join-Path $root 'native\c-runtime\probes\ss_probe_lib.c') '-o' $probeSo
+    if ($LASTEXITCODE -ne 0) { throw 'compile failed: libss_probe.so' }
+    $llvmObjdump = Join-Path $nativeRoot 'llvm\bin\llvm-objdump.exe'
+    $svcCount = (& $llvmObjdump -d $probeSo | Select-String -Pattern '\bsvc\s+#0\b').Count
+    if ($svcCount -gt 0) { throw "libss_probe.so contains $svcCount unrewritten svc #0" }
+    Write-Host "    offline svc #0 audit: libss_probe.so svc_count=$svcCount" -ForegroundColor Green
+    Show-Hash $probeSo
+} else {
+    Remove-Item -Force $probeSo -ErrorAction SilentlyContinue
+    Write-Host '    -IncludeProbes:$false: skipped libss_probe.so and probe objects' -ForegroundColor Yellow
+}
 
 Write-Step "term-bridge cdylib (cargo, $($cfg.Rust))"
 $envUpper = ($cfg.Rust -replace '-', '_')
 $env:STARSHELL_PROCMGR_LIB_DIR = $procBuild
+$env:STARSHELL_ENABLE_PROBES = if ($IncludeProbes) { '1' } else { '0' }
 Set-Item -Path "env:CC_$envUpper" -Value $clang
 Set-Item -Path "env:AR_$envUpper" -Value $llvmAr
 $targetEnv = "CARGO_TARGET_$($envUpper.ToUpper())"

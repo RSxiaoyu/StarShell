@@ -10,7 +10,7 @@ $root = Split-Path $PSScriptRoot -Parent
 
 if (-not $SkipNativeBuild) {
     Write-Host "==> building arm64-v8a native libraries" -ForegroundColor Cyan
-    & pwsh -NoProfile -File (Join-Path $PSScriptRoot "build_native.ps1") -Arch arm64-v8a
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot "build_native.ps1") -Arch arm64-v8a -IncludeProbes:$false
     if ($LASTEXITCODE -ne 0) { throw "native build failed" }
 }
 

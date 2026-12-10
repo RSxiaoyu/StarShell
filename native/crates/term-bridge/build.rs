@@ -17,6 +17,14 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", procmgr_build.display());
     println!("cargo:rustc-link-lib=static=procmgr");
     println!("cargo:rerun-if-env-changed=STARSHELL_PROCMGR_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=STARSHELL_ENABLE_PROBES");
+    println!("cargo:rustc-check-cfg=cfg(starshell_probes)");
+    let probes_enabled = std::env::var("STARSHELL_ENABLE_PROBES")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    if probes_enabled {
+        println!("cargo:rustc-cfg=starshell_probes");
+    }
     println!(
         "cargo:rerun-if-changed={}",
         procmgr_build.join("libprocmgr.a").display()

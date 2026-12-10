@@ -1,3 +1,5 @@
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 713bdb2..d05d299 100644
 --- a/accel/tcg/cpu-exec.c
 +++ b/accel/tcg/cpu-exec.c
 @@ -43,6 +43,9 @@
@@ -10,7 +12,7 @@
  #include "tb-internal.h"
  #include "internal-common.h"
  
-@@ -943,6 +946,14 @@
+@@ -943,6 +946,14 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
              if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
                  break;
              }
@@ -25,6 +27,8 @@
  
              tb = tb_lookup(cpu, s);
              if (tb == NULL) {
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 0048316..3141ffd 100644
 --- a/accel/tcg/tb-maint.c
 +++ b/accel/tcg/tb-maint.c
 @@ -32,6 +32,9 @@
@@ -37,7 +41,7 @@
  #include "tb-internal.h"
  #include "internal-common.h"
  #ifdef CONFIG_USER_ONLY
-@@ -788,6 +791,9 @@
+@@ -788,6 +791,9 @@ done:
  
  void tb_flush(CPUState *cpu)
  {
@@ -47,7 +51,7 @@
      if (tcg_enabled()) {
          unsigned tb_flush_count = qatomic_read(&tb_ctx.tb_flush_count);
  
-@@ -1013,6 +1019,9 @@
+@@ -1013,6 +1019,9 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
      PageForEachNext n;
  
      assert_memory_lock();
@@ -57,7 +61,7 @@
  
      PAGE_FOR_EACH_TB(start, last, unused, tb, n) {
          tb_phys_invalidate__locked(tb);
-@@ -1057,6 +1066,9 @@
+@@ -1057,6 +1066,9 @@ bool tb_invalidate_phys_page_unwind(CPUState *cpu, tb_page_addr_t addr,
      }
  
      assert_memory_lock();
@@ -67,71 +71,11 @@
      current_tb = tcg_tb_lookup(pc);
  
      last = addr | ~TARGET_PAGE_MASK;
---- a/linux-user/signal.c
-+++ b/linux-user/signal.c
-@@ -40,6 +40,9 @@
- 
- #include "accel/tcg/getpc.h"
- #include "tcg/tcg.h"
-+#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
-+#include "aarch64/starshell_fast.h"
-+#endif
- 
- /* target_siginfo_t must fit in gdbstub's siginfo save area. */
- QEMU_BUILD_BUG_ON(sizeof(target_siginfo_t) > MAX_SIGINFO_LENGTH);
-@@ -1029,6 +1032,22 @@
-     MMUAccessType access_type = adjust_signal_pc(&pc, is_write);
-     bool maperr;
- 
-+#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
-+    uintptr_t fast_pc = host_signal_pc(uc);
-+    bool in_fast = starshell_fast_is_active() &&
-+                   fast_pc >= (uintptr_t)starshell_fast_code_start &&
-+                   fast_pc < (uintptr_t)starshell_fast_code_end;
-+    if (in_fast) {
-+        starshell_fast_handle_fault(cpu, uc);
-+        pc = 0;
-+        if (is_write && is_valid && info->si_code == SEGV_ACCERR &&
-+            handle_sigsegv_accerr_write(cpu, host_signal_mask(uc),
-+                                        fast_pc, guest_addr)) {
-+            sigprocmask(SIG_SETMASK, host_signal_mask(uc), NULL);
-+            cpu_loop_exit_noexc(cpu);
-+        }
-+    } else
-+#endif
-     /* If this was a write to a TB protected page, restart. */
-     if (is_write
-         && is_valid
-@@ -1043,6 +1062,9 @@
-      * mapping of the generated code buffer, then it is a host bug.
-      */
-     if (access_type != MMU_INST_FETCH
-+#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
-+        && !in_fast
-+#endif
-         && !in_code_gen_buffer((void *)(pc - tcg_splitwx_diff))) {
-         die_from_signal(info);
-     }
-@@ -1071,6 +1093,16 @@
-     bool is_write = host_signal_write(info, uc);
-     MMUAccessType access_type = adjust_signal_pc(&pc, is_write);
- 
-+#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
-+    uintptr_t fast_pc = host_signal_pc(uc);
-+    bool in_fast = starshell_fast_is_active() &&
-+                   fast_pc >= (uintptr_t)starshell_fast_code_start &&
-+                   fast_pc < (uintptr_t)starshell_fast_code_end;
-+    if (in_fast) {
-+        starshell_fast_handle_fault(cpu, uc);
-+        pc = 0;
-+    } else
-+#endif
-     /*
-      * If the access was not on behalf of the guest, within the executable
-      * mapping of the generated code buffer, then it is a host bug.
+diff --git a/linux-user/aarch64/meson.build b/linux-user/aarch64/meson.build
+index f25a67a..627f65b 100644
 --- a/linux-user/aarch64/meson.build
 +++ b/linux-user/aarch64/meson.build
-@@ -10,7 +10,7 @@
+@@ -10,7 +10,7 @@ vdso_le_inc = gen_vdso.process('vdso-le.so',
  
  linux_user_ss.add(when: 'TARGET_AARCH64', if_true: [vdso_be_inc, vdso_le_inc])
  
@@ -140,22 +84,1141 @@
  
  syscall_nr_generators += {
    'aarch64': generator(sh,
---- a/linux-user/exit.c
-+++ b/linux-user/exit.c
-@@ -36,6 +36,10 @@
-         if (__llvm_profile_write_file) {
-                 __llvm_profile_write_file();
-         }
-+#if defined(TARGET_AARCH64) && defined(CONFIG_TCG_INTERPRETER)
-+        extern void starshell_fast_dump_stats(void);
-+        starshell_fast_dump_stats();
-+#endif
-         gdb_exit(code);
-         qemu_plugin_user_exit();
-         perf_exit();
---- a/linux-user/aarch64/starshell_fast.h
+diff --git a/linux-user/aarch64/starshell_fast.c b/linux-user/aarch64/starshell_fast.c
+new file mode 100755
+index 0000000..e7e2fd5
+--- /dev/null
++++ b/linux-user/aarch64/starshell_fast.c
+@@ -0,0 +1,1123 @@
++/*
++ * StarShell AArch64->AArch64 direct-threaded gadget decoder & slab cache.
++ *
++ * Bypasses TCG IR and TCI for supported AArch64 basic blocks in CONFIG_USER_ONLY.
++ * Any unsupported instruction at block entry falls back seamlessly to QEMU TCI;
++ * mid-block unsupported instructions end the fast block so the prefix still
++ * runs on the fast path.
++ */
++
++#include "qemu/osdep.h"
++#include "cpu.h"
++#include "exec/page-protection.h"
++#include "qemu.h"
++#include "user-internals.h"
++#include "user/guest-base.h"
++#include "starshell_fast.h"
++
++#include <pthread.h>
++#include <sys/mman.h>
++#include <ucontext.h>
++
++_Static_assert(offsetof(CPUARMState, pc) - offsetof(CPUARMState, xregs) == 256,
++               "starshell_fast_exec.S requires pc right after xregs[32]");
++_Static_assert(sizeof(ARMVectorReg) == 256,
++               "starshell_fast_exec.S requires 256-byte ARMVectorReg");
++
++#define SS_CACHE_SETS       2048u
++#define SS_CACHE_MASK       (SS_CACHE_SETS - 1u)
++#define SS_ARENA_SLOTS      32768u
++#define SS_MAX_BLOCK_INSNS  64u
++
++enum {
++    SS_BLK_EMPTY    = 0,
++    SS_BLK_VALID    = 1,
++    SS_BLK_FALLBACK = 2,
++};
++
++typedef struct ss_fast_block {
++    uint64_t pc;
++    ss_gadget_ins *stream;
++    uint32_t state;
++    uint32_t lru;
++} ss_fast_block;
++
++#define SS_ARENA_TOTAL_BYTES (SS_ARENA_SLOTS * (sizeof(ss_gadget_ins) + sizeof(uint64_t)))
++
++typedef struct ss_thread_cache {
++    ss_fast_block sets[SS_CACHE_SETS][2];
++    ss_gadget_ins *arena;
++    uint64_t *slot_pc;
++    uint32_t arena_used;
++    uint32_t lru_clock;
++    uint64_t local_epoch;
++    uint64_t arena_gen;
++    bool initialized;
++    bool in_fast_path;
++} ss_thread_cache;
++
++static uint64_t g_fast_epoch = 1;
++static uint64_t g_total_fast_hits = 0;
++static uint64_t g_total_tci_hits = 0;
++static int g_no_fast_path = 0;
++static int g_fast_stats = 0;
++static pthread_once_t g_env_once = PTHREAD_ONCE_INIT;
++static pthread_key_t g_cache_key;
++static pthread_once_t g_cache_key_once = PTHREAD_ONCE_INIT;
++
++static __thread ss_thread_cache t_cache;
++static __thread uint64_t t_fast_hits = 0;
++static __thread uint64_t t_tci_hits = 0;
++
++static void ss_env_init(void)
++{
++    g_no_fast_path = (getenv("STARSHELL_NO_FAST_PATH") != NULL);
++    g_fast_stats = (getenv("STARSHELL_FAST_STATS") != NULL);
++}
++
++static void ss_thread_cache_dtor(void *arg)
++{
++    ss_thread_cache *c = (ss_thread_cache *)arg;
++    __atomic_add_fetch(&g_total_fast_hits, t_fast_hits, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&g_total_tci_hits, t_tci_hits, __ATOMIC_RELAXED);
++    t_fast_hits = 0;
++    t_tci_hits = 0;
++    if (c) {
++        if (c->arena) {
++            munmap(c->arena, SS_ARENA_TOTAL_BYTES);
++            c->arena = NULL;
++            c->slot_pc = NULL;
++        }
++        c->in_fast_path = false;
++        c->initialized = false;
++    }
++}
++
++static void ss_cache_key_init(void)
++{
++    pthread_key_create(&g_cache_key, ss_thread_cache_dtor);
++}
++
++bool starshell_fast_is_active(void)
++{
++    return t_cache.in_fast_path;
++}
++
++void starshell_fast_handle_fault(CPUState *cpu, void *puc)
++{
++    CPUARMState *env = cpu_env(cpu);
++    ucontext_t *uc = (ucontext_t *)puc;
++    ss_thread_cache *c = &t_cache;
++
++    c->in_fast_path = false;
++
++    uint32_t v = (uint32_t)(uc->uc_mcontext.pstate & 0xf0000000ULL);
++    env->ZF = (~v) & 0x40000000U;
++    env->NF = v;
++    env->CF = (v >> 29) & 1U;
++    env->VF = (v << 3) & 0x80000000U;
++
++    t_fast_hits += uc->uc_mcontext.regs[24];
++
++    uintptr_t x20 = (uintptr_t)uc->uc_mcontext.regs[20];
++    if (c->slot_pc && c->arena &&
++        x20 > (uintptr_t)c->arena &&
++        x20 <= (uintptr_t)(c->arena + c->arena_used)) {
++        size_t slot_idx = ((x20 - (uintptr_t)c->arena) / sizeof(ss_gadget_ins)) - 1;
++        if (c->slot_pc[slot_idx] != 0) {
++            env->pc = c->slot_pc[slot_idx];
++        }
++    }
++}
++
++void starshell_fast_invalidate_all(void)
++{
++    __atomic_add_fetch(&g_fast_epoch, 1, __ATOMIC_RELEASE);
++}
++
++void starshell_fast_record_tci(CPUState *cpu, uint64_t pc)
++{
++    (void)cpu;
++    (void)pc;
++    t_tci_hits++;
++}
++
++void starshell_fast_dump_stats(void)
++{
++    uint64_t f = __atomic_add_fetch(&g_total_fast_hits, t_fast_hits, __ATOMIC_RELAXED);
++    uint64_t t = __atomic_add_fetch(&g_total_tci_hits, t_tci_hits, __ATOMIC_RELAXED);
++    t_fast_hits = 0;
++    t_tci_hits = 0;
++    pthread_once(&g_env_once, ss_env_init);
++    if (g_fast_stats) {
++        uint64_t tot = f + t;
++        double pct = tot ? (100.0 * (double)f / (double)tot) : 0.0;
++        fprintf(stderr,
++                "[starshell-fast] fast_tb_hits=%" PRIu64 " tci_tb_hits=%" PRIu64
++                " total_tb_exec=%" PRIu64 " hit_rate=%.2f%%\n",
++                f, t, tot, pct);
++        fflush(stderr);
++    }
++}
++
++static inline uint32_t ss_hash_pc(uint64_t pc)
++{
++    uint64_t x = pc >> 2;
++    x ^= x >> 17;
++    x *= 0xed5ad4bbULL;
++    return (uint32_t)(x & SS_CACHE_MASK);
++}
++
++static void ss_cache_reset(ss_thread_cache *c)
++{
++    if (!c->arena) {
++        void *p = mmap(NULL, SS_ARENA_TOTAL_BYTES,
++                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        if (p == MAP_FAILED) {
++            return;
++        }
++        c->arena = (ss_gadget_ins *)p;
++        c->slot_pc = (uint64_t *)(c->arena + SS_ARENA_SLOTS);
++        pthread_once(&g_cache_key_once, ss_cache_key_init);
++        pthread_setspecific(g_cache_key, c);
++    }
++    memset(c->sets, 0, sizeof(c->sets));
++    c->arena_used = 0;
++    c->lru_clock = 0;
++    c->arena_gen++;
++    c->local_epoch = __atomic_load_n(&g_fast_epoch, __ATOMIC_ACQUIRE);
++    c->initialized = true;
++}
++
++static inline ss_fast_block *ss_cache_lookup(ss_thread_cache *c, uint64_t pc)
++{
++    uint32_t idx = ss_hash_pc(pc);
++    ss_fast_block *way = c->sets[idx];
++    if (way[0].state != SS_BLK_EMPTY && way[0].pc == pc) {
++        way[0].lru = ++c->lru_clock;
++        return &way[0];
++    }
++    if (way[1].state != SS_BLK_EMPTY && way[1].pc == pc) {
++        way[1].lru = ++c->lru_clock;
++        return &way[1];
++    }
++    return NULL;
++}
++
++static ss_fast_block *ss_cache_alloc_entry(ss_thread_cache *c, uint64_t pc)
++{
++    uint32_t idx = ss_hash_pc(pc);
++    ss_fast_block *way = c->sets[idx];
++    if (way[0].state == SS_BLK_EMPTY) {
++        return &way[0];
++    }
++    if (way[1].state == SS_BLK_EMPTY) {
++        return &way[1];
++    }
++    return (way[0].lru <= way[1].lru) ? &way[0] : &way[1];
++}
++
++/* Sign-extend n-bit value */
++static inline int64_t ss_sext64(uint32_t val, int bits)
++{
++    int shift = 64 - bits;
++    return ((int64_t)val << shift) >> shift;
++}
++
++/* ARMv8 DecodeBitMasks (returns false on invalid encoding) */
++static bool ss_decode_bitmasks(uint32_t N, uint32_t imms, uint32_t immr,
++                               bool is64, uint64_t *out_wmask)
++{
++    uint32_t len_bits = (N << 6) | (~imms & 0x3f);
++    int len = 31 - __builtin_clz(len_bits);
++    if (len < 1 || (!is64 && len > 5) || len > 6) {
++        return false;
++    }
++    uint32_t levels = (1u << len) - 1u;
++    uint32_t s = imms & levels;
++    uint32_t r = immr & levels;
++    if (s == levels) {
++        return false;
++    }
++    uint32_t esize = 1u << len;
++    uint64_t welem = (s + 1u == 64u) ? ~0ULL : ((1ULL << (s + 1u)) - 1ULL);
++    uint64_t w = welem;
++    if (r != 0) {
++        uint64_t mask = (esize == 64) ? ~0ULL : ((1ULL << esize) - 1ULL);
++        w = ((welem >> r) | (welem << (esize - r))) & mask;
++    }
++    uint64_t res = 0;
++    for (uint32_t off = 0; off < (is64 ? 64u : 32u); off += esize) {
++        res |= (w << off);
++    }
++    *out_wmask = res;
++    return true;
++}
++
++static inline void emit(ss_gadget_ins *buf, uint32_t *pos, const void *fn, uint64_t arg)
++{
++    buf[*pos].fn = fn;
++    buf[*pos].arg = arg;
++    (*pos)++;
++}
++
++static inline void emit_u64(ss_gadget_ins *buf, uint32_t *pos, uint64_t val)
++{
++    buf[*pos].fn = (const void *)(uintptr_t)val;
++    buf[*pos].arg = val;
++    (*pos)++;
++}
++
++static inline ss_gadget_ins *ss_resolve_stream(ss_thread_cache *c, uint64_t pc)
++{
++    ss_fast_block *b = ss_cache_lookup(c, pc);
++    return (b && b->state == SS_BLK_VALID) ? b->stream : NULL;
++}
++
++static inline void emit_chain1(ss_thread_cache *c, ss_gadget_ins *buf,
++                               uint32_t *pos, uint64_t target_pc)
++{
++    buf[*pos].fn = ss_resolve_stream(c, target_pc);
++    buf[*pos].arg = target_pc;
++    (*pos)++;
++}
++
++/* Decode one instruction; returns 0=unsupported, 1=normal, 2=terminator */
++static int ss_decode_one(ss_thread_cache *c, uint32_t insn, uint64_t pc,
++                         ss_gadget_ins *buf, uint32_t *pos, bool allow_nop_pac_bti)
++{
++    /* NOP; BTI is a NOP when BTYPE == 0; PAC-RET hints are NOP when PAUTH_ACTIVE == 0 */
++    if (insn == 0xd503201fU ||
++        (insn & 0xffffff3fU) == 0xd503241fU ||
++        (allow_nop_pac_bti && ((insn & 0xffffff1fU) == 0xd503231fU ||
++                               insn == 0xd50320ffU))) {
++        return 1;
++    }
++
++    /* MRS Xt, TPIDR_EL0 */
++    if ((insn & 0xffffffe0U) == 0xd53bd040U) {
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        uint32_t off = (uint32_t)(offsetof(CPUARMState, cp15.tpidr_el[0]) -
++                                  offsetof(CPUARMState, xregs));
++        emit(buf, pos, ss_g_mrs_tpidr_el0, ss_pack(rt, 0, 0, 0, off));
++        return 1;
++    }
++
++    /* Unconditional Branch imm: B (000101) / BL (100101) */
++    if ((insn & 0x7c000000U) == 0x14000000U) {
++        int64_t off = ss_sext64(insn & 0x03ffffffU, 26) << 2;
++        uint64_t target = pc + (uint64_t)off;
++        if (insn & 0x80000000U) {
++            emit(buf, pos, ss_g_bl_chain, 0);
++            emit(buf, pos, NULL, pc + 4);
++            emit_chain1(c, buf, pos, target);
++        } else {
++            emit(buf, pos, ss_g_b_chain, 0);
++            emit_chain1(c, buf, pos, target);
++        }
++        return 2;
++    }
++
++    /* B.cond: 01010100 imm19 0 cond */
++    if ((insn & 0xff000010U) == 0x54000000U) {
++        int64_t off = ss_sext64((insn >> 5) & 0x7ffffU, 19) << 2;
++        uint8_t cond = (uint8_t)(insn & 0xfU);
++        emit(buf, pos, ss_g_bcond_chain, ss_pack(0, 0, 0, cond, 0));
++        emit_chain1(c, buf, pos, pc + (uint64_t)off);
++        emit_chain1(c, buf, pos, pc + 4);
++        return 2;
++    }
++
++    /* CBZ / CBNZ: sf 011010 op imm19 Rt */
++    if ((insn & 0x7e000000U) == 0x34000000U) {
++        bool is64 = (insn >> 31) & 1;
++        bool nz = (insn >> 24) & 1;
++        int64_t off = ss_sext64((insn >> 5) & 0x7ffffU, 19) << 2;
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        const void *fn = is64 ? (nz ? ss_g_cbnz64_chain : ss_g_cbz64_chain)
++                              : (nz ? ss_g_cbnz32_chain : ss_g_cbz32_chain);
++        emit(buf, pos, fn, ss_pack(rt, 0, 0, 0, 0));
++        emit_chain1(c, buf, pos, pc + (uint64_t)off);
++        emit_chain1(c, buf, pos, pc + 4);
++        return 2;
++    }
++
++    /* TBZ / TBNZ: b5 011011 op b40 imm14 Rt */
++    if ((insn & 0x7e000000U) == 0x36000000U) {
++        bool nz = (insn >> 24) & 1;
++        uint8_t bit = (uint8_t)(((insn >> 31) << 5) | ((insn >> 19) & 0x1fU));
++        int64_t off = ss_sext64((insn >> 5) & 0x3fffU, 14) << 2;
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        emit(buf, pos, nz ? ss_g_tbnz_chain : ss_g_tbz_chain, ss_pack(rt, 0, 0, bit, 0));
++        emit_chain1(c, buf, pos, pc + (uint64_t)off);
++        emit_chain1(c, buf, pos, pc + 4);
++        return 2;
++    }
++
++    /* Unconditional branch register: BR / BLR / RET */
++    if ((insn & 0xff9ffc1fU) == 0xd61f0000U || insn == 0xd65f03c0U ||
++        (insn & 0xfffffc1fU) == 0xd65f0000U) {
++        uint32_t opc = (insn >> 21) & 3;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        if (opc == 0 || opc == 2) {
++            emit(buf, pos, ss_g_br_exit, ss_pack(0, rn, 0, 0, 0));
++            return 2;
++        } else if (opc == 1) {
++            emit(buf, pos, ss_g_blr_exit, ss_pack(0, rn, 0, 0, 0));
++            emit(buf, pos, NULL, pc + 4);
++            return 2;
++        }
++        return 0;
++    }
++
++    /* ADR / ADRP */
++    if ((insn & 0x1f000000U) == 0x10000000U) {
++        bool is_adrp = (insn >> 31) & 1;
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint32_t immhi = (insn >> 5) & 0x7ffffU;
++        uint32_t immlo = (insn >> 29) & 3U;
++        int64_t imm = ss_sext64((immhi << 2) | immlo, 21);
++        uint64_t val = is_adrp ? ((pc & ~0xfffULL) + (uint64_t)(imm << 12))
++                               : (pc + (uint64_t)imm);
++        emit(buf, pos, ss_g_mov_imm64, ss_pack(rd, 0, 0, 0, 0));
++        emit_u64(buf, pos, val);
++        return 1;
++    }
++
++    /* ADD / ADDS / SUB / SUBS (immediate): sf op S 10001 sh imm12 Rn Rd */
++    if ((insn & 0x1f000000U) == 0x11000000U) {
++        bool is64 = (insn >> 31) & 1;
++        bool sub = (insn >> 30) & 1;
++        bool setf = (insn >> 29) & 1;
++        uint32_t sh = (insn >> 22) & 3U;
++        if (sh > 1) return 0;
++        uint32_t imm12 = ((insn >> 10) & 0xfffU) << (sh ? 12 : 0);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        const void *fn;
++        if (setf && rd == 31) {
++            fn = sub ? (is64 ? ss_g_cmp_imm64 : ss_g_cmp_imm32)
++                     : (is64 ? ss_g_cmn_imm64 : ss_g_cmn_imm32);
++        } else if (setf) {
++            fn = sub ? (is64 ? ss_g_subs_imm64 : ss_g_subs_imm32)
++                     : (is64 ? ss_g_adds_imm64 : ss_g_adds_imm32);
++        } else {
++            fn = sub ? (is64 ? ss_g_sub_imm64 : ss_g_sub_imm32)
++                     : (is64 ? ss_g_add_imm64 : ss_g_add_imm32);
++        }
++        emit(buf, pos, fn, ss_pack(rd, rn, 0, 0, imm12));
++        return 1;
++    }
++
++    /* Move wide (MOVN / MOVZ / MOVK): sf opc 100101 hw imm16 Rd */
++    if ((insn & 0x1f800000U) == 0x12800000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t opc = (insn >> 29) & 3U;
++        uint32_t hw = (insn >> 21) & 3U;
++        if (!is64 && hw > 1) return 0;
++        uint32_t imm16 = (insn >> 5) & 0xffffU;
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t shift = (uint8_t)(hw * 16u);
++        const void *fn = NULL;
++        if (opc == 0) fn = is64 ? ss_g_movn64 : ss_g_movn32;
++        else if (opc == 2) fn = is64 ? ss_g_movz64 : ss_g_movz32;
++        else if (opc == 3) fn = is64 ? ss_g_movk64 : ss_g_movk32;
++        else return 0;
++        emit(buf, pos, fn, ss_pack(rd, 0, 0, shift, imm16));
++        return 1;
++    }
++
++    /* Logical (immediate): sf opc 100100 N immr imms Rn Rd */
++    if ((insn & 0x1f800000U) == 0x12000000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t opc = (insn >> 29) & 3U;
++        uint32_t N = (insn >> 22) & 1U;
++        uint32_t immr = (insn >> 16) & 0x3fU;
++        uint32_t imms = (insn >> 10) & 0x3fU;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint64_t mask = 0;
++        if (!ss_decode_bitmasks(N, imms, immr, is64, &mask)) return 0;
++        const void *fn = NULL;
++        if (opc == 0) fn = is64 ? ss_g_and_imm64 : ss_g_and_imm32;
++        else if (opc == 1) fn = is64 ? ss_g_orr_imm64 : ss_g_orr_imm32;
++        else if (opc == 2) fn = is64 ? ss_g_eor_imm64 : ss_g_eor_imm32;
++        else {
++            fn = (rd == 31) ? (is64 ? ss_g_tst_imm64 : ss_g_tst_imm32)
++                            : (is64 ? ss_g_ands_imm64 : ss_g_ands_imm32);
++        }
++        emit(buf, pos, fn, ss_pack(rd, rn, 0, 0, 0));
++        emit_u64(buf, pos, mask);
++        return 1;
++    }
++
++    /* Bitfield: SBFM (opc=0), UBFM (opc=2) -> LSL/LSR/ASR/UBFX/SBFX */
++    if ((insn & 0x1f800000U) == 0x13000000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t opc = (insn >> 29) & 3U;
++        uint32_t N = (insn >> 22) & 1U;
++        if (N != (uint32_t)is64) return 0;
++        uint32_t immr = (insn >> 16) & 0x3fU;
++        uint32_t imms = (insn >> 10) & 0x3fU;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint32_t bits = is64 ? 64u : 32u;
++        if (opc == 1) {
++            if (imms >= immr) {
++                uint32_t w = imms - immr + 1;
++                uint64_t wmask = (w >= 64) ? ~0ULL : ((1ULL << w) - 1ULL);
++                emit(buf, pos, is64 ? ss_g_bfxil64 : ss_g_bfxil32,
++                     ss_pack(rd, rn, 0, (uint8_t)immr, 0));
++                emit_u64(buf, pos, wmask);
++            } else {
++                uint8_t lsb = (uint8_t)(bits - immr);
++                uint32_t w = imms + 1;
++                uint64_t wmask = (w >= 64) ? ~0ULL : ((1ULL << w) - 1ULL);
++                emit(buf, pos, is64 ? ss_g_bfi64 : ss_g_bfi32,
++                     ss_pack(rd, rn, 0, lsb, 0));
++                emit_u64(buf, pos, wmask);
++            }
++            return 1;
++        }
++        if (opc == 2) {
++            if (imms == bits - 1) {
++                emit(buf, pos, is64 ? ss_g_lsr_imm64 : ss_g_lsr_imm32,
++                     ss_pack(rd, rn, 0, (uint8_t)immr, 0));
++                return 1;
++            }
++            if (imms + 1 == immr) {
++                uint8_t sh = (uint8_t)(bits - immr);
++                emit(buf, pos, is64 ? ss_g_lsl_imm64 : ss_g_lsl_imm32,
++                     ss_pack(rd, rn, 0, sh, 0));
++                return 1;
++            }
++            if (imms >= immr) {
++                uint32_t w = imms - immr + 1;
++                emit(buf, pos, is64 ? ss_g_ubfx64 : ss_g_ubfx32,
++                     ss_pack(rd, rn, 0, (uint8_t)immr, w));
++                return 1;
++            }
++            {
++                uint8_t lsb = (uint8_t)(bits - immr);
++                uint32_t w = imms + 1;
++                uint64_t mask = (w >= 64) ? ~0ULL : ((1ULL << w) - 1ULL);
++                emit(buf, pos, is64 ? ss_g_ubfiz64 : ss_g_ubfiz32,
++                     ss_pack(rd, rn, 0, lsb, 0));
++                emit_u64(buf, pos, mask);
++                return 1;
++            }
++            return 0;
++        }
++        /* opc == 0: SBFM */
++        if (imms == bits - 1) {
++            emit(buf, pos, is64 ? ss_g_asr_imm64 : ss_g_asr_imm32,
++                 ss_pack(rd, rn, 0, (uint8_t)immr, 0));
++            return 1;
++        }
++        if (imms >= immr) {
++            uint32_t w = imms - immr + 1;
++            emit(buf, pos, is64 ? ss_g_sbfx64 : ss_g_sbfx32,
++                 ss_pack(rd, rn, 0, (uint8_t)immr, w));
++            return 1;
++        }
++        {
++            uint8_t lsb = (uint8_t)(bits - immr);
++            uint32_t w = imms + 1;
++            emit(buf, pos, is64 ? ss_g_sbfiz64 : ss_g_sbfiz32,
++                 ss_pack(rd, rn, 0, lsb, w));
++            return 1;
++        }
++        return 0;
++    }
++
++    /* ADD / ADDS / SUB / SUBS (shifted register): sf op S 01011 shift 0 Rm imm6 Rn Rd */
++    if ((insn & 0x1f200000U) == 0x0b000000U) {
++        bool is64 = (insn >> 31) & 1;
++        bool sub = (insn >> 30) & 1;
++        bool setf = (insn >> 29) & 1;
++        uint32_t shift = (insn >> 22) & 3U;
++        if (shift == 3) return 0;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint32_t imm6 = (insn >> 10) & 0x3fU;
++        if (!is64 && imm6 >= 32) return 0;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t aux = (uint8_t)((shift << 6) | imm6);
++        const void *fn;
++        if (setf && rd == 31) {
++            fn = sub ? (is64 ? ss_g_cmp_reg64 : ss_g_cmp_reg32)
++                     : (is64 ? ss_g_cmn_reg64 : ss_g_cmn_reg32);
++        } else if (setf) {
++            fn = sub ? (is64 ? ss_g_subs_reg64 : ss_g_subs_reg32)
++                     : (is64 ? ss_g_adds_reg64 : ss_g_adds_reg32);
++        } else {
++            fn = sub ? (is64 ? ss_g_sub_reg64 : ss_g_sub_reg32)
++                     : (is64 ? ss_g_add_reg64 : ss_g_add_reg32);
++        }
++        emit(buf, pos, fn, ss_pack(rd, rn, rm, aux, 0));
++        return 1;
++    }
++
++    /* ADD / ADDS / SUB / SUBS (extended register): sf op S 01011 00 1 Rm option imm3 Rn Rd */
++    if ((insn & 0x1fe00000U) == 0x0b200000U) {
++        bool is64 = (insn >> 31) & 1;
++        bool sub = (insn >> 30) & 1;
++        bool setf = (insn >> 29) & 1;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint32_t opt = (insn >> 13) & 7U;
++        uint32_t imm3 = (insn >> 10) & 7U;
++        if (imm3 > 4) return 0;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t aux = (uint8_t)((opt << 3) | imm3);
++        const void *fn = NULL;
++        if (!setf && is64) {
++            fn = sub ? ss_g_sub_ext64 : ss_g_add_ext64;
++        } else if (setf) {
++            fn = sub ? (is64 ? ss_g_subs_ext64 : ss_g_subs_ext32)
++                     : (is64 ? ss_g_adds_ext64 : ss_g_adds_ext32);
++        } else {
++            return 0;
++        }
++        emit(buf, pos, fn, ss_pack(rd, rn, rm, aux, 0));
++        return 1;
++    }
++
++    /* Logical (shifted register): sf opc 01010 shift N Rm imm6 Rn Rd */
++    if ((insn & 0x1f000000U) == 0x0a000000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t opc = (insn >> 29) & 3U;
++        uint32_t shift = (insn >> 22) & 3U;
++        uint32_t N = (insn >> 21) & 1U;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint32_t imm6 = (insn >> 10) & 0x3fU;
++        if (!is64 && imm6 >= 32) return 0;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t aux = (uint8_t)((shift << 6) | imm6);
++        const void *fn = NULL;
++        if (opc == 1 && N == 0 && rn == 31 && aux == 0) {
++            fn = is64 ? ss_g_mov_reg64 : ss_g_mov_reg32;
++            emit(buf, pos, fn, ss_pack(rd, 0, rm, 0, 0));
++            return 1;
++        }
++        if (N == 0) {
++            if (opc == 0) fn = is64 ? ss_g_and_reg64 : ss_g_and_reg32;
++            else if (opc == 1) fn = is64 ? ss_g_orr_reg64 : ss_g_orr_reg32;
++            else if (opc == 2) fn = is64 ? ss_g_eor_reg64 : ss_g_eor_reg32;
++            else fn = (rd == 31) ? (is64 ? ss_g_tst_reg64 : ss_g_tst_reg32)
++                                 : (is64 ? ss_g_ands_reg64 : ss_g_ands_reg32);
++        } else {
++            if (opc == 0) fn = is64 ? ss_g_bic_reg64 : ss_g_bic_reg32;
++            else if (opc == 1) fn = is64 ? ss_g_orn_reg64 : ss_g_orn_reg32;
++            else if (opc == 2) fn = is64 ? ss_g_eon_reg64 : ss_g_eon_reg32;
++            else fn = is64 ? ss_g_bics_reg64 : ss_g_bics_reg32;
++        }
++        emit(buf, pos, fn, ss_pack(rd, rn, rm, aux, 0));
++        return 1;
++    }
++
++    /* Data-processing (1 source): RBIT / REV16 / REV32 / REV / CLZ / CLS */
++    if ((insn & 0x5fff0000U) == 0x5ac00000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t op = (insn >> 10) & 0x3fU;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (op == 1) fn = is64 ? ss_g_rev16_64 : ss_g_rev16_32;
++        else if (op == 2) fn = is64 ? ss_g_rev32_64 : ss_g_rev32_32;
++        else if (op == 3 && is64) fn = ss_g_rev64;
++        else if (op == 4) fn = is64 ? ss_g_clz64 : ss_g_clz32;
++        else return 0;
++        emit(buf, pos, fn, ss_pack(rd, rn, 0, 0, 0));
++        return 1;
++    }
++
++    /* Data-processing (2 source): UDIV/SDIV, LSLV/LSRV/ASRV */
++    if ((insn & 0x5fe00000U) == 0x1ac00000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t op = (insn >> 10) & 0x3fU;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (op == 2) fn = is64 ? ss_g_udiv64 : ss_g_udiv32;
++        else if (op == 3) fn = is64 ? ss_g_sdiv64 : ss_g_sdiv32;
++        else if (op == 8) fn = is64 ? ss_g_lsl_reg64 : ss_g_lsl_reg32;
++        else if (op == 9) fn = is64 ? ss_g_lsr_reg64 : ss_g_lsr_reg32;
++        else if (op == 10) fn = is64 ? ss_g_asr_reg64 : ss_g_asr_reg32;
++        else return 0;
++        emit(buf, pos, fn, ss_pack(rd, rn, rm, 0, 0));
++        return 1;
++    }
++
++    /* Data-processing (3 source): MADD / MSUB / UMADDL / SMADDL */
++    if ((insn & 0x1f000000U) == 0x1b000000U) {
++        bool is64 = (insn >> 31) & 1;
++        uint32_t op31 = (insn >> 21) & 7U;
++        bool o0 = (insn >> 15) & 1;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint8_t ra = (uint8_t)((insn >> 10) & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (op31 == 0) {
++            fn = o0 ? (is64 ? ss_g_msub64 : ss_g_msub32)
++                    : (is64 ? ss_g_madd64 : ss_g_madd32);
++        } else if (is64 && op31 == 1 && !o0) {
++            fn = ss_g_smaddl;
++        } else if (is64 && op31 == 5 && !o0) {
++            fn = ss_g_umaddl;
++        } else {
++            return 0;
++        }
++        emit(buf, pos, fn, ss_pack_ra(rd, rn, rm, ra, 0));
++        return 1;
++    }
++
++    /* Conditional select: CSEL / CSINC / CSINV / CSNEG */
++    if ((insn & 0x1fe00000U) == 0x1a800000U) {
++        bool is64 = (insn >> 31) & 1;
++        bool op = (insn >> 30) & 1;
++        bool o2 = (insn >> 10) & 1;
++        if (insn & 0x20000000U) return 0;
++        uint8_t cond = (uint8_t)((insn >> 12) & 0xfU);
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        const void *fn;
++        if (!op && !o2) fn = is64 ? ss_g_csel64 : ss_g_csel32;
++        else if (!op && o2) fn = is64 ? ss_g_csinc64 : ss_g_csinc32;
++        else if (op && !o2) fn = is64 ? ss_g_csinv64 : ss_g_csinv32;
++        else fn = is64 ? ss_g_csneg64 : ss_g_csneg32;
++        emit(buf, pos, fn, ss_pack(rd, rn, rm, cond, 0));
++        return 1;
++    }
++
++    /* Load/Store Pair (non-FP): opc 101 0 mode imm7 Rt2 Rn Rt */
++    if ((insn & 0x3e000000U) == 0x28000000U && ((insn >> 26) & 1) == 0) {
++        uint32_t opc = (insn >> 30) & 3U;
++        if (opc == 3 || opc == 1) return 0; /* ignore LDPSW for now */
++        bool is64 = (opc == 2);
++        bool is_load = (insn >> 22) & 1;
++        uint32_t mode = (insn >> 23) & 3U; /* 1=post, 2=off, 3=pre */
++        if (mode == 0) return 0;
++        int32_t imm7 = (int32_t)ss_sext64((insn >> 15) & 0x7fU, 7);
++        int32_t off = imm7 << (is64 ? 3 : 2);
++        uint8_t rt2 = (uint8_t)((insn >> 10) & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (is_load) {
++            if (mode == 2) fn = is64 ? ss_g_ldp64_off : ss_g_ldp32_off;
++            else if (mode == 3) fn = is64 ? ss_g_ldp64_pre : ss_g_ldp32_pre;
++            else fn = is64 ? ss_g_ldp64_post : ss_g_ldp32_post;
++        } else {
++            if (mode == 2) fn = is64 ? ss_g_stp64_off : ss_g_stp32_off;
++            else if (mode == 3) fn = is64 ? ss_g_stp64_pre : ss_g_stp32_pre;
++            else fn = is64 ? ss_g_stp64_post : ss_g_stp32_post;
++        }
++        emit(buf, pos, fn, ss_pack(rt, rn, rt2, 0, (uint32_t)off));
++        return 1;
++    }
++
++    /* Load/Store (unsigned immediate, V=0): size 111 0 01 opc imm12 Rn Rt */
++    if ((insn & 0x3f000000U) == 0x39000000U) {
++        uint32_t size = (insn >> 30) & 3U;
++        uint32_t opc = (insn >> 22) & 3U;
++        uint32_t off = ((insn >> 10) & 0xfffU) << size;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (size == 3) {
++            if (opc == 1) fn = ss_g_ldr64_imm;
++            else if (opc == 0) fn = ss_g_str64_imm;
++        } else if (size == 2) {
++            if (opc == 1) fn = ss_g_ldr32_imm;
++            else if (opc == 0) fn = ss_g_str32_imm;
++            else if (opc == 2) fn = ss_g_ldrsw_imm;
++        } else if (size == 1) {
++            if (opc == 1) fn = ss_g_ldrh_imm;
++            else if (opc == 0) fn = ss_g_strh_imm;
++            else if (opc == 2) fn = ss_g_ldrsh64_imm;
++        } else {
++            if (opc == 1) fn = ss_g_ldrb_imm;
++            else if (opc == 0) fn = ss_g_strb_imm;
++            else if (opc == 2) fn = ss_g_ldrsb64_imm;
++        }
++        if (!fn) return 0;
++        emit(buf, pos, fn, ss_pack(rt, rn, 0, 0, off));
++        return 1;
++    }
++
++    /* Load/Store (unscaled / pre / post immediate, V=0): size 111 0 00 opc 0 imm9 mode Rn Rt */
++    if ((insn & 0x3f200000U) == 0x38000000U) {
++        uint32_t size = (insn >> 30) & 3U;
++        uint32_t opc = (insn >> 22) & 3U;
++        uint32_t mode = (insn >> 10) & 3U; /* 0=unscaled, 1=post, 3=pre */
++        if (mode == 2) return 0;
++        int32_t off = (int32_t)ss_sext64((insn >> 12) & 0x1ffU, 9);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (mode == 0) {
++            if (size == 3 && opc == 1) fn = ss_g_ldr64_imm;
++            else if (size == 3 && opc == 0) fn = ss_g_str64_imm;
++            else if (size == 2 && opc == 1) fn = ss_g_ldr32_imm;
++            else if (size == 2 && opc == 0) fn = ss_g_str32_imm;
++            else if (size == 2 && opc == 2) fn = ss_g_ldrsw_imm;
++            else if (size == 1 && opc == 1) fn = ss_g_ldrh_imm;
++            else if (size == 1 && opc == 0) fn = ss_g_strh_imm;
++            else if (size == 0 && opc == 1) fn = ss_g_ldrb_imm;
++            else if (size == 0 && opc == 0) fn = ss_g_strb_imm;
++        } else if (size == 3 && opc <= 1) {
++            fn = (opc == 1) ? ((mode == 3) ? ss_g_ldr64_pre : ss_g_ldr64_post)
++                            : ((mode == 3) ? ss_g_str64_pre : ss_g_str64_post);
++        } else if (size == 2) {
++            if (opc == 1) fn = (mode == 3) ? ss_g_ldr32_pre : ss_g_ldr32_post;
++            else if (opc == 0) fn = (mode == 3) ? ss_g_str32_pre : ss_g_str32_post;
++            else if (opc == 2) fn = (mode == 3) ? ss_g_ldrsw_pre : ss_g_ldrsw_post;
++        } else if (size == 1) {
++            if (opc == 1) fn = (mode == 3) ? ss_g_ldrh_pre : ss_g_ldrh_post;
++            else if (opc == 0) fn = (mode == 3) ? ss_g_strh_pre : ss_g_strh_post;
++        } else if (size == 0) {
++            if (opc == 1) fn = (mode == 3) ? ss_g_ldrb_pre : ss_g_ldrb_post;
++            else if (opc == 0) fn = (mode == 3) ? ss_g_strb_pre : ss_g_strb_post;
++        }
++        if (!fn) return 0;
++        emit(buf, pos, fn, ss_pack(rt, rn, 0, 0, (uint32_t)off));
++        return 1;
++    }
++
++    /* Load/Store (register offset, V=0): size 111 0 00 opc 1 Rm opt S 10 Rn Rt */
++    if ((insn & 0x3f200c00U) == 0x38200800U) {
++        uint32_t size = (insn >> 30) & 3U;
++        uint32_t opc = (insn >> 22) & 3U;
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        uint32_t opt = (insn >> 13) & 7U;
++        bool S = (insn >> 12) & 1;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        if (opt != 2 && opt != 3 && opt != 6) return 0;
++        uint8_t sh = S ? (uint8_t)size : 0;
++        const void *fn = NULL;
++        if (size == 3) {
++            if (opc == 1) fn = ss_g_ldr64_regoff;
++            else if (opc == 0) fn = ss_g_str64_regoff;
++        } else if (size == 2) {
++            if (opc == 1) fn = ss_g_ldr32_regoff;
++            else if (opc == 0) fn = ss_g_str32_regoff;
++            else if (opc == 2) fn = ss_g_ldrsw_regoff;
++        } else if (size == 1) {
++            if (opc == 1) fn = ss_g_ldrh_regoff;
++            else if (opc == 0) fn = ss_g_strh_regoff;
++            else if (opc == 2) fn = ss_g_ldrsh64_regoff;
++            else return 0;
++        } else {
++            if (opc == 1) fn = ss_g_ldrb_regoff;
++            else if (opc == 0) fn = ss_g_strb_regoff;
++            else if (opc == 2) fn = ss_g_ldrsb64_regoff;
++            else return 0;
++        }
++        if (!fn) return 0;
++        emit(buf, pos, fn, ss_pack(rt, rn, rm, (uint8_t)((opt << 3) | sh), 0));
++        return 1;
++    }
++
++    /* Load-Acquire / Store-Release: LDAR/LDARH/LDARB, STLR/STLRH/STLRB */
++    if ((insn & 0x3fbffc00U) == 0x089ffc00U) {
++        uint32_t size = (insn >> 30) & 3U;
++        bool is_load = (insn >> 22) & 1;
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rt = (uint8_t)(insn & 0x1fU);
++        const void *fn = NULL;
++        if (is_load) {
++            if (size == 3) fn = ss_g_ldar64;
++            else if (size == 2) fn = ss_g_ldar32;
++            else if (size == 1) fn = ss_g_ldarh;
++            else fn = ss_g_ldarb;
++        } else {
++            if (size == 3) fn = ss_g_stlr64;
++            else if (size == 2) fn = ss_g_stlr32;
++            else if (size == 1) fn = ss_g_stlrh;
++            else fn = ss_g_stlrb;
++        }
++        emit(buf, pos, fn, ss_pack(rt, rn, 0, 0, 0));
++        return 1;
++    }
++
++    /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
++    if ((insn & 0x5f600000U) == 0x1e600000U) {
++        uint8_t rd = (uint8_t)(insn & 0x1fU);
++        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++        if ((insn & 0xfffffc00U) == 0x1e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e620000U) {
++            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e630000U) {
++            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
++            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e604000U) {
++            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x1e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e780000U) {
++            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc00U) == 0x9e790000U) {
++            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
++        }
++        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
++            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
++        }
++        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
++            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
++        }
++    }
++
++    return 0;
++}
++
++static ss_fast_block *ss_translate_block(CPUState *cpu, ss_thread_cache *c, uint64_t start_pc)
++{
++    if (c->arena_used + (SS_MAX_BLOCK_INSNS * 2 + 8) >= SS_ARENA_SLOTS) {
++        ss_cache_reset(c);
++        if (!c->arena) {
++            return NULL;
++        }
++    }
++
++    ss_gadget_ins *stream = &c->arena[c->arena_used];
++    uint32_t pos = 0;
++    uint64_t cur_pc = start_pc;
++    uint64_t page_base = start_pc & ~0xfffULL;
++    uint32_t count = 0;
++    bool terminated = false;
++
++    while (count < SS_MAX_BLOCK_INSNS && (cur_pc & ~0xfffULL) == page_base) {
++        if (!guest_addr_valid_untagged(cur_pc) || !(page_get_flags(cur_pc) & PAGE_EXEC)) {
++            break;
++        }
++        uint32_t insn = *(const uint32_t *)g2h(cpu, cur_pc);
++
++        /* Macro-op fusion 1: UDIV + MSUB -> ss_g_fused_umod{32,64} */
++        if ((insn & 0x7fe0fc00U) == 0x1ac00800U &&
++            ((cur_pc + 4) & ~0xfffULL) == page_base &&
++            count + 1 < SS_MAX_BLOCK_INSNS) {
++            uint32_t insn1 = *(const uint32_t *)g2h(cpu, cur_pc + 4);
++            if ((insn1 & 0x7fe08000U) == 0x1b008000U &&
++                (insn >> 31) == (insn1 >> 31)) {
++                bool is64 = (insn >> 31) & 1;
++                uint8_t rd_q = (uint8_t)(insn & 0x1fU);
++                uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++                uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++                uint8_t rd_r = (uint8_t)(insn1 & 0x1fU);
++                uint8_t ra2 = (uint8_t)((insn1 >> 10) & 0x1fU);
++                uint8_t rn1 = (uint8_t)((insn1 >> 5) & 0x1fU);
++                uint8_t rm1 = (uint8_t)((insn1 >> 16) & 0x1fU);
++                if (rd_q != 31 && rn1 == rd_q && rm1 == rm && ra2 == rn) {
++                    const void *fn;
++                    if (rn != 31 && rm != 31 && rd_r != 31) {
++                        fn = is64 ? ss_g_fused_umod64_nzr : ss_g_fused_umod32_nzr;
++                    } else {
++                        fn = is64 ? ss_g_fused_umod64 : ss_g_fused_umod32;
++                    }
++                    uint32_t s0 = pos;
++                    emit(stream, &pos, fn, ss_pack_ra(rd_r, rn, rm, rd_q, 0));
++                    for (uint32_t k = s0; k < pos; k++) {
++                        c->slot_pc[c->arena_used + k] = cur_pc;
++                    }
++                    cur_pc += 8;
++                    count += 2;
++                    continue;
++                }
++            }
++        }
++
++        /* Macro-op fusion 2: CMP (unshifted reg or imm) + B.cond */
++        if (((cur_pc + 4) & ~0xfffULL) == page_base) {
++            uint32_t insn1 = *(const uint32_t *)g2h(cpu, cur_pc + 4);
++            if ((insn1 & 0xff000010U) == 0x54000000U) {
++                uint8_t cond = (uint8_t)(insn1 & 0xfU);
++                int64_t off = ss_sext64((insn1 >> 5) & 0x7ffffU, 19) << 2;
++                uint64_t taken_pc = (cur_pc + 4) + (uint64_t)off;
++                uint64_t fall_pc = cur_pc + 8;
++
++                /* CMP reg (SUBS XZR, Xn, Xm with shift=0, imm6=0) */
++                if ((insn & 0x7fe0fc1fU) == 0x6b00001fU) {
++                    bool is64 = (insn >> 31) & 1;
++                    uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++                    uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
++                    const void *fn = is64 ? ss_g_fused_cmp64_bcond : ss_g_fused_cmp32_bcond;
++                    if (rn != 31 && rm != 31) {
++                        if (cond == 0) fn = is64 ? ss_g_fused_cmp64_beq : ss_g_fused_cmp32_beq;
++                        else if (cond == 1) fn = is64 ? ss_g_fused_cmp64_bne : ss_g_fused_cmp32_bne;
++                        else if (cond == 8) fn = is64 ? ss_g_fused_cmp64_bhi : ss_g_fused_cmp32_bhi;
++                        else if (cond == 9) fn = is64 ? ss_g_fused_cmp64_bls : ss_g_fused_cmp32_bls;
++                        else if (cond == 11) fn = is64 ? ss_g_fused_cmp64_blt : ss_g_fused_cmp32_blt;
++                        else if (cond == 13) fn = is64 ? ss_g_fused_cmp64_ble : ss_g_fused_cmp32_ble;
++                    }
++                    uint32_t s0 = pos;
++                    emit(stream, &pos, fn, ss_pack(0, rn, rm, cond, 0));
++                    emit_chain1(c, stream, &pos, taken_pc);
++                    emit_chain1(c, stream, &pos, fall_pc);
++                    for (uint32_t k = s0; k < pos; k++) {
++                        c->slot_pc[c->arena_used + k] = cur_pc + 4;
++                    }
++                    count += 2;
++                    terminated = true;
++                    break;
++                }
++                /* CMP imm (SUBS XZR, Xn, #imm12) */
++                if ((insn & 0x7f00001fU) == 0x7100001fU && (((insn >> 22) & 3U) <= 1U)) {
++                    bool is64 = (insn >> 31) & 1;
++                    uint32_t sh = (insn >> 22) & 3U;
++                    uint32_t imm12 = ((insn >> 10) & 0xfffU) << (sh ? 12 : 0);
++                    uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
++                    uint32_t s0 = pos;
++                    emit(stream, &pos,
++                         is64 ? ss_g_fused_cmp64_imm_bcond : ss_g_fused_cmp32_imm_bcond,
++                         ss_pack(0, rn, 0, cond, imm12));
++                    emit_chain1(c, stream, &pos, taken_pc);
++                    emit_chain1(c, stream, &pos, fall_pc);
++                    for (uint32_t k = s0; k < pos; k++) {
++                        c->slot_pc[c->arena_used + k] = cur_pc + 4;
++                    }
++                    count += 2;
++                    terminated = true;
++                    break;
++                }
++            }
++        }
++
++        uint32_t s0 = pos;
++        bool allow_nop_pac_bti = !(EX_TBFLAG_A64(cpu_env(cpu)->hflags, PAUTH_ACTIVE) ||
++                                   EX_TBFLAG_A64(cpu_env(cpu)->hflags, BT));
++        int rc = ss_decode_one(c, insn, cur_pc, stream, &pos, allow_nop_pac_bti);
++        if (rc == 0) {
++            break;
++        }
++        for (uint32_t k = s0; k < pos; k++) {
++            c->slot_pc[c->arena_used + k] = cur_pc;
++        }
++        cur_pc += 4;
++        count++;
++        if (rc == 2) {
++            terminated = true;
++            break;
++        }
++    }
++
++    ss_fast_block *blk = ss_cache_alloc_entry(c, start_pc);
++    blk->pc = start_pc;
++    blk->lru = ++c->lru_clock;
++
++    if (count == 0) {
++        blk->state = SS_BLK_FALLBACK;
++        blk->stream = NULL;
++        return blk;
++    }
++
++    if (!terminated) {
++        uint32_t s0 = pos;
++        emit(stream, &pos, ss_g_b_chain, 0);
++        emit_chain1(c, stream, &pos, cur_pc);
++        for (uint32_t k = s0; k < pos; k++) {
++            c->slot_pc[c->arena_used + k] = cur_pc;
++        }
++    }
++
++    c->arena_used += pos;
++    blk->state = SS_BLK_VALID;
++    blk->stream = stream;
++    return blk;
++}
++
++bool starshell_fast_try_exec(CPUState *cpu)
++{
++    CPUARMState *env = cpu_env(cpu);
++    ss_thread_cache *c = &t_cache;
++
++    pthread_once(&g_env_once, ss_env_init);
++    if (g_no_fast_path || env->btype != 0) {
++        return false;
++    }
++    if (!c->initialized ||
++        c->local_epoch != __atomic_load_n(&g_fast_epoch, __ATOMIC_ACQUIRE)) {
++        ss_cache_reset(c);
++        if (!c->initialized) {
++            return false;
++        }
++    }
++
++    ss_gadget_ins *pending_patch = NULL;
++    uint64_t pending_pc = 0;
++    uint64_t pending_gen = 0;
++    bool executed_any = false;
++
++    for (;;) {
++        uint64_t pc = env->pc;
++        ss_fast_block *blk = ss_cache_lookup(c, pc);
++        if (!blk) {
++            blk = ss_translate_block(cpu, c, pc);
++            if (!blk) {
++                return executed_any;
++            }
++        }
++        if (pending_patch) {
++            if (c->arena_gen == pending_gen &&
++                blk->state == SS_BLK_VALID &&
++                pending_pc == pc) {
++                pending_patch->fn = blk->stream;
++            }
++            pending_patch = NULL;
++        }
++        if (blk->state != SS_BLK_VALID) {
++            return executed_any;
++        }
++
++        uint32_t nzcv_in = (env->NF & 0x80000000U)
++                         | ((env->ZF == 0) ? 0x40000000U : 0U)
++                         | ((env->CF & 1U) << 29)
++                         | ((env->VF & 0x80000000U) >> 3);
++
++        ss_fast_exit_info exit_info = {0};
++        exit_info.vfp_zregs = (uint64_t)(uintptr_t)env->vfp.zregs;
++        c->in_fast_path = true;
++        uint64_t next_pc = starshell_fast_enter(env->xregs, blk->stream, guest_base,
++                                                (volatile uint32_t *)&cpu->exit_request,
++                                                nzcv_in, &exit_info);
++        c->in_fast_path = false;
++        executed_any = true;
++        t_fast_hits += exit_info.hits;
++
++        uint32_t v = exit_info.nzcv;
++        env->ZF = (~v) & 0x40000000U;
++        env->NF = v;
++        env->CF = (v >> 29) & 1U;
++        env->VF = (v << 3) & 0x80000000U;
++        env->pc = next_pc;
++
++        if (exit_info.patch_slot && !qatomic_read(&cpu->exit_request)) {
++            pending_patch = exit_info.patch_slot;
++            pending_pc = next_pc;
++            pending_gen = c->arena_gen;
++            continue;
++        }
++        return true;
++    }
++}
+diff --git a/linux-user/aarch64/starshell_fast.h b/linux-user/aarch64/starshell_fast.h
+new file mode 100644
+index 0000000..aaca8c5
+--- /dev/null
 +++ b/linux-user/aarch64/starshell_fast.h
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,305 @@
 +#ifndef STARSHELL_FAST_H
 +#define STARSHELL_FAST_H
 +
@@ -405,1199 +1468,68 @@
 +SS_GADGET(ss_g_fused_cmp32_bhi);
 +SS_GADGET(ss_g_fused_cmp32_blt);
 +SS_GADGET(ss_g_fused_cmp32_ble);
++
++SS_GADGET(ss_g_mrs_tpidr_el0);
++SS_GADGET(ss_g_ubfiz32);
++SS_GADGET(ss_g_ubfiz64);
++SS_GADGET(ss_g_bics_reg32);
++SS_GADGET(ss_g_bics_reg64);
++SS_GADGET(ss_g_rev16_32);
++SS_GADGET(ss_g_rev16_64);
++SS_GADGET(ss_g_rev32_32);
++SS_GADGET(ss_g_rev32_64);
++SS_GADGET(ss_g_rev64);
++SS_GADGET(ss_g_clz32);
++SS_GADGET(ss_g_clz64);
++SS_GADGET(ss_g_ldrb_pre);
++SS_GADGET(ss_g_ldrb_post);
++SS_GADGET(ss_g_strb_pre);
++SS_GADGET(ss_g_strb_post);
++SS_GADGET(ss_g_ldrh_pre);
++SS_GADGET(ss_g_ldrh_post);
++SS_GADGET(ss_g_strh_pre);
++SS_GADGET(ss_g_strh_post);
++SS_GADGET(ss_g_ldrsw_pre);
++SS_GADGET(ss_g_ldrsw_post);
++SS_GADGET(ss_g_ldrsb64_regoff);
++SS_GADGET(ss_g_ldrh_regoff);
++SS_GADGET(ss_g_strh_regoff);
++SS_GADGET(ss_g_ldrsh64_regoff);
++SS_GADGET(ss_g_ldrsw_regoff);
++SS_GADGET(ss_g_ldar32);
++SS_GADGET(ss_g_ldar64);
++SS_GADGET(ss_g_stlr32);
++SS_GADGET(ss_g_stlr64);
++
++SS_GADGET(ss_g_bfxil32);
++SS_GADGET(ss_g_bfxil64);
++SS_GADGET(ss_g_bfi32);
++SS_GADGET(ss_g_bfi64);
++SS_GADGET(ss_g_sbfiz32);
++SS_GADGET(ss_g_sbfiz64);
++SS_GADGET(ss_g_adds_ext32);
++SS_GADGET(ss_g_adds_ext64);
++SS_GADGET(ss_g_subs_ext32);
++SS_GADGET(ss_g_subs_ext64);
++SS_GADGET(ss_g_ldr128_imm);
++SS_GADGET(ss_g_str128_imm);
++SS_GADGET(ss_g_ldp128_off);
++SS_GADGET(ss_g_stp128_off);
++SS_GADGET(ss_g_orn_reg32);
++SS_GADGET(ss_g_orn_reg64);
++SS_GADGET(ss_g_eon_reg32);
++SS_GADGET(ss_g_eon_reg64);
++SS_GADGET(ss_g_ldarb);
++SS_GADGET(ss_g_ldarh);
++SS_GADGET(ss_g_stlrb);
++SS_GADGET(ss_g_stlrh);
 +#endif /* STARSHELL_FAST_H */
---- a/linux-user/aarch64/starshell_fast.c
-+++ b/linux-user/aarch64/starshell_fast.c
-@@ -0,0 +1,1186 @@
-+/*
-+ * StarShell AArch64->AArch64 direct-threaded gadget decoder & slab cache.
-+ *
-+ * Bypasses TCG IR and TCI for supported AArch64 basic blocks in CONFIG_USER_ONLY.
-+ * Any unsupported instruction at block entry falls back seamlessly to QEMU TCI;
-+ * mid-block unsupported instructions end the fast block so the prefix still
-+ * runs on the fast path.
-+ */
-+
-+#include "qemu/osdep.h"
-+#include "cpu.h"
-+#include "exec/page-protection.h"
-+#include "qemu.h"
-+#include "user-internals.h"
-+#include "user/guest-base.h"
-+#include "starshell_fast.h"
-+
-+#include <pthread.h>
-+#include <sys/mman.h>
-+#include <ucontext.h>
-+
-+_Static_assert(offsetof(CPUARMState, pc) - offsetof(CPUARMState, xregs) == 256,
-+               "starshell_fast_exec.S requires pc right after xregs[32]");
-+_Static_assert(sizeof(ARMVectorReg) == 256,
-+               "starshell_fast_exec.S requires 256-byte ARMVectorReg");
-+
-+#define SS_CACHE_SETS       2048u
-+#define SS_CACHE_MASK       (SS_CACHE_SETS - 1u)
-+#define SS_ARENA_SLOTS      32768u
-+#define SS_MAX_BLOCK_INSNS  64u
-+
-+enum {
-+    SS_BLK_EMPTY    = 0,
-+    SS_BLK_VALID    = 1,
-+    SS_BLK_FALLBACK = 2,
-+};
-+
-+typedef struct ss_fast_block {
-+    uint64_t pc;
-+    ss_gadget_ins *stream;
-+    uint32_t state;
-+    uint32_t lru;
-+} ss_fast_block;
-+
-+#define SS_ARENA_TOTAL_BYTES (SS_ARENA_SLOTS * (sizeof(ss_gadget_ins) + sizeof(uint64_t)))
-+
-+typedef struct ss_thread_cache {
-+    ss_fast_block sets[SS_CACHE_SETS][2];
-+    ss_gadget_ins *arena;
-+    uint64_t *slot_pc;
-+    uint32_t arena_used;
-+    uint32_t lru_clock;
-+    uint64_t local_epoch;
-+    uint64_t arena_gen;
-+    bool initialized;
-+    bool in_fast_path;
-+} ss_thread_cache;
-+
-+static uint64_t g_fast_epoch = 1;
-+static uint64_t g_total_fast_hits = 0;
-+static uint64_t g_total_tci_hits = 0;
-+static int g_no_fast_path = 0;
-+static int g_fast_stats = 0;
-+static pthread_once_t g_env_once = PTHREAD_ONCE_INIT;
-+static pthread_key_t g_cache_key;
-+static pthread_once_t g_cache_key_once = PTHREAD_ONCE_INIT;
-+
-+static __thread ss_thread_cache t_cache;
-+static __thread uint64_t t_fast_hits = 0;
-+static __thread uint64_t t_tci_hits = 0;
-+static __thread uint64_t t_tci_top_pc[16];
-+static __thread uint32_t t_tci_top_insn[16];
-+static __thread uint64_t t_tci_top_cnt[16];
-+
-+static void ss_env_init(void)
-+{
-+    g_no_fast_path = (getenv("STARSHELL_NO_FAST_PATH") != NULL);
-+    g_fast_stats = (getenv("STARSHELL_FAST_STATS") != NULL);
-+}
-+
-+static void ss_thread_cache_dtor(void *arg)
-+{
-+    ss_thread_cache *c = (ss_thread_cache *)arg;
-+    __atomic_add_fetch(&g_total_fast_hits, t_fast_hits, __ATOMIC_RELAXED);
-+    __atomic_add_fetch(&g_total_tci_hits, t_tci_hits, __ATOMIC_RELAXED);
-+    t_fast_hits = 0;
-+    t_tci_hits = 0;
-+    if (c) {
-+        if (c->arena) {
-+            munmap(c->arena, SS_ARENA_TOTAL_BYTES);
-+            c->arena = NULL;
-+            c->slot_pc = NULL;
-+        }
-+        c->in_fast_path = false;
-+        c->initialized = false;
-+    }
-+}
-+
-+static void ss_cache_key_init(void)
-+{
-+    pthread_key_create(&g_cache_key, ss_thread_cache_dtor);
-+}
-+
-+bool starshell_fast_is_active(void)
-+{
-+    return t_cache.in_fast_path;
-+}
-+
-+void starshell_fast_handle_fault(CPUState *cpu, void *puc)
-+{
-+    CPUARMState *env = cpu_env(cpu);
-+    ucontext_t *uc = (ucontext_t *)puc;
-+    ss_thread_cache *c = &t_cache;
-+
-+    c->in_fast_path = false;
-+
-+    uint32_t v = (uint32_t)(uc->uc_mcontext.pstate & 0xf0000000ULL);
-+    env->ZF = (~v) & 0x40000000U;
-+    env->NF = v;
-+    env->CF = (v >> 29) & 1U;
-+    env->VF = (v << 3) & 0x80000000U;
-+
-+    t_fast_hits += uc->uc_mcontext.regs[24];
-+
-+    uintptr_t x20 = (uintptr_t)uc->uc_mcontext.regs[20];
-+    if (c->slot_pc && c->arena &&
-+        x20 > (uintptr_t)c->arena &&
-+        x20 <= (uintptr_t)(c->arena + c->arena_used)) {
-+        size_t slot_idx = ((x20 - (uintptr_t)c->arena) / sizeof(ss_gadget_ins)) - 1;
-+        if (c->slot_pc[slot_idx] != 0) {
-+            env->pc = c->slot_pc[slot_idx];
-+        }
-+    }
-+}
-+
-+void starshell_fast_invalidate_all(void)
-+{
-+    __atomic_add_fetch(&g_fast_epoch, 1, __ATOMIC_RELEASE);
-+}
-+
-+void starshell_fast_record_tci(CPUState *cpu, uint64_t pc)
-+{
-+    pthread_once(&g_env_once, ss_env_init);
-+    t_tci_hits++;
-+    if (t_tci_hits > 50000 && g_fast_stats) {
-+        uint32_t i = (uint32_t)((pc >> 2) & 15u);
-+        if (t_tci_top_pc[i] == pc || t_tci_top_cnt[i] == 0) {
-+            if (t_tci_top_cnt[i] == 0) {
-+                t_tci_top_pc[i] = pc;
-+                t_tci_top_insn[i] = guest_addr_valid_untagged(pc) ? *(const uint32_t *)g2h(cpu, pc) : 0;
-+            }
-+            t_tci_top_cnt[i]++;
-+        }
-+    }
-+}
-+
-+void starshell_fast_dump_stats(void)
-+{
-+    uint64_t f = __atomic_add_fetch(&g_total_fast_hits, t_fast_hits, __ATOMIC_RELAXED);
-+    uint64_t t = __atomic_add_fetch(&g_total_tci_hits, t_tci_hits, __ATOMIC_RELAXED);
-+    t_fast_hits = 0;
-+    t_tci_hits = 0;
-+    pthread_once(&g_env_once, ss_env_init);
-+    if (g_fast_stats) {
-+        uint64_t tot = f + t;
-+        double pct = tot ? (100.0 * (double)f / (double)tot) : 0.0;
-+        fprintf(stderr,
-+                "[starshell-fast] fast_tb_hits=%" PRIu64 " tci_tb_hits=%" PRIu64
-+                " total_tb_exec=%" PRIu64 " hit_rate=%.2f%%\n",
-+                f, t, tot, pct);
-+        fflush(stderr);
-+    }
-+}
-+
-+static inline uint32_t ss_hash_pc(uint64_t pc)
-+{
-+    uint64_t x = pc >> 2;
-+    x ^= x >> 17;
-+    x *= 0xed5ad4bbULL;
-+    return (uint32_t)(x & SS_CACHE_MASK);
-+}
-+
-+static void ss_cache_reset(ss_thread_cache *c)
-+{
-+    if (!c->arena) {
-+        void *p = mmap(NULL, SS_ARENA_TOTAL_BYTES,
-+                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-+        if (p == MAP_FAILED) {
-+            return;
-+        }
-+        c->arena = (ss_gadget_ins *)p;
-+        c->slot_pc = (uint64_t *)(c->arena + SS_ARENA_SLOTS);
-+        pthread_once(&g_cache_key_once, ss_cache_key_init);
-+        pthread_setspecific(g_cache_key, c);
-+    }
-+    memset(c->sets, 0, sizeof(c->sets));
-+    c->arena_used = 0;
-+    c->lru_clock = 0;
-+    c->arena_gen++;
-+    c->local_epoch = __atomic_load_n(&g_fast_epoch, __ATOMIC_ACQUIRE);
-+    c->initialized = true;
-+}
-+
-+static inline ss_fast_block *ss_cache_lookup(ss_thread_cache *c, uint64_t pc)
-+{
-+    uint32_t idx = ss_hash_pc(pc);
-+    ss_fast_block *way = c->sets[idx];
-+    if (way[0].state != SS_BLK_EMPTY && way[0].pc == pc) {
-+        way[0].lru = ++c->lru_clock;
-+        return &way[0];
-+    }
-+    if (way[1].state != SS_BLK_EMPTY && way[1].pc == pc) {
-+        way[1].lru = ++c->lru_clock;
-+        return &way[1];
-+    }
-+    return NULL;
-+}
-+
-+static ss_fast_block *ss_cache_alloc_entry(ss_thread_cache *c, uint64_t pc)
-+{
-+    uint32_t idx = ss_hash_pc(pc);
-+    ss_fast_block *way = c->sets[idx];
-+    if (way[0].state == SS_BLK_EMPTY) {
-+        return &way[0];
-+    }
-+    if (way[1].state == SS_BLK_EMPTY) {
-+        return &way[1];
-+    }
-+    return (way[0].lru <= way[1].lru) ? &way[0] : &way[1];
-+}
-+
-+/* Sign-extend n-bit value */
-+static inline int64_t ss_sext64(uint32_t val, int bits)
-+{
-+    int shift = 64 - bits;
-+    return ((int64_t)val << shift) >> shift;
-+}
-+
-+/* ARMv8 DecodeBitMasks (returns false on invalid encoding) */
-+static bool ss_decode_bitmasks(uint32_t N, uint32_t imms, uint32_t immr,
-+                               bool is64, uint64_t *out_wmask)
-+{
-+    uint32_t len_bits = (N << 6) | (~imms & 0x3f);
-+    int len = 31 - __builtin_clz(len_bits);
-+    if (len < 1 || (!is64 && len > 5) || len > 6) {
-+        return false;
-+    }
-+    uint32_t levels = (1u << len) - 1u;
-+    uint32_t s = imms & levels;
-+    uint32_t r = immr & levels;
-+    if (s == levels) {
-+        return false;
-+    }
-+    uint32_t esize = 1u << len;
-+    uint64_t welem = (s + 1u == 64u) ? ~0ULL : ((1ULL << (s + 1u)) - 1ULL);
-+    uint64_t w = welem;
-+    if (r != 0) {
-+        uint64_t mask = (esize == 64) ? ~0ULL : ((1ULL << esize) - 1ULL);
-+        w = ((welem >> r) | (welem << (esize - r))) & mask;
-+    }
-+    uint64_t res = 0;
-+    for (uint32_t off = 0; off < (is64 ? 64u : 32u); off += esize) {
-+        res |= (w << off);
-+    }
-+    *out_wmask = res;
-+    return true;
-+}
-+
-+static inline void emit(ss_gadget_ins *buf, uint32_t *pos, const void *fn, uint64_t arg)
-+{
-+    buf[*pos].fn = fn;
-+    buf[*pos].arg = arg;
-+    (*pos)++;
-+}
-+
-+static inline void emit_u64(ss_gadget_ins *buf, uint32_t *pos, uint64_t val)
-+{
-+    buf[*pos].fn = (const void *)(uintptr_t)val;
-+    buf[*pos].arg = val;
-+    (*pos)++;
-+}
-+
-+static inline ss_gadget_ins *ss_resolve_stream(ss_thread_cache *c, uint64_t pc)
-+{
-+    ss_fast_block *b = ss_cache_lookup(c, pc);
-+    return (b && b->state == SS_BLK_VALID) ? b->stream : NULL;
-+}
-+
-+static inline void emit_chain1(ss_thread_cache *c, ss_gadget_ins *buf,
-+                               uint32_t *pos, uint64_t target_pc)
-+{
-+    buf[*pos].fn = ss_resolve_stream(c, target_pc);
-+    buf[*pos].arg = target_pc;
-+    (*pos)++;
-+}
-+
-+/* Decode one instruction; returns 0=unsupported, 1=normal, 2=terminator */
-+static int ss_decode_one(ss_thread_cache *c, uint32_t insn, uint64_t pc,
-+                         ss_gadget_ins *buf, uint32_t *pos)
-+{
-+    /* NOP (keep BTI/PACIASP/AUTIASP/HLT/BRK/SVC on TCI) */
-+    if (insn == 0xd503201fU) {
-+        return 1;
-+    }
-+
-+    /* Unconditional Branch imm: B (000101) / BL (100101) */
-+    if ((insn & 0x7c000000U) == 0x14000000U) {
-+        int64_t off = ss_sext64(insn & 0x03ffffffU, 26) << 2;
-+        uint64_t target = pc + (uint64_t)off;
-+        if (insn & 0x80000000U) {
-+            emit(buf, pos, ss_g_bl_chain, 0);
-+            emit(buf, pos, NULL, pc + 4);
-+            emit_chain1(c, buf, pos, target);
-+        } else {
-+            emit(buf, pos, ss_g_b_chain, 0);
-+            emit_chain1(c, buf, pos, target);
-+        }
-+        return 2;
-+    }
-+
-+    /* B.cond: 01010100 imm19 0 cond */
-+    if ((insn & 0xff000010U) == 0x54000000U) {
-+        int64_t off = ss_sext64((insn >> 5) & 0x7ffffU, 19) << 2;
-+        uint8_t cond = (uint8_t)(insn & 0xfU);
-+        emit(buf, pos, ss_g_bcond_chain, ss_pack(0, 0, 0, cond, 0));
-+        emit_chain1(c, buf, pos, pc + (uint64_t)off);
-+        emit_chain1(c, buf, pos, pc + 4);
-+        return 2;
-+    }
-+
-+    /* CBZ / CBNZ: sf 011010 op imm19 Rt */
-+    if ((insn & 0x7e000000U) == 0x34000000U) {
-+        bool is64 = (insn >> 31) & 1;
-+        bool nz = (insn >> 24) & 1;
-+        int64_t off = ss_sext64((insn >> 5) & 0x7ffffU, 19) << 2;
-+        uint8_t rt = (uint8_t)(insn & 0x1fU);
-+        const void *fn = is64 ? (nz ? ss_g_cbnz64_chain : ss_g_cbz64_chain)
-+                              : (nz ? ss_g_cbnz32_chain : ss_g_cbz32_chain);
-+        emit(buf, pos, fn, ss_pack(rt, 0, 0, 0, 0));
-+        emit_chain1(c, buf, pos, pc + (uint64_t)off);
-+        emit_chain1(c, buf, pos, pc + 4);
-+        return 2;
-+    }
-+
-+    /* TBZ / TBNZ: b5 011011 op b40 imm14 Rt */
-+    if ((insn & 0x7e000000U) == 0x36000000U) {
-+        bool nz = (insn >> 24) & 1;
-+        uint8_t bit = (uint8_t)(((insn >> 31) << 5) | ((insn >> 19) & 0x1fU));
-+        int64_t off = ss_sext64((insn >> 5) & 0x3fffU, 14) << 2;
-+        uint8_t rt = (uint8_t)(insn & 0x1fU);
-+        emit(buf, pos, nz ? ss_g_tbnz_chain : ss_g_tbz_chain, ss_pack(rt, 0, 0, bit, 0));
-+        emit_chain1(c, buf, pos, pc + (uint64_t)off);
-+        emit_chain1(c, buf, pos, pc + 4);
-+        return 2;
-+    }
-+
-+    /* Unconditional branch register: BR / BLR / RET */
-+    if ((insn & 0xff9ffc1fU) == 0xd61f0000U || insn == 0xd65f03c0U ||
-+        (insn & 0xfffffc1fU) == 0xd65f0000U) {
-+        uint32_t opc = (insn >> 21) & 3;
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        if (opc == 0 || opc == 2) {
-+            emit(buf, pos, ss_g_br_exit, ss_pack(0, rn, 0, 0, 0));
-+            return 2;
-+        } else if (opc == 1) {
-+            emit(buf, pos, ss_g_blr_exit, ss_pack(0, rn, 0, 0, 0));
-+            emit(buf, pos, NULL, pc + 4);
-+            return 2;
-+        }
-+        /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
-+    if ((insn & 0x5f600000U) == 0x1e600000U) {
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        if ((insn & 0xfffffc00U) == 0x1e620000U) {
-+            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e630000U) {
-+            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e620000U) {
-+            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e630000U) {
-+            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
-+            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e604000U) {
-+            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e780000U) {
-+            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e790000U) {
-+            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e780000U) {
-+            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e790000U) {
-+            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
-+            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
-+            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
-+        }
-+    }
-+
-+    return 0;
-+    }
-+
-+    /* ADR / ADRP */
-+    if ((insn & 0x1f000000U) == 0x10000000U) {
-+        bool is_adrp = (insn >> 31) & 1;
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint32_t immhi = (insn >> 5) & 0x7ffffU;
-+        uint32_t immlo = (insn >> 29) & 3U;
-+        int64_t imm = ss_sext64((immhi << 2) | immlo, 21);
-+        uint64_t val = is_adrp ? ((pc & ~0xfffULL) + (uint64_t)(imm << 12))
-+                               : (pc + (uint64_t)imm);
-+        emit(buf, pos, ss_g_mov_imm64, ss_pack(rd, 0, 0, 0, 0));
-+        emit_u64(buf, pos, val);
-+        return 1;
-+    }
-+
-+    /* ADD / ADDS / SUB / SUBS (immediate): sf op S 10001 sh imm12 Rn Rd */
-+    if ((insn & 0x1f000000U) == 0x11000000U) {
-+        bool is64 = (insn >> 31) & 1;
-+        bool sub = (insn >> 30) & 1;
-+        bool setf = (insn >> 29) & 1;
-+        uint32_t sh = (insn >> 22) & 3U;
-+        if (sh > 1) return 0;
-+        uint32_t imm12 = ((insn >> 10) & 0xfffU) << (sh ? 12 : 0);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        const void *fn;
-+        if (setf && rd == 31) {
-+            fn = sub ? (is64 ? ss_g_cmp_imm64 : ss_g_cmp_imm32)
-+                     : (is64 ? ss_g_cmn_imm64 : ss_g_cmn_imm32);
-+        } else if (setf) {
-+            fn = sub ? (is64 ? ss_g_subs_imm64 : ss_g_subs_imm32)
-+                     : (is64 ? ss_g_adds_imm64 : ss_g_adds_imm32);
-+        } else {
-+            fn = sub ? (is64 ? ss_g_sub_imm64 : ss_g_sub_imm32)
-+                     : (is64 ? ss_g_add_imm64 : ss_g_add_imm32);
-+        }
-+        emit(buf, pos, fn, ss_pack(rd, rn, 0, 0, imm12));
-+        return 1;
-+    }
-+
-+    /* Move wide (MOVN / MOVZ / MOVK): sf opc 100101 hw imm16 Rd */
-+    if ((insn & 0x1f800000U) == 0x12800000U) {
-+        bool is64 = (insn >> 31) & 1;
-+        uint32_t opc = (insn >> 29) & 3U;
-+        uint32_t hw = (insn >> 21) & 3U;
-+        if (!is64 && hw > 1) return 0;
-+        uint32_t imm16 = (insn >> 5) & 0xffffU;
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint8_t shift = (uint8_t)(hw * 16u);
-+        const void *fn = NULL;
-+        if (opc == 0) fn = is64 ? ss_g_movn64 : ss_g_movn32;
-+        else if (opc == 2) fn = is64 ? ss_g_movz64 : ss_g_movz32;
-+        else if (opc == 3) fn = is64 ? ss_g_movk64 : ss_g_movk32;
-+        else return 0;
-+        emit(buf, pos, fn, ss_pack(rd, 0, 0, shift, imm16));
-+        return 1;
-+    }
-+
-+    /* Logical (immediate): sf opc 100100 N immr imms Rn Rd */
-+    if ((insn & 0x1f800000U) == 0x12000000U) {
-+        bool is64 = (insn >> 31) & 1;
-+        uint32_t opc = (insn >> 29) & 3U;
-+        uint32_t N = (insn >> 22) & 1U;
-+        uint32_t immr = (insn >> 16) & 0x3fU;
-+        uint32_t imms = (insn >> 10) & 0x3fU;
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint64_t mask = 0;
-+        if (!ss_decode_bitmasks(N, imms, immr, is64, &mask)) return 0;
-+        const void *fn = NULL;
-+        if (opc == 0) fn = is64 ? ss_g_and_imm64 : ss_g_and_imm32;
-+        else if (opc == 1) fn = is64 ? ss_g_orr_imm64 : ss_g_orr_imm32;
-+        else if (opc == 2) fn = is64 ? ss_g_eor_imm64 : ss_g_eor_imm32;
-+        else {
-+            fn = (rd == 31) ? (is64 ? ss_g_tst_imm64 : ss_g_tst_imm32)
-+                            : (is64 ? ss_g_ands_imm64 : ss_g_ands_imm32);
-+        }
-+        emit(buf, pos, fn, ss_pack(rd, rn, 0, 0, 0));
-+        emit_u64(buf, pos, mask);
-+        return 1;
-+    }
-+
-+    /* Bitfield: SBFM (opc=0), UBFM (opc=2) -> LSL/LSR/ASR/UBFX/SBFX */
-+    if ((insn & 0x1f800000U) == 0x13000000U) {
-+        bool is64 = (insn >> 31) & 1;
-+        uint32_t opc = (insn >> 29) & 3U;
-+        uint32_t N = (insn >> 22) & 1U;
-+        if (N != (uint32_t)is64) return 0;
-+        uint32_t immr = (insn >> 16) & 0x3fU;
-+        uint32_t imms = (insn >> 10) & 0x3fU;
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint32_t bits = is64 ? 64u : 32u;
-+        if (opc == 1) return 0; /* BFM */
-+        if (opc == 2) {
-+            if (imms == bits - 1) {
-+                emit(buf, pos, is64 ? ss_g_lsr_imm64 : ss_g_lsr_imm32,
-+                     ss_pack(rd, rn, 0, (uint8_t)immr, 0));
-+                return 1;
-+            }
-+            if (imms + 1 == immr) {
-+                uint8_t sh = (uint8_t)(bits - immr);
-+                emit(buf, pos, is64 ? ss_g_lsl_imm64 : ss_g_lsl_imm32,
-+                     ss_pack(rd, rn, 0, sh, 0));
-+                return 1;
-+            }
-+            if (imms >= immr) {
-+                uint32_t w = imms - immr + 1;
-+                emit(buf, pos, is64 ? ss_g_ubfx64 : ss_g_ubfx32,
-+                     ss_pack(rd, rn, 0, (uint8_t)immr, w));
-+                return 1;
-+            }
-+            /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
-+    if ((insn & 0x5f600000U) == 0x1e600000U) {
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        if ((insn & 0xfffffc00U) == 0x1e620000U) {
-+            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e630000U) {
-+            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e620000U) {
-+            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e630000U) {
-+            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
-+            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e604000U) {
-+            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e780000U) {
-+            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e790000U) {
-+            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e780000U) {
-+            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e790000U) {
-+            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
-+            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
-+            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
-+        }
-+    }
-+
-+    return 0;
-+        }
-+        /* opc == 0: SBFM */
-+        if (imms == bits - 1) {
-+            emit(buf, pos, is64 ? ss_g_asr_imm64 : ss_g_asr_imm32,
-+                 ss_pack(rd, rn, 0, (uint8_t)immr, 0));
-+            return 1;
-+        }
-+        if (imms >= immr) {
-+            uint32_t w = imms - immr + 1;
-+            emit(buf, pos, is64 ? ss_g_sbfx64 : ss_g_sbfx32,
-+                 ss_pack(rd, rn, 0, (uint8_t)immr, w));
-+            return 1;
-+        }
-+        /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
-+    if ((insn & 0x5f600000U) == 0x1e600000U) {
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        if ((insn & 0xfffffc00U) == 0x1e620000U) {
-+            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e630000U) {
-+            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e620000U) {
-+            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e630000U) {
-+            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
-+            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e604000U) {
-+            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e780000U) {
-+            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e790000U) {
-+            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e780000U) {
-+            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e790000U) {
-+            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
-+            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
-+            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
-+        }
-+    }
-+
-+    return 0;
-+    }
-+
-+    /* ADD / ADDS / SUB / SUBS (shifted register): sf op S 01011 shift 0 Rm imm6 Rn Rd */
-+    if ((insn & 0x1f200000U) == 0x0b000000U) {
-+        bool is64 = (insn >> 31) & 1;
-+        bool sub = (insn >> 30) & 1;
-+        bool setf = (insn >> 29) & 1;
-+        uint32_t shift = (insn >> 22) & 3U;
-+        if (shift == 3) return 0;
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        uint32_t imm6 = (insn >> 10) & 0x3fU;
-+        if (!is64 && imm6 >= 32) return 0;
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint8_t aux = (uint8_t)((shift << 6) | imm6);
-+        const void *fn;
-+        if (setf && rd == 31) {
-+            fn = sub ? (is64 ? ss_g_cmp_reg64 : ss_g_cmp_reg32)
-+                     : (is64 ? ss_g_cmn_reg64 : ss_g_cmn_reg32);
-+        } else if (setf) {
-+            fn = sub ? (is64 ? ss_g_subs_reg64 : ss_g_subs_reg32)
-+                     : (is64 ? ss_g_adds_reg64 : ss_g_adds_reg32);
-+        } else {
-+            fn = sub ? (is64 ? ss_g_sub_reg64 : ss_g_sub_reg32)
-+                     : (is64 ? ss_g_add_reg64 : ss_g_add_reg32);
-+        }
-+        emit(buf, pos, fn, ss_pack(rd, rn, rm, aux, 0));
-+        return 1;
-+    }
-+
-+    /* ADD / SUB (extended register, 64-bit, non-flag): 1 op 0 01011 00 1 Rm option imm3 Rn Rd */
-+    if ((insn & 0xbfe00000U) == 0x8b200000U) {
-+        bool sub = (insn >> 30) & 1;
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        uint32_t opt = (insn >> 13) & 7U;
-+        uint32_t imm3 = (insn >> 10) & 7U;
-+        if (imm3 > 4) return 0;
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        emit(buf, pos, sub ? ss_g_sub_ext64 : ss_g_add_ext64,
-+             ss_pack(rd, rn, rm, (uint8_t)((opt << 3) | imm3), 0));
-+        return 1;
-+    }
-+
-+    /* Logical (shifted register): sf opc 01010 shift N Rm imm6 Rn Rd */
-+    if ((insn & 0x1f000000U) == 0x0a000000U) {
-+        bool is64 = (insn >> 31) & 1;
-+        uint32_t opc = (insn >> 29) & 3U;
-+        uint32_t shift = (insn >> 22) & 3U;
-+        uint32_t N = (insn >> 21) & 1U;
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        uint32_t imm6 = (insn >> 10) & 0x3fU;
-+        if (!is64 && imm6 >= 32) return 0;
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint8_t aux = (uint8_t)((shift << 6) | imm6);
-+        const void *fn = NULL;
-+        if (opc == 1 && N == 0 && rn == 31 && aux == 0) {
-+            fn = is64 ? ss_g_mov_reg64 : ss_g_mov_reg32;
-+            emit(buf, pos, fn, ss_pack(rd, 0, rm, 0, 0));
-+            return 1;
-+        }
-+        if (N == 0) {
-+            if (opc == 0) fn = is64 ? ss_g_and_reg64 : ss_g_and_reg32;
-+            else if (opc == 1) fn = is64 ? ss_g_orr_reg64 : ss_g_orr_reg32;
-+            else if (opc == 2) fn = is64 ? ss_g_eor_reg64 : ss_g_eor_reg32;
-+            else fn = (rd == 31) ? (is64 ? ss_g_tst_reg64 : ss_g_tst_reg32)
-+                                 : (is64 ? ss_g_ands_reg64 : ss_g_ands_reg32);
-+        } else {
-+            if (opc == 0) fn = is64 ? ss_g_bic_reg64 : ss_g_bic_reg32;
-+            else return 0;
-+        }
-+        emit(buf, pos, fn, ss_pack(rd, rn, rm, aux, 0));
-+        return 1;
-+    }
-+
-+    /* Data-processing (2 source): UDIV/SDIV, LSLV/LSRV/ASRV */
-+    if ((insn & 0x5fe00000U) == 0x1ac00000U) {
-+        bool is64 = (insn >> 31) & 1;
-+        uint32_t op = (insn >> 10) & 0x3fU;
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        const void *fn = NULL;
-+        if (op == 2) fn = is64 ? ss_g_udiv64 : ss_g_udiv32;
-+        else if (op == 3) fn = is64 ? ss_g_sdiv64 : ss_g_sdiv32;
-+        else if (op == 8) fn = is64 ? ss_g_lsl_reg64 : ss_g_lsl_reg32;
-+        else if (op == 9) fn = is64 ? ss_g_lsr_reg64 : ss_g_lsr_reg32;
-+        else if (op == 10) fn = is64 ? ss_g_asr_reg64 : ss_g_asr_reg32;
-+        else return 0;
-+        emit(buf, pos, fn, ss_pack(rd, rn, rm, 0, 0));
-+        return 1;
-+    }
-+
-+    /* Data-processing (3 source): MADD / MSUB / UMADDL / SMADDL */
-+    if ((insn & 0x1f000000U) == 0x1b000000U) {
-+        bool is64 = (insn >> 31) & 1;
-+        uint32_t op31 = (insn >> 21) & 7U;
-+        bool o0 = (insn >> 15) & 1;
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        uint8_t ra = (uint8_t)((insn >> 10) & 0x1fU);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        const void *fn = NULL;
-+        if (op31 == 0) {
-+            fn = o0 ? (is64 ? ss_g_msub64 : ss_g_msub32)
-+                    : (is64 ? ss_g_madd64 : ss_g_madd32);
-+        } else if (is64 && op31 == 1 && !o0) {
-+            fn = ss_g_smaddl;
-+        } else if (is64 && op31 == 5 && !o0) {
-+            fn = ss_g_umaddl;
-+        } else {
-+            /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
-+    if ((insn & 0x5f600000U) == 0x1e600000U) {
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        if ((insn & 0xfffffc00U) == 0x1e620000U) {
-+            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e630000U) {
-+            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e620000U) {
-+            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e630000U) {
-+            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
-+            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e604000U) {
-+            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e780000U) {
-+            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e790000U) {
-+            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e780000U) {
-+            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e790000U) {
-+            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
-+            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
-+            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
-+        }
-+    }
-+
-+    return 0;
-+        }
-+        emit(buf, pos, fn, ss_pack_ra(rd, rn, rm, ra, 0));
-+        return 1;
-+    }
-+
-+    /* Conditional select: CSEL / CSINC / CSINV / CSNEG */
-+    if ((insn & 0x1fe00000U) == 0x1a800000U) {
-+        bool is64 = (insn >> 31) & 1;
-+        bool op = (insn >> 30) & 1;
-+        bool o2 = (insn >> 10) & 1;
-+        if (insn & 0x20000000U) return 0;
-+        uint8_t cond = (uint8_t)((insn >> 12) & 0xfU);
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        const void *fn;
-+        if (!op && !o2) fn = is64 ? ss_g_csel64 : ss_g_csel32;
-+        else if (!op && o2) fn = is64 ? ss_g_csinc64 : ss_g_csinc32;
-+        else if (op && !o2) fn = is64 ? ss_g_csinv64 : ss_g_csinv32;
-+        else fn = is64 ? ss_g_csneg64 : ss_g_csneg32;
-+        emit(buf, pos, fn, ss_pack(rd, rn, rm, cond, 0));
-+        return 1;
-+    }
-+
-+    /* Load/Store Pair (non-FP): opc 101 0 mode imm7 Rt2 Rn Rt */
-+    if ((insn & 0x3e000000U) == 0x28000000U && ((insn >> 26) & 1) == 0) {
-+        uint32_t opc = (insn >> 30) & 3U;
-+        if (opc == 3 || opc == 1) return 0; /* ignore LDPSW for now */
-+        bool is64 = (opc == 2);
-+        bool is_load = (insn >> 22) & 1;
-+        uint32_t mode = (insn >> 23) & 3U; /* 1=post, 2=off, 3=pre */
-+        if (mode == 0) return 0;
-+        int32_t imm7 = (int32_t)ss_sext64((insn >> 15) & 0x7fU, 7);
-+        int32_t off = imm7 << (is64 ? 3 : 2);
-+        uint8_t rt2 = (uint8_t)((insn >> 10) & 0x1fU);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rt = (uint8_t)(insn & 0x1fU);
-+        const void *fn = NULL;
-+        if (is_load) {
-+            if (mode == 2) fn = is64 ? ss_g_ldp64_off : ss_g_ldp32_off;
-+            else if (mode == 3) fn = is64 ? ss_g_ldp64_pre : ss_g_ldp32_pre;
-+            else fn = is64 ? ss_g_ldp64_post : ss_g_ldp32_post;
-+        } else {
-+            if (mode == 2) fn = is64 ? ss_g_stp64_off : ss_g_stp32_off;
-+            else if (mode == 3) fn = is64 ? ss_g_stp64_pre : ss_g_stp32_pre;
-+            else fn = is64 ? ss_g_stp64_post : ss_g_stp32_post;
-+        }
-+        emit(buf, pos, fn, ss_pack(rt, rn, rt2, 0, (uint32_t)off));
-+        return 1;
-+    }
-+
-+    /* Load/Store (unsigned immediate, V=0): size 111 0 01 opc imm12 Rn Rt */
-+    if ((insn & 0x3f000000U) == 0x39000000U) {
-+        uint32_t size = (insn >> 30) & 3U;
-+        uint32_t opc = (insn >> 22) & 3U;
-+        uint32_t off = ((insn >> 10) & 0xfffU) << size;
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rt = (uint8_t)(insn & 0x1fU);
-+        const void *fn = NULL;
-+        if (size == 3) {
-+            if (opc == 1) fn = ss_g_ldr64_imm;
-+            else if (opc == 0) fn = ss_g_str64_imm;
-+        } else if (size == 2) {
-+            if (opc == 1) fn = ss_g_ldr32_imm;
-+            else if (opc == 0) fn = ss_g_str32_imm;
-+            else if (opc == 2) fn = ss_g_ldrsw_imm;
-+        } else if (size == 1) {
-+            if (opc == 1) fn = ss_g_ldrh_imm;
-+            else if (opc == 0) fn = ss_g_strh_imm;
-+            else if (opc == 2) fn = ss_g_ldrsh64_imm;
-+        } else {
-+            if (opc == 1) fn = ss_g_ldrb_imm;
-+            else if (opc == 0) fn = ss_g_strb_imm;
-+            else if (opc == 2) fn = ss_g_ldrsb64_imm;
-+        }
-+        if (!fn) return 0;
-+        emit(buf, pos, fn, ss_pack(rt, rn, 0, 0, off));
-+        return 1;
-+    }
-+
-+    /* Load/Store (unscaled / pre / post immediate, V=0): size 111 0 00 opc 0 imm9 mode Rn Rt */
-+    if ((insn & 0x3f200000U) == 0x38000000U) {
-+        uint32_t size = (insn >> 30) & 3U;
-+        uint32_t opc = (insn >> 22) & 3U;
-+        uint32_t mode = (insn >> 10) & 3U; /* 0=unscaled, 1=post, 3=pre */
-+        if (mode == 2) return 0;
-+        int32_t off = (int32_t)ss_sext64((insn >> 12) & 0x1ffU, 9);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rt = (uint8_t)(insn & 0x1fU);
-+        const void *fn = NULL;
-+        if (mode == 0) {
-+            if (size == 3 && opc == 1) fn = ss_g_ldr64_imm;
-+            else if (size == 3 && opc == 0) fn = ss_g_str64_imm;
-+            else if (size == 2 && opc == 1) fn = ss_g_ldr32_imm;
-+            else if (size == 2 && opc == 0) fn = ss_g_str32_imm;
-+            else if (size == 2 && opc == 2) fn = ss_g_ldrsw_imm;
-+            else if (size == 1 && opc == 1) fn = ss_g_ldrh_imm;
-+            else if (size == 1 && opc == 0) fn = ss_g_strh_imm;
-+            else if (size == 0 && opc == 1) fn = ss_g_ldrb_imm;
-+            else if (size == 0 && opc == 0) fn = ss_g_strb_imm;
-+        } else if (size == 3 && opc <= 1) {
-+            fn = (opc == 1) ? ((mode == 3) ? ss_g_ldr64_pre : ss_g_ldr64_post)
-+                            : ((mode == 3) ? ss_g_str64_pre : ss_g_str64_post);
-+        } else if (size == 2 && opc <= 1) {
-+            fn = (opc == 1) ? ((mode == 3) ? ss_g_ldr32_pre : ss_g_ldr32_post)
-+                            : ((mode == 3) ? ss_g_str32_pre : ss_g_str32_post);
-+        }
-+        if (!fn) return 0;
-+        emit(buf, pos, fn, ss_pack(rt, rn, 0, 0, (uint32_t)off));
-+        return 1;
-+    }
-+
-+    /* Load/Store (register offset, V=0): size 111 0 00 opc 1 Rm opt S 10 Rn Rt */
-+    if ((insn & 0x3f200c00U) == 0x38200800U) {
-+        uint32_t size = (insn >> 30) & 3U;
-+        uint32_t opc = (insn >> 22) & 3U;
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        uint32_t opt = (insn >> 13) & 7U;
-+        bool S = (insn >> 12) & 1;
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rt = (uint8_t)(insn & 0x1fU);
-+        if (opc > 1 || (opt != 2 && opt != 3 && opt != 6)) return 0;
-+        uint8_t sh = S ? (uint8_t)size : 0;
-+        const void *fn = NULL;
-+        if (size == 3) fn = opc ? ss_g_ldr64_regoff : ss_g_str64_regoff;
-+        else if (size == 2) fn = opc ? ss_g_ldr32_regoff : ss_g_str32_regoff;
-+        else if (size == 0) fn = opc ? ss_g_ldrb_regoff : ss_g_strb_regoff;
-+        if (!fn) return 0;
-+        emit(buf, pos, fn, ss_pack(rt, rn, rm, (uint8_t)((opt << 3) | sh), 0));
-+        return 1;
-+    }
-+
-+    /* Scalar double-precision FP (UCVTF/SCVTF/FSQRT/FCVTZU/FCVTZS/FCMP/FMOV) */
-+    if ((insn & 0x5f600000U) == 0x1e600000U) {
-+        uint8_t rd = (uint8_t)(insn & 0x1fU);
-+        uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+        uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+        if ((insn & 0xfffffc00U) == 0x1e620000U) {
-+            emit(buf, pos, ss_g_scvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e630000U) {
-+            emit(buf, pos, ss_g_ucvtf_d_w, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e620000U) {
-+            emit(buf, pos, ss_g_scvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e630000U) {
-+            emit(buf, pos, ss_g_ucvtf_d_x, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e61c000U) {
-+            emit(buf, pos, ss_g_fsqrt_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e604000U) {
-+            emit(buf, pos, ss_g_fmov_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e780000U) {
-+            emit(buf, pos, ss_g_fcvtzs_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x1e790000U) {
-+            emit(buf, pos, ss_g_fcvtzu_w_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e780000U) {
-+            emit(buf, pos, ss_g_fcvtzs_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc00U) == 0x9e790000U) {
-+            emit(buf, pos, ss_g_fcvtzu_x_d, ss_pack(rd, rn, 0, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xffe0fc0fU) == 0x1e602000U) {
-+            emit(buf, pos, ss_g_fcmp_d, ss_pack(0, rn, rm, 0, 0)); return 1;
-+        }
-+        if ((insn & 0xfffffc0fU) == 0x1e602008U) {
-+            emit(buf, pos, ss_g_fcmp_d_zero, ss_pack(0, rn, 0, 0, 0)); return 1;
-+        }
-+    }
-+
-+    return 0;
-+}
-+
-+static ss_fast_block *ss_translate_block(CPUState *cpu, ss_thread_cache *c, uint64_t start_pc)
-+{
-+    if (c->arena_used + (SS_MAX_BLOCK_INSNS * 2 + 8) >= SS_ARENA_SLOTS) {
-+        ss_cache_reset(c);
-+        if (!c->arena) {
-+            return NULL;
-+        }
-+    }
-+
-+    ss_gadget_ins *stream = &c->arena[c->arena_used];
-+    uint32_t pos = 0;
-+    uint64_t cur_pc = start_pc;
-+    uint64_t page_base = start_pc & ~0xfffULL;
-+    uint32_t count = 0;
-+    bool terminated = false;
-+
-+    while (count < SS_MAX_BLOCK_INSNS && (cur_pc & ~0xfffULL) == page_base) {
-+        if (!guest_addr_valid_untagged(cur_pc) || !(page_get_flags(cur_pc) & PAGE_EXEC)) {
-+            break;
-+        }
-+        uint32_t insn = *(const uint32_t *)g2h(cpu, cur_pc);
-+
-+        /* Macro-op fusion 1: UDIV + MSUB -> ss_g_fused_umod{32,64} */
-+        if ((insn & 0x7fe0fc00U) == 0x1ac00800U &&
-+            ((cur_pc + 4) & ~0xfffULL) == page_base &&
-+            count + 1 < SS_MAX_BLOCK_INSNS) {
-+            uint32_t insn1 = *(const uint32_t *)g2h(cpu, cur_pc + 4);
-+            if ((insn1 & 0x7fe08000U) == 0x1b008000U &&
-+                (insn >> 31) == (insn1 >> 31)) {
-+                bool is64 = (insn >> 31) & 1;
-+                uint8_t rd_q = (uint8_t)(insn & 0x1fU);
-+                uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+                uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+                uint8_t rd_r = (uint8_t)(insn1 & 0x1fU);
-+                uint8_t ra2 = (uint8_t)((insn1 >> 10) & 0x1fU);
-+                uint8_t rn1 = (uint8_t)((insn1 >> 5) & 0x1fU);
-+                uint8_t rm1 = (uint8_t)((insn1 >> 16) & 0x1fU);
-+                if (rd_q != 31 && rn1 == rd_q && rm1 == rm && ra2 == rn) {
-+                    const void *fn;
-+                    if (rn != 31 && rm != 31 && rd_r != 31) {
-+                        fn = is64 ? ss_g_fused_umod64_nzr : ss_g_fused_umod32_nzr;
-+                    } else {
-+                        fn = is64 ? ss_g_fused_umod64 : ss_g_fused_umod32;
-+                    }
-+                    uint32_t s0 = pos;
-+                    emit(stream, &pos, fn, ss_pack_ra(rd_r, rn, rm, rd_q, 0));
-+                    for (uint32_t k = s0; k < pos; k++) {
-+                        c->slot_pc[c->arena_used + k] = cur_pc;
-+                    }
-+                    cur_pc += 8;
-+                    count += 2;
-+                    continue;
-+                }
-+            }
-+        }
-+
-+        /* Macro-op fusion 2: CMP (unshifted reg or imm) + B.cond */
-+        if (((cur_pc + 4) & ~0xfffULL) == page_base) {
-+            uint32_t insn1 = *(const uint32_t *)g2h(cpu, cur_pc + 4);
-+            if ((insn1 & 0xff000010U) == 0x54000000U) {
-+                uint8_t cond = (uint8_t)(insn1 & 0xfU);
-+                int64_t off = ss_sext64((insn1 >> 5) & 0x7ffffU, 19) << 2;
-+                uint64_t taken_pc = (cur_pc + 4) + (uint64_t)off;
-+                uint64_t fall_pc = cur_pc + 8;
-+
-+                /* CMP reg (SUBS XZR, Xn, Xm with shift=0, imm6=0) */
-+                if ((insn & 0x7fe0fc1fU) == 0x6b00001fU) {
-+                    bool is64 = (insn >> 31) & 1;
-+                    uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+                    uint8_t rm = (uint8_t)((insn >> 16) & 0x1fU);
-+                    const void *fn = is64 ? ss_g_fused_cmp64_bcond : ss_g_fused_cmp32_bcond;
-+                    if (rn != 31 && rm != 31) {
-+                        if (cond == 0) fn = is64 ? ss_g_fused_cmp64_beq : ss_g_fused_cmp32_beq;
-+                        else if (cond == 1) fn = is64 ? ss_g_fused_cmp64_bne : ss_g_fused_cmp32_bne;
-+                        else if (cond == 8) fn = is64 ? ss_g_fused_cmp64_bhi : ss_g_fused_cmp32_bhi;
-+                        else if (cond == 9) fn = is64 ? ss_g_fused_cmp64_bls : ss_g_fused_cmp32_bls;
-+                        else if (cond == 11) fn = is64 ? ss_g_fused_cmp64_blt : ss_g_fused_cmp32_blt;
-+                        else if (cond == 13) fn = is64 ? ss_g_fused_cmp64_ble : ss_g_fused_cmp32_ble;
-+                    }
-+                    uint32_t s0 = pos;
-+                    emit(stream, &pos, fn, ss_pack(0, rn, rm, cond, 0));
-+                    emit_chain1(c, stream, &pos, taken_pc);
-+                    emit_chain1(c, stream, &pos, fall_pc);
-+                    for (uint32_t k = s0; k < pos; k++) {
-+                        c->slot_pc[c->arena_used + k] = cur_pc + 4;
-+                    }
-+                    terminated = true;
-+                    break;
-+                }
-+                /* CMP imm (SUBS XZR, Xn, #imm12) */
-+                if ((insn & 0x7f00001fU) == 0x7100001fU && (((insn >> 22) & 3U) <= 1U)) {
-+                    bool is64 = (insn >> 31) & 1;
-+                    uint32_t sh = (insn >> 22) & 3U;
-+                    uint32_t imm12 = ((insn >> 10) & 0xfffU) << (sh ? 12 : 0);
-+                    uint8_t rn = (uint8_t)((insn >> 5) & 0x1fU);
-+                    uint32_t s0 = pos;
-+                    emit(stream, &pos,
-+                         is64 ? ss_g_fused_cmp64_imm_bcond : ss_g_fused_cmp32_imm_bcond,
-+                         ss_pack(0, rn, 0, cond, imm12));
-+                    emit_chain1(c, stream, &pos, taken_pc);
-+                    emit_chain1(c, stream, &pos, fall_pc);
-+                    for (uint32_t k = s0; k < pos; k++) {
-+                        c->slot_pc[c->arena_used + k] = cur_pc + 4;
-+                    }
-+                    terminated = true;
-+                    break;
-+                }
-+            }
-+        }
-+
-+        uint32_t s0 = pos;
-+        int rc = ss_decode_one(c, insn, cur_pc, stream, &pos);
-+        if (rc == 0) {
-+            break;
-+        }
-+        for (uint32_t k = s0; k < pos; k++) {
-+            c->slot_pc[c->arena_used + k] = cur_pc;
-+        }
-+        cur_pc += 4;
-+        count++;
-+        if (rc == 2) {
-+            terminated = true;
-+            break;
-+        }
-+    }
-+
-+    ss_fast_block *blk = ss_cache_alloc_entry(c, start_pc);
-+    blk->pc = start_pc;
-+    blk->lru = ++c->lru_clock;
-+
-+    if (count == 0) {
-+        blk->state = SS_BLK_FALLBACK;
-+        blk->stream = NULL;
-+        return blk;
-+    }
-+
-+    if (!terminated) {
-+        uint32_t s0 = pos;
-+        emit(stream, &pos, ss_g_b_chain, 0);
-+        emit_chain1(c, stream, &pos, cur_pc);
-+        for (uint32_t k = s0; k < pos; k++) {
-+            c->slot_pc[c->arena_used + k] = cur_pc;
-+        }
-+    }
-+
-+    c->arena_used += pos;
-+    blk->state = SS_BLK_VALID;
-+    blk->stream = stream;
-+    return blk;
-+}
-+
-+bool starshell_fast_try_exec(CPUState *cpu)
-+{
-+    CPUARMState *env = cpu_env(cpu);
-+    ss_thread_cache *c = &t_cache;
-+
-+    pthread_once(&g_env_once, ss_env_init);
-+    if (g_no_fast_path) {
-+        return false;
-+    }
-+    if (!c->initialized ||
-+        c->local_epoch != __atomic_load_n(&g_fast_epoch, __ATOMIC_ACQUIRE)) {
-+        ss_cache_reset(c);
-+        if (!c->initialized) {
-+            return false;
-+        }
-+    }
-+
-+    ss_gadget_ins *pending_patch = NULL;
-+    uint64_t pending_pc = 0;
-+    uint64_t pending_gen = 0;
-+    bool executed_any = false;
-+
-+    for (;;) {
-+        uint64_t pc = env->pc;
-+        ss_fast_block *blk = ss_cache_lookup(c, pc);
-+        if (!blk) {
-+            blk = ss_translate_block(cpu, c, pc);
-+            if (!blk) {
-+                return executed_any;
-+            }
-+        }
-+        if (pending_patch) {
-+            if (c->arena_gen == pending_gen &&
-+                blk->state == SS_BLK_VALID &&
-+                pending_pc == pc) {
-+                pending_patch->fn = blk->stream;
-+            }
-+            pending_patch = NULL;
-+        }
-+        if (blk->state != SS_BLK_VALID) {
-+            return executed_any;
-+        }
-+
-+        uint32_t nzcv_in = (env->NF & 0x80000000U)
-+                         | ((env->ZF == 0) ? 0x40000000U : 0U)
-+                         | ((env->CF & 1U) << 29)
-+                         | ((env->VF & 0x80000000U) >> 3);
-+
-+        ss_fast_exit_info exit_info = {0};
-+        exit_info.vfp_zregs = (uint64_t)(uintptr_t)env->vfp.zregs;
-+        c->in_fast_path = true;
-+        uint64_t next_pc = starshell_fast_enter(env->xregs, blk->stream, guest_base,
-+                                                (volatile uint32_t *)&cpu->exit_request,
-+                                                nzcv_in, &exit_info);
-+        c->in_fast_path = false;
-+        executed_any = true;
-+        t_fast_hits += exit_info.hits;
-+
-+        uint32_t v = exit_info.nzcv;
-+        env->ZF = (~v) & 0x40000000U;
-+        env->NF = v;
-+        env->CF = (v >> 29) & 1U;
-+        env->VF = (v << 3) & 0x80000000U;
-+        env->pc = next_pc;
-+
-+        if (exit_info.patch_slot && !qatomic_read(&cpu->exit_request)) {
-+            pending_patch = exit_info.patch_slot;
-+            pending_pc = next_pc;
-+            pending_gen = c->arena_gen;
-+            continue;
-+        }
-+        return true;
-+    }
-+}
---- a/linux-user/aarch64/starshell_fast_exec.S
+diff --git a/linux-user/aarch64/starshell_fast_exec.S b/linux-user/aarch64/starshell_fast_exec.S
+new file mode 100755
+index 0000000..94e1510
+--- /dev/null
 +++ b/linux-user/aarch64/starshell_fast_exec.S
-@@ -0,0 +1,2088 @@
+@@ -0,0 +1,2512 @@
 +/*
 + * StarShell AArch64->AArch64 direct-threaded assembly gadget engine.
 + *
@@ -3684,5 +3616,508 @@
 +DEF_FUSED_CMP32 ss_g_fused_cmp32_blt, b.lt
 +DEF_FUSED_CMP32 ss_g_fused_cmp32_ble, b.le
 +
++
++/* --------------------------------------------------------------------------
++ * High-value AArch64 gadgets (v0.6.0 hit-rate boost)
++ * -------------------------------------------------------------------------- */
++.global ss_g_mrs_tpidr_el0
++ss_g_mrs_tpidr_el0:
++    lsr  x1, x17, #32
++    ldr  x0, [x19, x1]
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_ubfiz32
++ss_g_ubfiz32:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    and  w0, w0, w1
++    ubfx x2, x17, #24, #8
++    lsl  w0, w0, w2
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_ubfiz64
++ss_g_ubfiz64:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    and  x0, x0, x1
++    ubfx x2, x17, #24, #8
++    lsl  x0, x0, x2
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.macro DEF_LOG32 name, op
++.global \name
++\name:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR32 w0, x0
++    LOAD_ZR32 w1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT32 w1, x2
++    \op  w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++.endm
++
++.macro DEF_LOG64 name, op
++.global \name
++\name:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    LOAD_ZR x0, x0
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    APPLY_SHIFT64 x1, x2
++    \op  x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++.endm
++
++DEF_LOG32 ss_g_bics_reg32, bics
++DEF_LOG64 ss_g_bics_reg64, bics
++
++.macro DEF_DP1_32 name, op
++.global \name
++\name:
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    \op  w0, w0
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++.endm
++
++.macro DEF_DP1_64 name, op
++.global \name
++\name:
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    \op  x0, x0
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++.endm
++
++DEF_DP1_32 ss_g_rev16_32, rev16
++DEF_DP1_64 ss_g_rev16_64, rev16
++DEF_DP1_32 ss_g_rev32_32, rev
++DEF_DP1_64 ss_g_rev32_64, rev32
++DEF_DP1_64 ss_g_rev64, rev
++DEF_DP1_32 ss_g_clz32, clz
++DEF_DP1_64 ss_g_clz64, clz
++
++/* Pre/Post-index loads/stores: writeback str x6 ALWAYS after ldr/str! */
++.macro DEF_LD_PRE name, ldop, reg, store_m
++.global \name
++\name:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    add  x3, x6, x21
++    \ldop \reg, [x3]
++    str  x6, [x19, x5]
++    UNPACK_RD x2
++    \store_m \reg, x2
++    NEXT
++.endm
++
++.macro DEF_LD_POST name, ldop, reg, store_m
++.global \name
++\name:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    add  x3, x3, x21
++    \ldop \reg, [x3]
++    str  x6, [x19, x5]
++    UNPACK_RD x2
++    \store_m \reg, x2
++    NEXT
++.endm
++
++.macro DEF_ST_PRE name, stop
++.global \name
++\name:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    add  x3, x6, x21
++    UNPACK_RD x2
++    LOAD_ZR32 w0, x2
++    \stop w0, [x3]
++    str  x6, [x19, x5]
++    NEXT
++.endm
++
++.macro DEF_ST_POST name, stop
++.global \name
++\name:
++    UNPACK_RN x5
++    ldr  x3, [x19, x5]
++    sbfx x4, x17, #32, #32
++    add  x6, x3, x4
++    add  x3, x3, x21
++    UNPACK_RD x2
++    LOAD_ZR32 w0, x2
++    \stop w0, [x3]
++    str  x6, [x19, x5]
++    NEXT
++.endm
++
++DEF_LD_PRE  ss_g_ldrb_pre,    ldrb,  w0, STORE_ZR32
++DEF_LD_POST ss_g_ldrb_post,   ldrb,  w0, STORE_ZR32
++DEF_ST_PRE  ss_g_strb_pre,    strb
++DEF_ST_POST ss_g_strb_post,   strb
++DEF_LD_PRE  ss_g_ldrh_pre,    ldrh,  w0, STORE_ZR32
++DEF_LD_POST ss_g_ldrh_post,   ldrh,  w0, STORE_ZR32
++DEF_ST_PRE  ss_g_strh_pre,    strh
++DEF_ST_POST ss_g_strh_post,   strh
++DEF_LD_PRE  ss_g_ldrsw_pre,   ldrsw, x0, STORE_ZR
++DEF_LD_POST ss_g_ldrsw_post,  ldrsw, x0, STORE_ZR
++
++/* Regoff loads/stores */
++.macro DEF_LD_REGOFF name, ldop, reg, store_m
++.global \name
++\name:
++    EA_REGOFF x3
++    \ldop \reg, [x3]
++    UNPACK_RD x2
++    \store_m \reg, x2
++    NEXT
++.endm
++
++DEF_LD_REGOFF ss_g_ldrsb64_regoff, ldrsb, x0, STORE_ZR
++DEF_LD_REGOFF ss_g_ldrh_regoff,    ldrh,  w0, STORE_ZR32
++DEF_LD_REGOFF ss_g_ldrsh64_regoff, ldrsh, x0, STORE_ZR
++DEF_LD_REGOFF ss_g_ldrsw_regoff,   ldrsw, x0, STORE_ZR
++
++.global ss_g_strh_regoff
++ss_g_strh_regoff:
++    EA_REGOFF x3
++    UNPACK_RD x2
++    LOAD_ZR32 w0, x2
++    strh w0, [x3]
++    NEXT
++
++/* LDAR / STLR */
++.macro DEF_LDAR name, ldop, reg, store_m
++.global \name
++\name:
++    UNPACK_RN x3
++    ldr  x3, [x19, x3]
++    add  x3, x3, x21
++    \ldop \reg, [x3]
++    UNPACK_RD x2
++    \store_m \reg, x2
++    NEXT
++.endm
++
++.macro DEF_STLR name, stop, reg, load_m
++.global \name
++\name:
++    UNPACK_RN x3
++    ldr  x3, [x19, x3]
++    add  x3, x3, x21
++    UNPACK_RD x2
++    \load_m \reg, x2
++    \stop \reg, [x3]
++    NEXT
++.endm
++
++DEF_LDAR ss_g_ldar32, ldar,  w0, STORE_ZR32
++DEF_LDAR ss_g_ldar64, ldar,  x0, STORE_ZR
++DEF_STLR ss_g_stlr32, stlr,  w0, LOAD_ZR32
++DEF_STLR ss_g_stlr64, stlr,  x0, LOAD_ZR
++
++/* BFXIL / BFI: slot+0 = wmask */
++.global ss_g_bfxil32
++ss_g_bfxil32:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    ubfx x3, x17, #24, #8
++    lsr  w0, w0, w3
++    and  w0, w0, w1
++    UNPACK_RD x4
++    LOAD_ZR32 w5, x4
++    bic  w5, w5, w1
++    orr  w0, w5, w0
++    STORE_ZR32 w0, x4
++    NEXT
++
++.global ss_g_bfxil64
++ss_g_bfxil64:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    ubfx x3, x17, #24, #8
++    lsr  x0, x0, x3
++    and  x0, x0, x1
++    UNPACK_RD x4
++    LOAD_ZR x5, x4
++    bic  x5, x5, x1
++    orr  x0, x5, x0
++    STORE_ZR x0, x4
++    NEXT
++
++.global ss_g_bfi32
++ss_g_bfi32:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    ubfx x3, x17, #24, #8
++    and  w0, w0, w1
++    lsl  w0, w0, w3
++    lsl  w1, w1, w3
++    UNPACK_RD x4
++    LOAD_ZR32 w5, x4
++    bic  w5, w5, w1
++    orr  w0, w5, w0
++    STORE_ZR32 w0, x4
++    NEXT
++
++.global ss_g_bfi64
++ss_g_bfi64:
++    ldr  x1, [x20], #16
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    ubfx x3, x17, #24, #8
++    and  x0, x0, x1
++    lsl  x0, x0, x3
++    lsl  x1, x1, x3
++    UNPACK_RD x4
++    LOAD_ZR x5, x4
++    bic  x5, x5, x1
++    orr  x0, x5, x0
++    STORE_ZR x0, x4
++    NEXT
++
++/* SBFIZ: aux = lsb, imm32 = width */
++.global ss_g_sbfiz32
++ss_g_sbfiz32:
++    UNPACK_RN x0
++    LOAD_ZR32 w0, x0
++    lsr  x2, x17, #32        /* width */
++    mov  w3, #32
++    sub  w3, w3, w2
++    lsl  w0, w0, w3
++    asr  w0, w0, w3
++    ubfx x2, x17, #24, #8    /* lsb */
++    lsl  w0, w0, w2
++    UNPACK_RD x4
++    STORE_ZR32 w0, x4
++    NEXT
++
++.global ss_g_sbfiz64
++ss_g_sbfiz64:
++    UNPACK_RN x0
++    LOAD_ZR x0, x0
++    lsr  x2, x17, #32        /* width */
++    mov  x3, #64
++    sub  x3, x3, x2
++    lsl  x0, x0, x3
++    asr  x0, x0, x3
++    ubfx x2, x17, #24, #8    /* lsb */
++    lsl  x0, x0, x2
++    UNPACK_RD x4
++    STORE_ZR x0, x4
++    NEXT
++
++/* ADDS/SUBS/CMP/CMN extended register */
++.global ss_g_adds_ext32
++ss_g_adds_ext32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    ldr  x0, [x19, x0]
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    EXTEND64 x1, x2
++    adds w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_adds_ext64
++ss_g_adds_ext64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    ldr  x0, [x19, x0]
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    EXTEND64 x1, x2
++    adds x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++.global ss_g_subs_ext32
++ss_g_subs_ext32:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    ldr  x0, [x19, x0]
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    EXTEND64 x1, x2
++    subs w0, w0, w1
++    UNPACK_RD x2
++    STORE_ZR32 w0, x2
++    NEXT
++
++.global ss_g_subs_ext64
++ss_g_subs_ext64:
++    UNPACK_RN x0
++    UNPACK_RM x1
++    ldr  x0, [x19, x0]
++    LOAD_ZR x1, x1
++    ubfx x2, x17, #24, #8
++    EXTEND64 x1, x2
++    subs x0, x0, x1
++    UNPACK_RD x2
++    STORE_ZR x0, x2
++    NEXT
++
++/* 128-bit Q-register LDR/STR/LDP/STP (offset/unscaled) */
++.global ss_g_ldr128_imm
++ss_g_ldr128_imm:
++    EA_IMM x3
++    ldr  q0, [x3]
++    UNPACK_RD x2
++    add  x2, x26, x2, lsl #5
++    str  q0, [x2]
++    NEXT
++
++.global ss_g_str128_imm
++ss_g_str128_imm:
++    EA_IMM x3
++    UNPACK_RD x2
++    add  x2, x26, x2, lsl #5
++    ldr  q0, [x2]
++    str  q0, [x3]
++    NEXT
++
++.global ss_g_ldp128_off
++ss_g_ldp128_off:
++    EA_IMM x3
++    ldp  q0, q1, [x3]
++    UNPACK_RD x2
++    UNPACK_RM x4
++    add  x2, x26, x2, lsl #5
++    add  x4, x26, x4, lsl #5
++    str  q0, [x2]
++    str  q1, [x4]
++    NEXT
++
++.global ss_g_stp128_off
++ss_g_stp128_off:
++    EA_IMM x3
++    UNPACK_RD x2
++    UNPACK_RM x4
++    add  x2, x26, x2, lsl #5
++    add  x4, x26, x4, lsl #5
++    ldr  q0, [x2]
++    ldr  q1, [x4]
++    stp  q0, q1, [x3]
++    NEXT
++
++DEF_LOG32 ss_g_orn_reg32, orn
++DEF_LOG64 ss_g_orn_reg64, orn
++DEF_LOG32 ss_g_eon_reg32, eon
++DEF_LOG64 ss_g_eon_reg64, eon
++DEF_LDAR ss_g_ldarb,  ldarb, w0, STORE_ZR32
++DEF_LDAR ss_g_ldarh,  ldarh, w0, STORE_ZR32
++DEF_STLR ss_g_stlrb,  stlrb, w0, LOAD_ZR32
++DEF_STLR ss_g_stlrh,  stlrh, w0, LOAD_ZR32
++
 +.global starshell_fast_code_end
 +starshell_fast_code_end:
+diff --git a/linux-user/exit.c b/linux-user/exit.c
+index 52e0b7e..b650429 100644
+--- a/linux-user/exit.c
++++ b/linux-user/exit.c
+@@ -36,6 +36,10 @@ void preexit_cleanup(CPUArchState *env, int code)
+         if (__llvm_profile_write_file) {
+                 __llvm_profile_write_file();
+         }
++#if defined(TARGET_AARCH64) && defined(CONFIG_TCG_INTERPRETER)
++        extern void starshell_fast_dump_stats(void);
++        starshell_fast_dump_stats();
++#endif
+         gdb_exit(code);
+         qemu_plugin_user_exit();
+         perf_exit();
+diff --git a/linux-user/signal.c b/linux-user/signal.c
+index 783d129..0d0d99f 100644
+--- a/linux-user/signal.c
++++ b/linux-user/signal.c
+@@ -40,6 +40,9 @@
+ 
+ #include "accel/tcg/getpc.h"
+ #include "tcg/tcg.h"
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++#include "aarch64/starshell_fast.h"
++#endif
+ 
+ /* target_siginfo_t must fit in gdbstub's siginfo save area. */
+ QEMU_BUILD_BUG_ON(sizeof(target_siginfo_t) > MAX_SIGINFO_LENGTH);
+@@ -1029,6 +1032,22 @@ static void host_sigsegv_handler(CPUState *cpu, siginfo_t *info,
+     MMUAccessType access_type = adjust_signal_pc(&pc, is_write);
+     bool maperr;
+ 
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++    uintptr_t fast_pc = host_signal_pc(uc);
++    bool in_fast = starshell_fast_is_active() &&
++                   fast_pc >= (uintptr_t)starshell_fast_code_start &&
++                   fast_pc < (uintptr_t)starshell_fast_code_end;
++    if (in_fast) {
++        starshell_fast_handle_fault(cpu, uc);
++        pc = 0;
++        if (is_write && is_valid && info->si_code == SEGV_ACCERR &&
++            handle_sigsegv_accerr_write(cpu, host_signal_mask(uc),
++                                        fast_pc, guest_addr)) {
++            sigprocmask(SIG_SETMASK, host_signal_mask(uc), NULL);
++            cpu_loop_exit_noexc(cpu);
++        }
++    } else
++#endif
+     /* If this was a write to a TB protected page, restart. */
+     if (is_write
+         && is_valid
+@@ -1043,6 +1062,9 @@ static void host_sigsegv_handler(CPUState *cpu, siginfo_t *info,
+      * mapping of the generated code buffer, then it is a host bug.
+      */
+     if (access_type != MMU_INST_FETCH
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++        && !in_fast
++#endif
+         && !in_code_gen_buffer((void *)(pc - tcg_splitwx_diff))) {
+         die_from_signal(info);
+     }
+@@ -1071,6 +1093,16 @@ static uintptr_t host_sigbus_handler(CPUState *cpu, siginfo_t *info,
+     bool is_write = host_signal_write(info, uc);
+     MMUAccessType access_type = adjust_signal_pc(&pc, is_write);
+ 
++#if defined(CONFIG_USER_ONLY) && defined(__aarch64__) && defined(CONFIG_TCG_INTERPRETER)
++    uintptr_t fast_pc = host_signal_pc(uc);
++    bool in_fast = starshell_fast_is_active() &&
++                   fast_pc >= (uintptr_t)starshell_fast_code_start &&
++                   fast_pc < (uintptr_t)starshell_fast_code_end;
++    if (in_fast) {
++        starshell_fast_handle_fault(cpu, uc);
++        pc = 0;
++    } else
++#endif
+     /*
+      * If the access was not on behalf of the guest, within the executable
+      * mapping of the generated code buffer, then it is a host bug.
