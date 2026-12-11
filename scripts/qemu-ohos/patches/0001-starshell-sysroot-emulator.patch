@@ -1,106 +1,44 @@
-diff --git a/meson.build b/meson.build
---- a/meson.build
-+++ b/meson.build
-@@ -1,6 +1,6 @@
- project('qemu', ['c'], meson_version: '>=1.5.0',
-         default_options: ['warning_level=1', 'c_std=gnu11', 'cpp_std=gnu++11', 'b_colorout=auto',
--                          'b_staticpic=false', 'stdsplit=false', 'optimization=2', 'b_pie=true'],
-+                          'b_staticpic=true', 'stdsplit=false', 'optimization=2', 'b_pie=true'],
-         version: files('VERSION'))
- 
- meson.add_devenv({ 'MESON_BUILD_ROOT' : meson.project_build_root() })
-@@ -4468,20 +4468,47 @@
-       'dependencies': []
-     }]
-   endif
-+  # StarShell: on OHOS the linux-user emulator is built as a dlopen()able
-+  # shared library with a single exported entry point instead of an
-+  # executable.  System emulation targets (and non-OHOS builds) keep the
-+  # normal executable.
-+  starshell_user_lib = target_type == 'user' and get_option('starshell_libqemu')
-+  if starshell_user_lib
-+    starshell_map = files('linux-user' / 'starshell.map')
-+    starshell_entry = files('linux-user' / 'starshell_entry.c')
-+    starshell_link_args = [
-+      '-Wl,--version-script=' + meson.current_source_dir() / 'linux-user' / 'starshell.map',
-+      '-Wl,-Bsymbolic',
-+      '-Wl,-soname,libqemu_' + target_name + '.so',
-+    ]
-+  endif
-+
-   foreach exe: execs
-     exe_name = exe['name']
-     if host_os == 'darwin'
-       exe_name += '-unsigned'
-     endif
- 
--    emulator = executable(exe_name, exe['sources'],
--               install: true,
--               c_args: c_args,
--               dependencies: arch_deps + exe['dependencies'],
--               objects: lib.extract_all_objects(recursive: true),
--               link_depends: [block_syms, qemu_syms],
--               link_args: link_args,
--               win_subsystem: exe['win_subsystem'])
-+    if starshell_user_lib
-+      emulator = shared_library('qemu_' + target_name,
-+                 exe['sources'] + starshell_entry,
-+                 install: false,
-+                 c_args: c_args,
-+                 dependencies: arch_deps + exe['dependencies'],
-+                 objects: lib.extract_all_objects(recursive: true),
-+                 link_depends: starshell_map,
-+                 link_args: link_args + starshell_link_args,
-+                 name_prefix: 'lib')
-+    else
-+      emulator = executable(exe_name, exe['sources'],
-+                 install: true,
-+                 c_args: c_args,
-+                 dependencies: arch_deps + exe['dependencies'],
-+                 objects: lib.extract_all_objects(recursive: true),
-+                 link_depends: [block_syms, qemu_syms],
-+                 link_args: link_args,
-+                 win_subsystem: exe['win_subsystem'])
-+    endif
- 
-     if host_os == 'darwin'
-       icon = 'pc-bios/qemu.rsrc'
-diff --git a/meson_options.txt b/meson_options.txt
---- a/meson_options.txt
-+++ b/meson_options.txt
-@@ -2,6 +2,9 @@
- # on the configure script command line.  If you add more, list them in
- # scripts/meson-buildoptions.py's SKIP_OPTIONS constant too.
- 
-+option('starshell_libqemu', type: 'boolean', value: false,
-+       description: 'build the StarShell user-mode emulator as a dlopen()able shared library')
-+
- option('qemu_suffix', type : 'string', value: 'qemu',
-        description: 'Suffix for QEMU data/modules/config directories (can be empty)')
- option('docdir', type : 'string', value : 'share/doc',
-diff --git a/scripts/meson-buildoptions.sh b/scripts/meson-buildoptions.sh
---- a/scripts/meson-buildoptions.sh
-+++ b/scripts/meson-buildoptions.sh
-@@ -47,6 +47,9 @@
-   printf "%s\n" '                           getrandom()'
-   printf "%s\n" '  --enable-safe-stack      SafeStack Stack Smash Protection (requires'
-   printf "%s\n" '                           clang/llvm and coroutine backend ucontext)'
-+  printf "%s\n" '  --enable-starshell-libqemu'
-+  printf "%s\n" '                           build the StarShell user-mode emulator as a'
-+  printf "%s\n" '                           dlopen()able shared library'
-   printf "%s\n" '  --enable-strict-rust-lints'
-   printf "%s\n" '                           Enable stricter set of Rust warnings'
-   printf "%s\n" '  --enable-strip           Strip targets on install'
-@@ -501,6 +504,8 @@
-     --disable-spice-protocol) printf "%s" -Dspice_protocol=disabled ;;
-     --enable-stack-protector) printf "%s" -Dstack_protector=enabled ;;
-     --disable-stack-protector) printf "%s" -Dstack_protector=disabled ;;
-+    --enable-starshell-libqemu) printf "%s" -Dstarshell_libqemu=true ;;
-+    --disable-starshell-libqemu) printf "%s" -Dstarshell_libqemu=false ;;
-     --enable-strict-rust-lints) printf "%s" -Dstrict_rust_lints=true ;;
-     --disable-strict-rust-lints) printf "%s" -Dstrict_rust_lints=false ;;
-     --enable-strip) printf "%s" -Dstrip=true ;;
+diff --git a/crypto/random-platform.c b/crypto/random-platform.c
+index f92f969..7701d19 100644
+--- a/crypto/random-platform.c
++++ b/crypto/random-platform.c
+@@ -45,10 +45,13 @@ int qcrypto_random_init(Error **errp)
+     }
+ #else
+ # ifdef CONFIG_GETRANDOM
+-    if (getrandom(NULL, 0, 0) == 0) {
+-        /* Use getrandom() */
+-        fd = -1;
+-        return 0;
++    {
++        uint8_t probe;
++        if (getrandom(&probe, sizeof(probe), 0) == sizeof(probe)) {
++            /* Use getrandom() */
++            fd = -1;
++            return 0;
++        }
+     }
+     /* Fall through to /dev/urandom case.  */
+ # endif
+@@ -104,6 +107,16 @@ int qcrypto_random_bytes(void *buf,
+         } else if (got == 0) {
+             error_setg(errp, "Unexpected EOF reading random bytes");
+             return -1;
++        } else if (errno == EBADF) {
++            fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
++            if (fd < 0 && errno == ENOENT) {
++                fd = open("/dev/random", O_RDONLY | O_CLOEXEC);
++            }
++            if (fd >= 0) {
++                continue;
++            }
++            error_setg_errno(errp, errno, "Unable to read random bytes");
++            return -1;
+         } else if (errno != EINTR) {
+             error_setg_errno(errp, errno, "Unable to read random bytes");
+             return -1;
 diff --git a/include/qemu/path.h b/include/qemu/path.h
+index baee0ca..5c6928d 100644
 --- a/include/qemu/path.h
 +++ b/include/qemu/path.h
 @@ -1,6 +1,11 @@
@@ -115,7 +53,7 @@ diff --git a/include/qemu/path.h b/include/qemu/path.h
  void init_paths(const char *prefix);
  char *relocate_path_at(int host_dirfd, const char *guest_path, char *out, bool follow_symlink);
  char *relocate_symlink_target(const char *target, char *out);
-@@ -9,4 +14,43 @@
+@@ -9,4 +14,43 @@ char *restore_symlink_target(const char* host_path, char* out);
  char* resolve_with_path_env(const char* path_env, int dirfd, const char* name, char* out);
  char* resolve_abs_with_cwd(const char* path, char* out);
  
@@ -159,7 +97,57 @@ diff --git a/include/qemu/path.h b/include/qemu/path.h
 +long starshell_filter_getdents64(int dirfd, void *buf, long len);
 +
  #endif
+diff --git a/linux-user/elfload.c b/linux-user/elfload.c
+index ebee497..c7b21b6 100644
+--- a/linux-user/elfload.c
++++ b/linux-user/elfload.c
+@@ -3381,14 +3381,28 @@ static void load_elf_image(const char *image_name, const ImageSource *src,
+             /*
+              * Make sure that the low address does not conflict with
+              * MMAP_MIN_ADDR or the QEMU application itself.
++             * StarShell: if guest_base==0 was requested, allow dynamic
++             * fallback for ET_EXEC instead of failing on in-use low VAs.
+              */
++            if (have_guest_base && guest_base == 0) {
++                have_guest_base = false;
++            }
+             probe_guest_base(image_name, loaddr, hiaddr);
+         } else {
+             /*
+              * The binary is dynamic, but we still need to
+              * select guest_base.  In this case we pass a size.
++             * StarShell: PIE (ET_DYN) defaults to guest_base==0 zero-copy
++             * when no explicit guest_base/reserved_va is configured.
+              */
+-            probe_guest_base(image_name, 0, hiaddr - loaddr);
++            if (!have_guest_base && reserved_va == 0) {
++                guest_base = 0;
++                if (!init_guest_commpage()) {
++                    probe_guest_base(image_name, 0, hiaddr - loaddr);
++                }
++            } else {
++                probe_guest_base(image_name, 0, hiaddr - loaddr);
++            }
+ 
+             /*
+              * Avoid collision with the loader by providing a different
+diff --git a/linux-user/exit.c b/linux-user/exit.c
+index 1ff8fe4..52e0b7e 100644
+--- a/linux-user/exit.c
++++ b/linux-user/exit.c
+@@ -32,6 +32,10 @@ void preexit_cleanup(CPUArchState *env, int code)
+ #ifdef CONFIG_GCOV
+         __gcov_dump();
+ #endif
++        __attribute__((weak)) extern int __llvm_profile_write_file(void);
++        if (__llvm_profile_write_file) {
++                __llvm_profile_write_file();
++        }
+         gdb_exit(code);
+         qemu_plugin_user_exit();
+         perf_exit();
 diff --git a/linux-user/main.c b/linux-user/main.c
+index 0e008e7..97d85ad 100644
 --- a/linux-user/main.c
 +++ b/linux-user/main.c
 @@ -31,6 +31,7 @@
@@ -170,7 +158,7 @@ diff --git a/linux-user/main.c b/linux-user/main.c
  #include "qemu/queue.h"
  #include "qemu/config-file.h"
  #include "qemu/cutils.h"
-@@ -420,6 +421,18 @@
+@@ -420,6 +421,18 @@ static void handle_arg_reserved_va(const char *arg)
  
  static const char *rtsig_map = CONFIG_QEMU_RTSIG_MAP;
  
@@ -189,7 +177,7 @@ diff --git a/linux-user/main.c b/linux-user/main.c
  static void handle_arg_rtsig_map(const char *arg)
  {
      rtsig_map = arg;
-@@ -776,6 +789,21 @@
+@@ -776,6 +789,21 @@ int main(int argc, char **argv, char **envp)
      /* Scan interp_prefix dir for replacement files. */
      init_paths(interp_prefix);
  
@@ -211,7 +199,7 @@ diff --git a/linux-user/main.c b/linux-user/main.c
      init_qemu_uname_release();
  
      /*
-@@ -1043,6 +1071,14 @@
+@@ -1043,6 +1071,14 @@ int main(int argc, char **argv, char **envp)
      syscall_init();
      signal_init(rtsig_map);
  
@@ -226,7 +214,7 @@ diff --git a/linux-user/main.c b/linux-user/main.c
      /* Now that we've loaded the binary, GUEST_BASE is fixed.  Delay
         generating the prologue until now so that the prologue can take
         the real value of GUEST_BASE into account.  */
-@@ -1058,7 +1094,16 @@
+@@ -1058,7 +1094,16 @@ int main(int argc, char **argv, char **envp)
      qemu_semihosting_guestfd_init();
  #endif
  
@@ -246,10 +234,292 @@ diff --git a/linux-user/main.c b/linux-user/main.c
 +        }
 +    }
  }
+diff --git a/linux-user/signal-common.h b/linux-user/signal-common.h
+index 196d240..14b56e3 100644
+--- a/linux-user/signal-common.h
++++ b/linux-user/signal-common.h
+@@ -57,6 +57,9 @@ void setup_rt_frame(int sig, struct target_sigaction *ka,
+ 
+ void process_pending_signals(CPUArchState *cpu_env);
+ void signal_init(const char *rtsig_map);
++
++/* StarShell: guest-signal reset after in-process execve (no host re-init). */
++void starshell_signal_reset_after_exec(void);
+ void queue_signal(CPUArchState *env, int sig, int si_type,
+                   target_siginfo_t *info);
+ void host_to_target_siginfo(target_siginfo_t *tinfo, const siginfo_t *info);
+diff --git a/linux-user/signal.c b/linux-user/signal.c
+index f9f7488..783d129 100644
+--- a/linux-user/signal.c
++++ b/linux-user/signal.c
+@@ -670,6 +670,40 @@ static void signal_table_init(const char *rtsig_map)
+     trace_signal_table_init(count);
+ }
+ 
++/* StarShell: reset guest signal state after an in-process execve() image
++ * replacement.  The host rt-signal mapping is process-global and already
++ * installed; re-running signal_table_init() there cannot allocate the
++ * reserved rt signals again, so only the guest-visible state is cleared. */
++void starshell_signal_reset_after_exec(void)
++{
++    TaskState *ts = get_task_state(thread_cpu);
++    struct sigaction dfl;
++    int i;
++
++    memset(&dfl, 0, sizeof(dfl));
++    dfl.sa_handler = SIG_DFL;
++    sigemptyset(&dfl.sa_mask);
++
++    memset(sigact_table, 0, sizeof(sigact_table));
++    for (i = 0; i < TARGET_NSIG; i++) {
++        int tsig = i + 1;
++        int hsig = target_to_host_signal(tsig);
++        sigact_table[i]._sa_handler = TARGET_SIG_DFL;
++        if (hsig > 0 && hsig < _NSIG && !core_dump_signal(tsig) &&
++            hsig != host_interrupt_signal) {
++            sigaction(hsig, &dfl, NULL);
++        }
++    }
++    memset(ts->sigtab, 0, sizeof(ts->sigtab));
++    memset(&ts->sync_signal, 0, sizeof(ts->sync_signal));
++    sigemptyset(&ts->signal_mask);
++    sigprocmask(SIG_SETMASK, &ts->signal_mask, NULL);
++    sigemptyset(&ts->sigsuspend_mask);
++    ts->in_sigsuspend = 0;
++    ts->signal_pending = 0;
++    memset(&ts->sigaltstack_used, 0, sizeof(ts->sigaltstack_used));
++}
++
+ void signal_init(const char *rtsig_map)
+ {
+     TaskState *ts = get_task_state(thread_cpu);
+diff --git a/linux-user/starshell.map b/linux-user/starshell.map
+new file mode 100644
+index 0000000..4b5ac67
+--- /dev/null
++++ b/linux-user/starshell.map
+@@ -0,0 +1,6 @@
++{
++  global:
++    starshell_qemu_aarch64_main;
++  local:
++    *;
++};
+\ No newline at end of file
+diff --git a/linux-user/starshell_entry.c b/linux-user/starshell_entry.c
+new file mode 100644
+index 0000000..38d29d0
+--- /dev/null
++++ b/linux-user/starshell_entry.c
+@@ -0,0 +1,126 @@
++/*
++ * StarShell entry point for the OHOS linux-user QEMU shared library.
++ *
++ * Instead of being launched as "qemu-aarch64 <guest> ...", the emulator is
++ * built as libqemu_aarch64.so and dlopen()ed by the StarShell native ELF
++ * loader inside the already-forked guest child.  This file provides the only
++ * exported symbol: it translates the caller's guest_path/argv/envp into the
++ * argv/environ qemu's main() expects and hands control over to it.
++ *
++ * guest_path is a guest-visible path (e.g. /usr/sbin/ldconfig); linux-user
++ * main() relocates it into the StarShell sysroot itself.
++ *
++ * qemu's main() does not return: when the guest calls exit()/exit_group()
++ * linux-user performs the host exit_group(), terminating the host process.
++ * The return value is therefore only used for early hard failures.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++
++#include "starshell_host.h"
++
++/*
++ * Host operations supplied by the caller.  Not static: the sysroot/execve
++ * patches in linux-user/syscall.c use them (see starshell_host.h).
++ */
++const starshell_qemu_host_ops *starshell_host_ops;
++
++/* qemu's real entry point, defined in linux-user/main.c.  Never returns. */
++extern int main(int argc, char **argv, char **envp);
++
++__attribute__((visibility("default")))
++int starshell_qemu_aarch64_main(const char *guest_path,
++                                char *const guest_argv[],
++                                char *const guest_envp[],
++                                const starshell_qemu_host_ops *ops)
++{
++    const char *sysroot;
++    const char *guest_argv0 = NULL;
++    char **qemu_argv;
++    char **p;
++    int guest_argc = 0;
++    int qemu_argc;
++    int have_argv0 = 0;
++    int ld_prefix_args = 0;
++    int i;
++
++    if (!guest_path) {
++        return -EINVAL;
++    }
++
++    starshell_host_ops = ops;
++
++    /*
++     * Reset SIGPIPE to SIG_DFL and unblock it: Rust/NAPI host runtimes set
++     * SIGPIPE=SIG_IGN, which would otherwise leak into emulated guests (e.g.
++     * tar -> gzip pipelines failing with EPIPE / Broken pipe).
++     */
++    {
++        struct sigaction dfl;
++        sigset_t unblk;
++        memset(&dfl, 0, sizeof(dfl));
++        dfl.sa_handler = SIG_DFL;
++        sigemptyset(&dfl.sa_mask);
++        sigaction(SIGPIPE, &dfl, NULL);
++        sigemptyset(&unblk);
++        sigaddset(&unblk, SIGPIPE);
++        sigprocmask(SIG_UNBLOCK, &unblk, NULL);
++    }
++
++    /*
++     * The caller's environment is the guest environment: linux-user's main()
++     * builds the target environment from the host environ variable.
++     */
++    environ = (char **)guest_envp;
++
++    if (guest_argv) {
++        while (guest_argv[guest_argc]) {
++            guest_argc++;
++        }
++    }
++    if (guest_argc > 0) {
++        guest_argv0 = guest_argv[0];
++        have_argv0 = 1;
++    }
++
++    /*
++     * Activate the StarShell sysroot path virtualization: qemu's -L option
++     * ends up in init_paths(), and the native loader passes the sysroot in
++     * the guest environment.
++     */
++    sysroot = getenv("STARSHELL_SYSROOT");
++    if (sysroot && sysroot[0] == '/' && sysroot[1] != '\0') {
++        ld_prefix_args = 2;
++    }
++
++    /*
++     * Build: qemu-aarch64 [-0 guest_argv[0]] [-L sysroot] <guest_path> ...
++     * -0 keeps the guest's own argv[0] (a host path would leak into the guest
++     * and break tools that dispatch on argv[0]).  The vector lives for the
++     * rest of the process lifetime; qemu's main() keeps pointers into it
++     * (setup_for_execve) until the guest exits.
++     */
++    qemu_argc = 1 + (have_argv0 ? 2 : 0) + ld_prefix_args + 1 +
++                (guest_argc > 1 ? guest_argc - 1 : 0);
++    p = qemu_argv = g_new0(char *, qemu_argc + 1);
++    *p++ = (char *)"qemu-aarch64";
++    if (have_argv0) {
++        *p++ = (char *)"-0";
++        *p++ = (char *)guest_argv0;
++    }
++    if (ld_prefix_args) {
++        *p++ = (char *)"-L";
++        *p++ = (char *)sysroot;
++    }
++    *p++ = (char *)guest_path;
++    for (i = 1; i < guest_argc; i++) {
++        *p++ = guest_argv[i];
++    }
++
++    return main(qemu_argc, qemu_argv, (char **)guest_envp);
++}
+\ No newline at end of file
+diff --git a/linux-user/starshell_host.h b/linux-user/starshell_host.h
+new file mode 100644
+index 0000000..75a4a7c
+--- /dev/null
++++ b/linux-user/starshell_host.h
+@@ -0,0 +1,70 @@
++/*
++ * StarShell QEMU user-mode host ABI.
++ *
++ * libqemu_aarch64.so is dlopen()ed inside the already-forked guest child by
++ * native/c-runtime/elfloader/elfloader.c.  The exported entry point below
++ * starts the aarch64 linux-user emulation for one pure-static guest ELF and
++ * hands control of dynamically linked execve() targets back to the native
++ * in-process ELF loader through the host-ops callback.
++ *
++ * Keep this layout in sync with native/c-runtime/elfloader/qemu_host.h.
++ */
++#ifndef LINUX_USER_STARSHELL_HOST_H
++#define LINUX_USER_STARSHELL_HOST_H
++
++#include <setjmp.h>
++#include <stdint.h>
++
++/* Kernel termios layout (linux/termios.h, NCCS == 19), matching the host
++ * termios that qemu's target_to_host_termios() produces. */
++struct starshell_tty_termios {
++    uint32_t c_iflag;
++    uint32_t c_oflag;
++    uint32_t c_cflag;
++    uint32_t c_lflag;
++    uint8_t c_line;
++    uint8_t c_cc[19];
++};
++
++struct starshell_tty_winsize {
++    uint16_t ws_row;
++    uint16_t ws_col;
++    uint16_t ws_xpixel;
++    uint16_t ws_ypixel;
++};
++
++typedef struct starshell_qemu_host_ops {
++    /* Load and run a dynamically linked guest ELF natively.  Returns a
++     * negative errno on failure; does not return on success. */
++    int (*exec_native)(const char *guest_path, char *const argv[],
++                       char *const envp[]);
++    /* Diagnostic logging into the StarShell session log. */
++    void (*log)(const char *msg);
++    /* Soft-PTY termios/window-size ioctl emulation (0 when handled). */
++    int (*tty_ioctl)(int fd, unsigned long request, void *arg);
++} starshell_qemu_host_ops;
++
++/* Exported entry point of libqemu_aarch64.so. */
++__attribute__((visibility("default")))
++int starshell_qemu_aarch64_main(const char *guest_path,
++                                char *const guest_argv[],
++                                char *const guest_envp[],
++                                const starshell_qemu_host_ops *ops);
++
++/* Set by the entry point before main() runs. */
++extern const starshell_qemu_host_ops *starshell_host_ops;
++
++/* Jump target used to restart cpu_loop() after an in-process execve() image
++ * replacement (pure-static -> pure-static). */
++extern sigjmp_buf starshell_exec_jmp;
++extern int starshell_exec_jmp_ready;
++
++/* Reinstall default guest signal semantics after in-process execve (main.c). */
++void starshell_reset_signals(void);
++
++/* Guest umask emulation (defined in linux-user/syscall.c). */
++void starshell_umask_init(unsigned int initial);
++unsigned int starshell_umask_get(void);
++void starshell_umask_set(unsigned int value);
++
++#endif
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+index 9a48478..32b0624 100644
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -136,7 +136,213 @@
+@@ -136,7 +136,313 @@
  
  #include "qemu.h"
  #include "user-internals.h"
@@ -291,6 +561,106 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +static mode_t starshell_create_mode(mode_t mode)
 +{
 +    return mode & ~((mode_t)starshell_umask_value);
++}
++
++#ifndef NETLINK_AUDIT
++#define NETLINK_AUDIT 9
++#endif
++
++/* 16-slot in-process emulated hardlink table (mirrors starshell_gate.c). */
++#define STARSHELL_MAX_FAKE_LINKS 16
++typedef struct {
++    dev_t dev;
++    ino_t ino;
++    char dst[PATH_MAX];
++} starshell_fake_link_t;
++
++static starshell_fake_link_t starshell_fake_links[STARSHELL_MAX_FAKE_LINKS];
++static unsigned starshell_fake_link_next;
++
++static void starshell_fake_link_record(const char *src_host, const char *dst_host)
++{
++    struct stat st;
++    starshell_fake_link_t *slot = NULL;
++
++    if (!src_host || !dst_host || lstat(src_host, &st) != 0) {
++        return;
++    }
++    for (unsigned i = 0; i < STARSHELL_MAX_FAKE_LINKS; i++) {
++        if (starshell_fake_links[i].dev == 0 && starshell_fake_links[i].ino == 0) {
++            slot = &starshell_fake_links[i];
++            break;
++        }
++    }
++    if (!slot) {
++        slot = &starshell_fake_links[starshell_fake_link_next];
++        starshell_fake_link_next = (starshell_fake_link_next + 1) % STARSHELL_MAX_FAKE_LINKS;
++    }
++    slot->dev = st.st_dev;
++    slot->ino = st.st_ino;
++    snprintf(slot->dst, sizeof(slot->dst), "%s", dst_host);
++}
++
++static bool starshell_host_exists(const char *host);
++static void starshell_fake_link_fix(struct stat *st)
++{
++    if (!starshell_active() || !st || st->st_nlink >= 2) {
++        return;
++    }
++    for (unsigned i = 0; i < STARSHELL_MAX_FAKE_LINKS; i++) {
++        if (starshell_fake_links[i].dev == 0 && starshell_fake_links[i].ino == 0) {
++            continue;
++        }
++        if (starshell_fake_links[i].dev != st->st_dev ||
++            starshell_fake_links[i].ino != st->st_ino) {
++            continue;
++        }
++        if (!starshell_host_exists(starshell_fake_links[i].dst)) {
++            starshell_fake_links[i].dev = 0;
++            starshell_fake_links[i].ino = 0;
++            continue;
++        }
++        st->st_nlink = 2;
++        return;
++    }
++}
++
++static void starshell_fake_link_fix_ino(uint32_t *nlink, uint64_t ino)
++{
++    if (!starshell_active() || !nlink || *nlink >= 2) {
++        return;
++    }
++    for (unsigned i = 0; i < STARSHELL_MAX_FAKE_LINKS; i++) {
++        if (starshell_fake_links[i].dev == 0 && starshell_fake_links[i].ino == 0) {
++            continue;
++        }
++        if ((uint64_t)starshell_fake_links[i].ino != ino) {
++            continue;
++        }
++        if (!starshell_host_exists(starshell_fake_links[i].dst)) {
++            starshell_fake_links[i].dev = 0;
++            starshell_fake_links[i].ino = 0;
++            continue;
++        }
++        *nlink = 2;
++        return;
++    }
++}
++
++static void starshell_fake_link_forget(const char *host_path)
++{
++    if (!host_path) {
++        return;
++    }
++    for (unsigned i = 0; i < STARSHELL_MAX_FAKE_LINKS; i++) {
++        if (starshell_fake_links[i].dev == 0 && starshell_fake_links[i].ino == 0) {
++            continue;
++        }
++        if (strcmp(starshell_fake_links[i].dst, host_path) == 0) {
++            starshell_fake_links[i].dev = 0;
++            starshell_fake_links[i].ino = 0;
++        }
++    }
 +}
 +
 +/*
@@ -463,7 +833,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #include "signal-common.h"
  #include "loader.h"
  #include "user-mmap.h"
-@@ -303,7 +362,12 @@
+@@ -303,7 +609,12 @@ static type name (type1 arg1,type2 arg2,type3 arg3,type4 arg4,type5 arg5,	\
  #endif
  
  #define __NR_sys_gettid __NR_gettid
@@ -477,7 +847,23 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  
  /* For the 64-bit guest on 32-bit host case we must emulate
   * getdents using getdents64, because otherwise the host
-@@ -5652,11 +5716,20 @@
+@@ -3218,6 +3529,15 @@ static abi_long do_socket(int domain, int type, int protocol)
+         return ret;
+     }
+ 
++    if (starshell_active() && domain == PF_NETLINK && protocol == NETLINK_AUDIT) {
++        int sv[2];
++        int sflags = SOCK_DGRAM | (type & (SOCK_NONBLOCK | SOCK_CLOEXEC));
++        if (socketpair(AF_UNIX, sflags, 0, sv) == 0) {
++            close(sv[1]);
++            return sv[0];
++        }
++    }
++
+     if (domain == PF_NETLINK && !(
+ #ifdef CONFIG_RTNETLINK
+          protocol == NETLINK_ROUTE ||
+@@ -5652,11 +5972,20 @@ IOCTLEntry ioctl_entries[] = {
      { 0, 0, },
  };
  
@@ -498,7 +884,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      const argtype *arg_type;
      abi_long ret;
      uint8_t buf_temp[MAX_STRUCT_SIZE];
-@@ -5919,6 +5992,174 @@
+@@ -5919,6 +6248,191 @@ static const StructEntry struct_termios_def = {
      .print = print_termios,
  };
  
@@ -523,14 +909,23 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +    struct target_termios tterm;
 +    struct target_winsize twin;
 +    void *guest;
++    uint32_t ucmd = (uint32_t)cmd;
 +    int rc;
 +
 +    if (!ops || !ops->tty_ioctl || fd < 0) {
 +        return false;
 +    }
 +
-+    switch (cmd) {
++    switch (ucmd) {
 +    case TARGET_TCGETS:
++    case 0x802c542aU: /* TARGET_TCGETS2 */ {
++        size_t sz = (ucmd == 0x802c542aU) ? 44 : sizeof(tterm);
++        struct {
++            struct target_termios base;
++            uint32_t c_ispeed;
++            uint32_t c_ospeed;
++        } tterm2;
++        _Static_assert(sizeof(tterm2) == 44, "target_termios2 ABI is 44 bytes");
 +        if (arg == 0) {
 +            *ret = -TARGET_EFAULT;
 +            return true;
@@ -540,25 +935,33 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +        if (rc != 0) {
 +            return starshell_soft_tty_rc(rc, ret);
 +        }
-+        memset(&tterm, 0, sizeof(tterm));
-+        tterm.c_iflag = tswap32(hterm.c_iflag);
-+        tterm.c_oflag = tswap32(hterm.c_oflag);
-+        tterm.c_cflag = tswap32(hterm.c_cflag);
-+        tterm.c_lflag = tswap32(hterm.c_lflag);
-+        tterm.c_line = hterm.c_line;
-+        memcpy(tterm.c_cc, hterm.c_cc, sizeof(tterm.c_cc));
-+        guest = lock_user(VERIFY_WRITE, arg, sizeof(tterm), 0);
++        memset(&tterm2, 0, sizeof(tterm2));
++        tterm2.base.c_iflag = tswap32(hterm.c_iflag);
++        tterm2.base.c_oflag = tswap32(hterm.c_oflag);
++        tterm2.base.c_cflag = tswap32(hterm.c_cflag);
++        tterm2.base.c_lflag = tswap32(hterm.c_lflag);
++        tterm2.base.c_line = hterm.c_line;
++        memcpy(tterm2.base.c_cc, hterm.c_cc, sizeof(tterm2.base.c_cc));
++        if (ucmd == 0x802c542aU) {
++            tterm2.c_ispeed = tswap32(38400);
++            tterm2.c_ospeed = tswap32(38400);
++        }
++        guest = lock_user(VERIFY_WRITE, arg, sz, 0);
 +        if (!guest) {
 +            *ret = -TARGET_EFAULT;
 +            return true;
 +        }
-+        memcpy(guest, &tterm, sizeof(tterm));
-+        unlock_user(guest, arg, sizeof(tterm));
++        memcpy(guest, &tterm2, sz);
++        unlock_user(guest, arg, sz);
 +        *ret = 0;
 +        return true;
++    }
 +    case TARGET_TCSETS:
 +    case TARGET_TCSETSW:
 +    case TARGET_TCSETSF:
++    case 0x402c542bU: /* TARGET_TCSETS2 */
++    case 0x402c542cU: /* TARGET_TCSETSW2 */
++    case 0x402c542dU: /* TARGET_TCSETSF2 */
 +        if (arg == 0) {
 +            *ret = -TARGET_EFAULT;
 +            return true;
@@ -673,7 +1076,55 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  /* If the host does not provide these bits, they may be safely discarded. */
  #ifndef MAP_SYNC
  #define MAP_SYNC 0
-@@ -7719,8 +7860,10 @@
+@@ -6750,8 +7264,39 @@ static int do_fork(CPUArchState *env, unsigned int flags, abi_ulong newsp,
+             return -QEMU_ERESTARTSYS;
+         }
+ 
++        int ss_saved_fd[2] = { -1, -1 };
++        int ss_saved_fl[2] = { 0, 0 };
++        if (starshell_active()) {
++            /*
++             * Host-app pthread_atfork() child handlers (e.g. libuv/ArkTS
++             * self-pipes originally opened on fd 3/4 in the parent app) may
++             * close(3)/pipe() during libc fork(), clobbering guest fds such
++             * as tar->gzip pipes. Keep a backup reference >= 128 across
++             * fork() and restore fd 3/4 in the child.
++             */
++            for (int i = 0; i < 2; i++) {
++                int fl = fcntl(3 + i, F_GETFD);
++                if (fl >= 0) {
++                    ss_saved_fl[i] = fl;
++                    ss_saved_fd[i] = fcntl(3 + i, F_DUPFD_CLOEXEC, 128);
++                }
++            }
++        }
+         fork_start();
+         ret = fork();
++        if (starshell_active()) {
++            for (int i = 0; i < 2; i++) {
++                if (ss_saved_fd[i] >= 0) {
++                    if (ret == 0) {
++                        dup3(ss_saved_fd[i], 3 + i,
++                             (ss_saved_fl[i] & FD_CLOEXEC) ? O_CLOEXEC : 0);
++                    }
++                    close(ss_saved_fd[i]);
++                } else if (ret == 0 && fcntl(3 + i, F_GETFD) >= 0) {
++                    close(3 + i);
++                }
++            }
++        }
+         if (ret == 0) {
+             /* Child Process.  */
+             cpu_clone_regs_child(env, newsp, flags);
+@@ -7705,6 +8250,7 @@ static inline abi_long host_to_target_stat64(CPUArchState *cpu_env,
+                                              abi_ulong target_addr,
+                                              struct stat *host_st)
+ {
++    starshell_fake_link_fix(host_st);
+ #if defined(TARGET_ARM) && defined(TARGET_ABI32)
+     if (cpu_env->eabi) {
+         struct target_eabi_stat64 *target_st;
+@@ -7719,8 +8265,10 @@ static inline abi_long host_to_target_stat64(CPUArchState *cpu_env,
  #endif
          __put_user(host_st->st_mode, &target_st->st_mode);
          __put_user(host_st->st_nlink, &target_st->st_nlink);
@@ -686,7 +1137,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          __put_user(host_st->st_rdev, &target_st->st_rdev);
          __put_user(host_st->st_size, &target_st->st_size);
          __put_user(host_st->st_blksize, &target_st->st_blksize);
-@@ -7753,8 +7896,10 @@
+@@ -7753,8 +8301,10 @@ static inline abi_long host_to_target_stat64(CPUArchState *cpu_env,
  #endif
          __put_user(host_st->st_mode, &target_st->st_mode);
          __put_user(host_st->st_nlink, &target_st->st_nlink);
@@ -699,7 +1150,15 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          __put_user(host_st->st_rdev, &target_st->st_rdev);
          /* XXX: better use of kernel struct */
          __put_user(host_st->st_size, &target_st->st_size);
-@@ -7790,8 +7935,10 @@
+@@ -7780,6 +8330,7 @@ static inline abi_long host_to_target_statx(struct target_statx *host_stx,
+                                             abi_ulong target_addr)
+ {
+     struct target_statx *target_stx;
++    starshell_fake_link_fix_ino(&host_stx->stx_nlink, host_stx->stx_ino);
+ 
+     if (!lock_user_struct(VERIFY_WRITE, target_stx, target_addr,  0)) {
+         return -TARGET_EFAULT;
+@@ -7790,8 +8341,10 @@ static inline abi_long host_to_target_statx(struct target_statx *host_stx,
      __put_user(host_stx->stx_blksize, &target_stx->stx_blksize);
      __put_user(host_stx->stx_attributes, &target_stx->stx_attributes);
      __put_user(host_stx->stx_nlink, &target_stx->stx_nlink);
@@ -712,7 +1171,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      __put_user(host_stx->stx_mode, &target_stx->stx_mode);
      __put_user(host_stx->stx_ino, &target_stx->stx_ino);
      __put_user(host_stx->stx_size, &target_stx->stx_size);
-@@ -8285,7 +8432,9 @@
+@@ -8285,7 +8838,9 @@ static int open_self_stat(CPUArchState *cpu_env, int fd)
      for (i = 0; i < 44; i++) {
          if (i == 0) {
              /* pid */
@@ -723,7 +1182,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          } else if (i == 1) {
              /* app name */
              gchar *bin = g_strrstr(ts->bprm->argv[0], "/");
-@@ -8296,7 +8445,9 @@
+@@ -8296,7 +8851,9 @@ static int open_self_stat(CPUArchState *cpu_env, int fd)
              g_string_assign(buf, "R "); /* we are running right now */
          } else if (i == 3) {
              /* ppid */
@@ -734,7 +1193,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          } else if (i == 4) {
              /* pgid */
              g_string_printf(buf, FMT_pid " ", getpgrp());
-@@ -8367,7 +8518,9 @@
+@@ -8367,7 +8924,9 @@ static int is_proc_myself(const char *filename, const char *entry)
              filename += strlen("self/");
          } else if (*filename >= '1' && *filename <= '9') {
              char myself[80];
@@ -745,7 +1204,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              if (!strncmp(filename, myself, strlen(myself))) {
                  filename += strlen(myself);
              } else {
-@@ -8569,7 +8722,29 @@
+@@ -8569,7 +9128,29 @@ int do_guest_openat(CPUArchState *cpu_env, int dirfd, const char *pathname,
      }
  
      char reloc[PATH_MAX];
@@ -776,7 +1235,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  
      if (safe) {
          return safe_openat(dirfd, reloc, flags, mode);
-@@ -8614,9 +8789,36 @@
+@@ -8614,9 +9195,36 @@ static int do_openat2(CPUArchState *cpu_env, abi_long dirfd,
      } else {
          char reloc[PATH_MAX];
          //  TODO: support how.resolve
@@ -816,7 +1275,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      }
  
      fd_trans_unregister(ret);
-@@ -8624,8 +8826,220 @@
+@@ -8624,8 +9232,224 @@ static int do_openat2(CPUArchState *cpu_env, abi_long dirfd,
      return ret;
  }
  
@@ -926,7 +1385,11 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +    }
 +    if (!starshell_active() ||
 +        !starshell_host_is_sidecar(reloc, target, sizeof(target))) {
-+        return get_errno(unlinkat(dirfd, reloc, flags));
++        abi_long uret = get_errno(unlinkat(dirfd, reloc, flags));
++        if (uret == 0) {
++            starshell_fake_link_forget(reloc);
++        }
++        return uret;
 +    }
 +    if (flags & AT_REMOVEDIR) {
 +        /* A virtual symlink is not a directory. */
@@ -1037,7 +1500,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      ssize_t ret;
  
      if (!pathname || !buf) {
-@@ -8649,6 +9063,10 @@
+@@ -8649,6 +9473,10 @@ ssize_t do_guest_readlink(const char *pathname, char *buf, size_t bufsiz)
          ret = MIN(strlen(user), bufsiz);
          /* We cannot NUL terminate the string. */
          memcpy(buf, user, ret);
@@ -1048,7 +1511,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      } else {
          char reloc[PATH_MAX];
          ret = get_errno(readlink(relocate_path_at(AT_FDCWD, pathname, reloc, false), buf, bufsiz));
-@@ -8667,6 +9085,243 @@
+@@ -8667,6 +9495,244 @@ ssize_t do_guest_readlink(const char *pathname, char *buf, size_t bufsiz)
      return ret;
  }
  
@@ -1211,6 +1674,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +    exec_path = g_strdup(host_path);
 +    target_set_brk(info->brk);
 +    starshell_signal_reset_after_exec();
++    tb_flush(thread_cpu);
 +    target_cpu_copy_regs(cpu_env(thread_cpu), &regs);
 +    siglongjmp(starshell_exec_jmp, 1);
 +    return 0;
@@ -1292,7 +1756,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  static int execve_elf(const char *program, const char **argv, const char* const *envp)
  {
      const char* qemu = get_qemu_abs_path();
-@@ -8763,8 +9412,22 @@
+@@ -8763,8 +9829,22 @@ static int do_execve_with_reloc(const char *p, const char **argp, const char* co
      }
  
      if (is_elf(buff)) {
@@ -1315,7 +1779,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          return execve_shebang(p, argp, envp);
      } else {
          errno = ENOEXEC;
-@@ -8857,15 +9520,19 @@
+@@ -8857,15 +9937,19 @@ static int do_execv(CPUArchState *cpu_env, int dirfd,
      if (is_proc_myself(p, "exe")) {
          exe = exec_path;
      }
@@ -1337,7 +1801,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      }
      ret = get_errno(ret);
  
-@@ -9089,6 +9756,9 @@
+@@ -9089,6 +10173,9 @@ static int do_getdents64(abi_long dirfd, abi_long arg2, abi_long count)
          return hlen;
      }
  
@@ -1347,7 +1811,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
      tdirp = lock_user(VERIFY_WRITE, arg2, count, 0);
      if (!tdirp) {
          return -TARGET_EFAULT;
-@@ -9431,5 +10101,11 @@
+@@ -9431,6 +10518,12 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      char reloc[PATH_MAX];
      char reloc2[PATH_MAX];
  
@@ -1359,7 +1823,9 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
 +
      switch(num) {
      case TARGET_NR_exit:
-@@ -9576,6 +10246,31 @@
+         /* In old applications this may be used to implement _exit(2).
+@@ -9575,7 +10668,32 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+         return get_errno(close(arg1));
  #if defined(__NR_close_range) && defined(TARGET_NR_close_range)
      case TARGET_NR_close_range:
 +#ifdef __OHOS__
@@ -1391,7 +1857,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          if (ret == 0 && !(arg3 & CLOSE_RANGE_CLOEXEC)) {
              abi_long fd, maxfd;
              maxfd = MIN(arg2, target_fd_max);
-@@ -9657,6 +10345,7 @@
+@@ -9657,6 +10775,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      case TARGET_NR_linkat:
          {
              void * p2 = NULL;
@@ -1399,7 +1865,33 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              if (!arg2 || !arg4)
                  return -TARGET_EFAULT;
              p  = lock_user_string(arg2);
-@@ -9747,7 +10436,7 @@
+@@ -9672,7 +10791,12 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+                 } else {
+                     ret = get_errno(linkat(arg1, reloc, arg3, reloc2, arg5));
+                 }
+-                if (ret < 0 && errno == EACCES) {
++                if (ret < 0 && (errno == EACCES || errno == EPERM)) {
++                    struct stat dst_st;
++                    if (lstat(reloc2, &dst_st) == 0) {
++                        errno = EEXIST;
++                        ret = get_errno(-1);
++                    } else {
+                     /*
+                      * OHOS's HmDFS rejects hard links with EACCES.  Work
+                      * around it by copying the contents of regular files;
+@@ -9733,9 +10857,11 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+                         errno = saved_errno;
+                         ret = get_errno(-1);
+                     } else {
++                        starshell_fake_link_record(reloc, reloc2);
+                         ret = 0;
+                         errno = 0;
+                     }
++                    }
+                 }
+             }
+             unlock_user(p, arg2, 0);
+@@ -9747,7 +10873,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      case TARGET_NR_unlink:
          if (!(p = lock_user_string(arg1)))
              return -TARGET_EFAULT;
@@ -1408,7 +1900,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg1, 0);
          return ret;
  #endif
-@@ -9755,7 +10444,7 @@
+@@ -9755,7 +10881,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      case TARGET_NR_unlinkat:
          if (!(p = lock_user_string(arg2)))
              return -TARGET_EFAULT;
@@ -1417,7 +1909,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg2, 0);
          return ret;
  #endif
-@@ -9822,7 +10511,7 @@
+@@ -9822,7 +10948,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
  #endif
  #ifdef TARGET_NR_getpid
      case TARGET_NR_getpid:
@@ -1426,7 +1918,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #endif
      case TARGET_NR_mount:
          {
-@@ -10053,7 +10742,7 @@
+@@ -10053,7 +11179,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          if (!(p = lock_user_string(arg2))) {
              return -TARGET_EFAULT;
          }
@@ -1435,7 +1927,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg2, 0);
          return ret;
  #endif
-@@ -10062,9 +10751,7 @@
+@@ -10062,9 +11188,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          if (!(p = lock_user_string(arg2))) {
              return -TARGET_EFAULT;
          }
@@ -1446,7 +1938,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg2, 0);
          return ret;
  #endif
-@@ -10090,7 +10777,7 @@
+@@ -10090,7 +11214,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
              if (!p || !p2)
                  ret = -TARGET_EFAULT;
              else
@@ -1455,7 +1947,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              unlock_user(p2, arg2, 0);
              unlock_user(p, arg1, 0);
          }
-@@ -10100,6 +10787,7 @@
+@@ -10100,6 +11224,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      case TARGET_NR_renameat:
          {
              void *p2;
@@ -1463,7 +1955,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              p  = lock_user_string(arg2);
              p2 = lock_user_string(arg4);
              if (!p || !p2) {
-@@ -10107,7 +10795,14 @@
+@@ -10107,7 +11232,14 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
              } else {
                  relocate_path_at(arg1, p, reloc, false);
                  relocate_path_at(arg3, p2, reloc2, false);
@@ -1479,7 +1971,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                      errno = EACCES;
                      ret = get_errno(-1);
                  } else {
-@@ -10161,10 +10856,7 @@
+@@ -10161,10 +11293,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
              if (!p || !p2) {
                  ret = -TARGET_EFAULT;
              } else {
@@ -1491,7 +1983,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              }
              unlock_user(p2, arg4, 0);
              unlock_user(p, arg2, 0);
-@@ -10175,20 +10867,16 @@
+@@ -10175,20 +11304,16 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      case TARGET_NR_mkdir:
          if (!(p = lock_user_string(arg1)))
              return -TARGET_EFAULT;
@@ -1514,7 +2006,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              unlock_user(p, arg2, 0);
              return ret;
          }
-@@ -10197,7 +10885,7 @@
+@@ -10197,7 +11322,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      case TARGET_NR_rmdir:
          if (!(p = lock_user_string(arg1)))
              return -TARGET_EFAULT;
@@ -1523,7 +2015,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg1, 0);
          return ret;
  #endif
-@@ -10266,6 +10954,11 @@
+@@ -10266,6 +11391,11 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      case TARGET_NR_setpgid:
          return get_errno(setpgid(arg1, arg2));
      case TARGET_NR_umask:
@@ -1535,7 +2027,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          return get_errno(umask(arg1));
      case TARGET_NR_chroot:
          if (!(p = lock_user_string(arg1)))
-@@ -10299,7 +10992,8 @@
+@@ -10299,7 +11429,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
  #endif
  #ifdef TARGET_NR_getppid /* not on alpha */
      case TARGET_NR_getppid:
@@ -1545,7 +2037,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #endif
  #ifdef TARGET_NR_getpgrp
      case TARGET_NR_getpgrp:
-@@ -10870,15 +11564,12 @@
+@@ -10870,15 +12001,12 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      case TARGET_NR_symlink:
          {
              void *p2;
@@ -1562,7 +2054,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              unlock_user(p2, arg2, 0);
              unlock_user(p, arg1, 0);
          }
-@@ -10888,15 +11579,12 @@
+@@ -10888,15 +12016,12 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      case TARGET_NR_symlinkat:
          {
              void *p2;
@@ -1579,7 +2071,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              unlock_user(p2, arg3, 0);
              unlock_user(p, arg1, 0);
          }
-@@ -10918,6 +11606,7 @@
+@@ -10918,6 +12043,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
      case TARGET_NR_readlinkat:
          {
              void *p2;
@@ -1587,7 +2079,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              p  = lock_user_string(arg2);
              p2 = lock_user(VERIFY_WRITE, arg3, arg4, 0);
              if (!p || !p2) {
-@@ -10935,6 +11624,10 @@
+@@ -10935,6 +12061,10 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                  ret = MIN(strlen(user), arg4);
                  /* We cannot NUL terminate the string. */
                  memcpy(p2, user, ret);
@@ -1598,7 +2090,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              } else {
                  ret = get_errno(readlinkat(arg1, relocate_path_at(arg1, p, reloc, false), p2, arg4));
                  if (ret > 0) {
-@@ -11076,6 +11769,11 @@
+@@ -11076,6 +12206,11 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          if (!(p = lock_user_string(arg2))) {
              return -TARGET_EFAULT;
          }
@@ -1610,7 +2102,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          ret = get_errno(safe_fchmodat2(arg1, relocate_path_at(arg1, p, reloc,
                                                               !(arg4 & AT_SYMLINK_NOFOLLOW)),
                                         arg3, arg4));
-@@ -11360,7 +12058,12 @@
+@@ -11360,7 +12495,12 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          if (!(p = lock_user_string(arg1))) {
              return -TARGET_EFAULT;
          }
@@ -1624,7 +2116,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg1, 0);
          goto do_stat;
  #endif
-@@ -12233,7 +12936,12 @@
+@@ -12233,7 +13373,12 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          if (!(p = lock_user_string(arg1))) {
              return -TARGET_EFAULT;
          }
@@ -1638,7 +2130,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          unlock_user(p, arg1, 0);
          if (!is_error(ret))
              ret = host_to_target_stat64(cpu_env, arg2, &st);
-@@ -12256,6 +12964,12 @@
+@@ -12256,6 +13401,12 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          if (!(p = lock_user_string(arg2))) {
              return -TARGET_EFAULT;
          }
@@ -1651,7 +2143,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          ret = get_errno(fstatat(arg1, relocate_path_at(arg1, p, reloc, !(arg4 & AT_SYMLINK_NOFOLLOW)), &st, arg4));
          unlock_user(p, arg2, 0);
          if (!is_error(ret))
-@@ -12273,6 +12987,24 @@
+@@ -12273,6 +13424,24 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
              if (p == NULL) {
                  return -TARGET_EFAULT;
              }
@@ -1676,7 +2168,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #if defined(__NR_statx)
              {
                  /*
-@@ -12291,7 +13023,7 @@
+@@ -12291,7 +13460,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                      }
                  }
  
@@ -1685,7 +2177,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                      unlock_user(p, arg2, 0);
                      return ret;
                  }
-@@ -12307,6 +13039,7 @@
+@@ -12307,6 +13476,7 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                      return -TARGET_EFAULT;
                  }
                  memset(target_stx, 0, sizeof(*target_stx));
@@ -1693,7 +2185,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                  __put_user(major(st.st_dev), &target_stx->stx_dev_major);
                  __put_user(minor(st.st_dev), &target_stx->stx_dev_minor);
                  __put_user(st.st_ino, &target_stx->stx_ino);
-@@ -12456,44 +13189,80 @@
+@@ -12339,7 +13509,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
  #ifdef TARGET_NR_getuid
      case TARGET_NR_getuid:
  #ifdef __OHOS__
@@ -1703,7 +2195,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #else
          return get_errno(high2lowuid(getuid()));
  #endif
- #endif
+@@ -12347,7 +13518,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
  #ifdef TARGET_NR_getgid
      case TARGET_NR_getgid:
  #ifdef __OHOS__
@@ -1713,7 +2205,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #else
          return get_errno(high2lowgid(getgid()));
  #endif
- #endif
+@@ -12355,7 +13527,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
  #ifdef TARGET_NR_geteuid
      case TARGET_NR_geteuid:
  #ifdef __OHOS__
@@ -1723,7 +2215,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #else
          return get_errno(high2lowuid(geteuid()));
  #endif
- #endif
+@@ -12363,19 +13536,52 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
  #ifdef TARGET_NR_getegid
      case TARGET_NR_getegid:
  #ifdef __OHOS__
@@ -1777,8 +2269,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          return 0;
  #else
          return get_errno(sys_setregid(low2highgid(arg1), low2highgid(arg2)));
- #endif
-@@ -12556,93 +13309,149 @@
+@@ -12475,6 +13681,17 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
  #ifdef TARGET_NR_setresuid
      case TARGET_NR_setresuid:
  #ifdef __OHOS__
@@ -1796,12 +2287,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          return 0;
  #else
          return get_errno(sys_setresuid(low2highuid(arg1),
-                                        low2highuid(arg2),
-                                        low2highuid(arg3)));
- #endif
- #endif
- #ifdef TARGET_NR_getresuid
-     case TARGET_NR_getresuid:
+@@ -12487,6 +13704,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          {
              uid_t ruid = 0, euid = 0, suid = 0;
  #ifdef __OHOS__
@@ -1810,16 +2296,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              ret = 0;
  #else
              ret = get_errno(getresuid(&ruid, &euid, &suid));
- #endif
-             if (!is_error(ret)) {
-                 if (put_user_id(high2lowuid(ruid), arg1)
-                     || put_user_id(high2lowuid(euid), arg2)
-                     || put_user_id(high2lowuid(suid), arg3))
-                     return -TARGET_EFAULT;
-             }
-         }
-         return ret;
- #endif
+@@ -12503,6 +13722,17 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
  #ifdef TARGET_NR_getresgid
      case TARGET_NR_setresgid:
  #ifdef __OHOS__
@@ -1837,12 +2314,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
          return 0;
  #else
          return get_errno(sys_setresgid(low2highgid(arg1),
-                                        low2highgid(arg2),
-                                        low2highgid(arg3)));
- #endif
- #endif
- #ifdef TARGET_NR_getresgid
-     case TARGET_NR_getresgid:
+@@ -12515,6 +13745,8 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          {
              gid_t rgid = 0, egid = 0, sgid = 0;
  #ifdef __OHOS__
@@ -1851,24 +2323,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
              ret = 0;
  #else
              ret = get_errno(getresgid(&rgid, &egid, &sgid));
- #endif
-             if (!is_error(ret)) {
-                 if (put_user_id(high2lowgid(rgid), arg1)
-                     || put_user_id(high2lowgid(egid), arg2)
-                     || put_user_id(high2lowgid(sgid), arg3))
-                     return -TARGET_EFAULT;
-             }
-         }
-         return ret;
- #endif
- #ifdef TARGET_NR_chown
-     case TARGET_NR_chown:
-         if (!(p = lock_user_string(arg1)))
-             return -TARGET_EFAULT;
-         ret = get_errno(chown(relocate_path_at(AT_FDCWD, p, reloc, true),
-                               low2highuid(arg2), low2highgid(arg3)));
-         unlock_user(p, arg1, 0);
-         return ret;
+@@ -12539,29 +13771,59 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
  #endif
      case TARGET_NR_setuid:
  #ifdef __OHOS__
@@ -1934,7 +2389,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
  #else
          return get_errno(setfsgid(arg1));
  #endif
-@@ -13434,7 +14167,17 @@
+@@ -13434,7 +14696,17 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                  if (!(p = lock_user_string(arg2))) {
                      return -TARGET_EFAULT;
                  }
@@ -1953,7 +2408,7 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                  unlock_user(p, arg2, 0);
              }
          }
-@@ -13463,7 +14206,17 @@
+@@ -13463,7 +14735,17 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
                  if (!p) {
                      return -TARGET_EFAULT;
                  }
@@ -1972,283 +2427,113 @@ diff --git a/linux-user/syscall.c b/linux-user/syscall.c
                  unlock_user(p, arg2, 0);
              }
          }
-diff --git a/linux-user/signal.c b/linux-user/signal.c
---- a/linux-user/signal.c
-+++ b/linux-user/signal.c
-@@ -670,6 +670,40 @@
-     trace_signal_table_init(count);
- }
+diff --git a/meson.build b/meson.build
+index 8d6e3f2..91b115c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1,6 +1,6 @@
+ project('qemu', ['c'], meson_version: '>=1.5.0',
+         default_options: ['warning_level=1', 'c_std=gnu11', 'cpp_std=gnu++11', 'b_colorout=auto',
+-                          'b_staticpic=false', 'stdsplit=false', 'optimization=2', 'b_pie=true'],
++                          'b_staticpic=true', 'stdsplit=false', 'optimization=2', 'b_pie=true'],
+         version: files('VERSION'))
  
-+/* StarShell: reset guest signal state after an in-process execve() image
-+ * replacement.  The host rt-signal mapping is process-global and already
-+ * installed; re-running signal_table_init() there cannot allocate the
-+ * reserved rt signals again, so only the guest-visible state is cleared. */
-+void starshell_signal_reset_after_exec(void)
-+{
-+    TaskState *ts = get_task_state(thread_cpu);
-+    struct sigaction dfl;
-+    int i;
+ meson.add_devenv({ 'MESON_BUILD_ROOT' : meson.project_build_root() })
+@@ -4468,20 +4468,47 @@ foreach target : target_dirs
+       'dependencies': []
+     }]
+   endif
++  # StarShell: on OHOS the linux-user emulator is built as a dlopen()able
++  # shared library with a single exported entry point instead of an
++  # executable.  System emulation targets (and non-OHOS builds) keep the
++  # normal executable.
++  starshell_user_lib = target_type == 'user' and get_option('starshell_libqemu')
++  if starshell_user_lib
++    starshell_map = files('linux-user' / 'starshell.map')
++    starshell_entry = files('linux-user' / 'starshell_entry.c')
++    starshell_link_args = [
++      '-Wl,--version-script=' + meson.current_source_dir() / 'linux-user' / 'starshell.map',
++      '-Wl,-Bsymbolic',
++      '-Wl,-soname,libqemu_' + target_name + '.so',
++    ]
++  endif
 +
-+    memset(&dfl, 0, sizeof(dfl));
-+    dfl.sa_handler = SIG_DFL;
-+    sigemptyset(&dfl.sa_mask);
-+
-+    memset(sigact_table, 0, sizeof(sigact_table));
-+    for (i = 0; i < TARGET_NSIG; i++) {
-+        int tsig = i + 1;
-+        int hsig = target_to_host_signal(tsig);
-+        sigact_table[i]._sa_handler = TARGET_SIG_DFL;
-+        if (hsig > 0 && hsig < _NSIG && !core_dump_signal(tsig) &&
-+            hsig != host_interrupt_signal) {
-+            sigaction(hsig, &dfl, NULL);
-+        }
-+    }
-+    memset(ts->sigtab, 0, sizeof(ts->sigtab));
-+    memset(&ts->sync_signal, 0, sizeof(ts->sync_signal));
-+    sigemptyset(&ts->signal_mask);
-+    sigprocmask(SIG_SETMASK, &ts->signal_mask, NULL);
-+    sigemptyset(&ts->sigsuspend_mask);
-+    ts->in_sigsuspend = 0;
-+    ts->signal_pending = 0;
-+    memset(&ts->sigaltstack_used, 0, sizeof(ts->sigaltstack_used));
-+}
-+
- void signal_init(const char *rtsig_map)
- {
-     TaskState *ts = get_task_state(thread_cpu);
-diff --git a/linux-user/signal-common.h b/linux-user/signal-common.h
---- a/linux-user/signal-common.h
-+++ b/linux-user/signal-common.h
-@@ -57,6 +57,9 @@
+   foreach exe: execs
+     exe_name = exe['name']
+     if host_os == 'darwin'
+       exe_name += '-unsigned'
+     endif
  
- void process_pending_signals(CPUArchState *cpu_env);
- void signal_init(const char *rtsig_map);
+-    emulator = executable(exe_name, exe['sources'],
+-               install: true,
+-               c_args: c_args,
+-               dependencies: arch_deps + exe['dependencies'],
+-               objects: lib.extract_all_objects(recursive: true),
+-               link_depends: [block_syms, qemu_syms],
+-               link_args: link_args,
+-               win_subsystem: exe['win_subsystem'])
++    if starshell_user_lib
++      emulator = shared_library('qemu_' + target_name,
++                 exe['sources'] + starshell_entry,
++                 install: false,
++                 c_args: c_args,
++                 dependencies: arch_deps + exe['dependencies'],
++                 objects: lib.extract_all_objects(recursive: true),
++                 link_depends: starshell_map,
++                 link_args: link_args + starshell_link_args,
++                 name_prefix: 'lib')
++    else
++      emulator = executable(exe_name, exe['sources'],
++                 install: true,
++                 c_args: c_args,
++                 dependencies: arch_deps + exe['dependencies'],
++                 objects: lib.extract_all_objects(recursive: true),
++                 link_depends: [block_syms, qemu_syms],
++                 link_args: link_args,
++                 win_subsystem: exe['win_subsystem'])
++    endif
+ 
+     if host_os == 'darwin'
+       icon = 'pc-bios/qemu.rsrc'
+diff --git a/meson_options.txt b/meson_options.txt
+index fff1521..0421cc6 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -2,6 +2,9 @@
+ # on the configure script command line.  If you add more, list them in
+ # scripts/meson-buildoptions.py's SKIP_OPTIONS constant too.
+ 
++option('starshell_libqemu', type: 'boolean', value: false,
++       description: 'build the StarShell user-mode emulator as a dlopen()able shared library')
 +
-+/* StarShell: guest-signal reset after in-process execve (no host re-init). */
-+void starshell_signal_reset_after_exec(void);
- void queue_signal(CPUArchState *env, int sig, int si_type,
-                   target_siginfo_t *info);
- void host_to_target_siginfo(target_siginfo_t *tinfo, const siginfo_t *info);
-diff --git a/linux-user/starshell_host.h b/linux-user/starshell_host.h
-new file mode 100644
---- /dev/null
-+++ b/linux-user/starshell_host.h
-@@ -0,0 +1,70 @@
-+/*
-+ * StarShell QEMU user-mode host ABI.
-+ *
-+ * libqemu_aarch64.so is dlopen()ed inside the already-forked guest child by
-+ * native/c-runtime/elfloader/elfloader.c.  The exported entry point below
-+ * starts the aarch64 linux-user emulation for one pure-static guest ELF and
-+ * hands control of dynamically linked execve() targets back to the native
-+ * in-process ELF loader through the host-ops callback.
-+ *
-+ * Keep this layout in sync with native/c-runtime/elfloader/qemu_host.h.
-+ */
-+#ifndef LINUX_USER_STARSHELL_HOST_H
-+#define LINUX_USER_STARSHELL_HOST_H
-+
-+#include <setjmp.h>
-+#include <stdint.h>
-+
-+/* Kernel termios layout (linux/termios.h, NCCS == 19), matching the host
-+ * termios that qemu's target_to_host_termios() produces. */
-+struct starshell_tty_termios {
-+    uint32_t c_iflag;
-+    uint32_t c_oflag;
-+    uint32_t c_cflag;
-+    uint32_t c_lflag;
-+    uint8_t c_line;
-+    uint8_t c_cc[19];
-+};
-+
-+struct starshell_tty_winsize {
-+    uint16_t ws_row;
-+    uint16_t ws_col;
-+    uint16_t ws_xpixel;
-+    uint16_t ws_ypixel;
-+};
-+
-+typedef struct starshell_qemu_host_ops {
-+    /* Load and run a dynamically linked guest ELF natively.  Returns a
-+     * negative errno on failure; does not return on success. */
-+    int (*exec_native)(const char *guest_path, char *const argv[],
-+                       char *const envp[]);
-+    /* Diagnostic logging into the StarShell session log. */
-+    void (*log)(const char *msg);
-+    /* Soft-PTY termios/window-size ioctl emulation (0 when handled). */
-+    int (*tty_ioctl)(int fd, unsigned long request, void *arg);
-+} starshell_qemu_host_ops;
-+
-+/* Exported entry point of libqemu_aarch64.so. */
-+__attribute__((visibility("default")))
-+int starshell_qemu_aarch64_main(const char *guest_path,
-+                                char *const guest_argv[],
-+                                char *const guest_envp[],
-+                                const starshell_qemu_host_ops *ops);
-+
-+/* Set by the entry point before main() runs. */
-+extern const starshell_qemu_host_ops *starshell_host_ops;
-+
-+/* Jump target used to restart cpu_loop() after an in-process execve() image
-+ * replacement (pure-static -> pure-static). */
-+extern sigjmp_buf starshell_exec_jmp;
-+extern int starshell_exec_jmp_ready;
-+
-+/* Reinstall default guest signal semantics after in-process execve (main.c). */
-+void starshell_reset_signals(void);
-+
-+/* Guest umask emulation (defined in linux-user/syscall.c). */
-+void starshell_umask_init(unsigned int initial);
-+unsigned int starshell_umask_get(void);
-+void starshell_umask_set(unsigned int value);
-+
-+#endif
-diff --git a/linux-user/starshell_entry.c b/linux-user/starshell_entry.c
-new file mode 100644
---- /dev/null
-+++ b/linux-user/starshell_entry.c
-@@ -0,0 +1,125 @@
-+/*
-+ * StarShell entry point for the OHOS linux-user QEMU shared library.
-+ *
-+ * Instead of being launched as "qemu-aarch64 <guest> ...", the emulator is
-+ * built as libqemu_aarch64.so and dlopen()ed by the StarShell native ELF
-+ * loader inside the already-forked guest child.  This file provides the only
-+ * exported symbol: it translates the caller's guest_path/argv/envp into the
-+ * argv/environ qemu's main() expects and hands control over to it.
-+ *
-+ * guest_path is a guest-visible path (e.g. /usr/sbin/ldconfig); linux-user
-+ * main() relocates it into the StarShell sysroot itself.
-+ *
-+ * qemu's main() does not return: when the guest calls exit()/exit_group()
-+ * linux-user performs the host exit_group(), terminating the host process.
-+ * The return value is therefore only used for early hard failures.
-+ *
-+ * This program is free software; you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation; either version 2 of the License, or
-+ * (at your option) any later version.
-+ */
-+
-+#include "qemu/osdep.h"
-+
-+#include "starshell_host.h"
-+
-+/*
-+ * Host operations supplied by the caller.  Not static: the sysroot/execve
-+ * patches in linux-user/syscall.c use them (see starshell_host.h).
-+ */
-+const starshell_qemu_host_ops *starshell_host_ops;
-+
-+/* qemu's real entry point, defined in linux-user/main.c.  Never returns. */
-+extern int main(int argc, char **argv, char **envp);
-+
-+__attribute__((visibility("default")))
-+int starshell_qemu_aarch64_main(const char *guest_path,
-+                                char *const guest_argv[],
-+                                char *const guest_envp[],
-+                                const starshell_qemu_host_ops *ops)
-+{
-+    const char *sysroot;
-+    const char *guest_argv0 = NULL;
-+    char **qemu_argv;
-+    char **p;
-+    int guest_argc = 0;
-+    int qemu_argc;
-+    int have_argv0 = 0;
-+    int ld_prefix_args = 0;
-+    int i;
-+
-+    if (!guest_path) {
-+        return -EINVAL;
-+    }
-+
-+    starshell_host_ops = ops;
-+
-+    /*
-+     * Reset SIGPIPE to SIG_DFL and unblock it: Rust/NAPI host runtimes set
-+     * SIGPIPE=SIG_IGN, which would otherwise leak into emulated guests (e.g.
-+     * tar -> gzip pipelines failing with EPIPE / Broken pipe).
-+     */
-+    {
-+        struct sigaction dfl;
-+        sigset_t unblk;
-+        memset(&dfl, 0, sizeof(dfl));
-+        dfl.sa_handler = SIG_DFL;
-+        sigemptyset(&dfl.sa_mask);
-+        sigaction(SIGPIPE, &dfl, NULL);
-+        sigemptyset(&unblk);
-+        sigaddset(&unblk, SIGPIPE);
-+        sigprocmask(SIG_UNBLOCK, &unblk, NULL);
-+    }
-+
-+    /*
-+     * The caller's environment is the guest environment: linux-user's main()
-+     * builds the target environment from the host environ variable.
-+     */
-+    environ = (char **)guest_envp;
-+
-+    if (guest_argv) {
-+        while (guest_argv[guest_argc]) {
-+            guest_argc++;
-+        }
-+    }
-+    if (guest_argc > 0) {
-+        guest_argv0 = guest_argv[0];
-+        have_argv0 = 1;
-+    }
-+
-+    /*
-+     * Activate the StarShell sysroot path virtualization: qemu's -L option
-+     * ends up in init_paths(), and the native loader passes the sysroot in
-+     * the guest environment.
-+     */
-+    sysroot = getenv("STARSHELL_SYSROOT");
-+    if (sysroot && sysroot[0] == '/' && sysroot[1] != '\0') {
-+        ld_prefix_args = 2;
-+    }
-+
-+    /*
-+     * Build: qemu-aarch64 [-0 guest_argv[0]] [-L sysroot] <guest_path> ...
-+     * -0 keeps the guest's own argv[0] (a host path would leak into the guest
-+     * and break tools that dispatch on argv[0]).  The vector lives for the
-+     * rest of the process lifetime; qemu's main() keeps pointers into it
-+     * (setup_for_execve) until the guest exits.
-+     */
-+    qemu_argc = 1 + (have_argv0 ? 2 : 0) + ld_prefix_args + 1 +
-+                (guest_argc > 1 ? guest_argc - 1 : 0);
-+    p = qemu_argv = g_new0(char *, qemu_argc + 1);
-+    *p++ = (char *)"qemu-aarch64";
-+    if (have_argv0) {
-+        *p++ = (char *)"-0";
-+        *p++ = (char *)guest_argv0;
-+    }
-+    if (ld_prefix_args) {
-+        *p++ = (char *)"-L";
-+        *p++ = (char *)sysroot;
-+    }
-+    *p++ = (char *)guest_path;
-+    for (i = 1; i < guest_argc; i++) {
-+        *p++ = guest_argv[i];
-+    }
-+
-+    return main(qemu_argc, qemu_argv, (char **)guest_envp);
-+}
-\ No newline at end of file
-diff --git a/linux-user/starshell.map b/linux-user/starshell.map
-new file mode 100644
---- /dev/null
-+++ b/linux-user/starshell.map
-@@ -0,0 +1,6 @@
-+{
-+  global:
-+    starshell_qemu_aarch64_main;
-+  local:
-+    *;
-+};
-\ No newline at end of file
+ option('qemu_suffix', type : 'string', value: 'qemu',
+        description: 'Suffix for QEMU data/modules/config directories (can be empty)')
+ option('docdir', type : 'string', value : 'share/doc',
+diff --git a/scripts/meson-buildoptions.sh b/scripts/meson-buildoptions.sh
+index 0ebe6bc..fface38 100644
+--- a/scripts/meson-buildoptions.sh
++++ b/scripts/meson-buildoptions.sh
+@@ -47,6 +47,9 @@ meson_options_help() {
+   printf "%s\n" '                           getrandom()'
+   printf "%s\n" '  --enable-safe-stack      SafeStack Stack Smash Protection (requires'
+   printf "%s\n" '                           clang/llvm and coroutine backend ucontext)'
++  printf "%s\n" '  --enable-starshell-libqemu'
++  printf "%s\n" '                           build the StarShell user-mode emulator as a'
++  printf "%s\n" '                           dlopen()able shared library'
+   printf "%s\n" '  --enable-strict-rust-lints'
+   printf "%s\n" '                           Enable stricter set of Rust warnings'
+   printf "%s\n" '  --enable-strip           Strip targets on install'
+@@ -501,6 +504,8 @@ _meson_option_parse() {
+     --disable-spice-protocol) printf "%s" -Dspice_protocol=disabled ;;
+     --enable-stack-protector) printf "%s" -Dstack_protector=enabled ;;
+     --disable-stack-protector) printf "%s" -Dstack_protector=disabled ;;
++    --enable-starshell-libqemu) printf "%s" -Dstarshell_libqemu=true ;;
++    --disable-starshell-libqemu) printf "%s" -Dstarshell_libqemu=false ;;
+     --enable-strict-rust-lints) printf "%s" -Dstrict_rust_lints=true ;;
+     --disable-strict-rust-lints) printf "%s" -Dstrict_rust_lints=false ;;
+     --enable-strip) printf "%s" -Dstrip=true ;;
 diff --git a/util/path.c b/util/path.c
+index 442e0d1..85f190a 100644
 --- a/util/path.c
 +++ b/util/path.c
 @@ -1,32 +1,64 @@
@@ -2283,9 +2568,7 @@ diff --git a/util/path.c b/util/path.c
  #include "qemu/thread.h"
  
 -#define SYMLOOP_MAX 40
-+#define ST_SYMLOOP_MAX 40
-+#define ST_DIRENT64_HDR 19
- 
+-
 -static const char* base;
 -static GHashTable* hash;
 -static QemuMutex lock;
@@ -2297,6 +2580,9 @@ diff --git a/util/path.c b/util/path.c
 - * callers can fail gracefully instead of overflowing a PATH_MAX buffer.
 - */
 -static bool bounded_copy(char *dst, size_t dst_size, const char *src)
++#define ST_SYMLOOP_MAX 40
++#define ST_DIRENT64_HDR 19
++
 +struct st_dirent64 {
 +    uint64_t d_ino;
 +    int64_t d_off;
@@ -2335,7 +2621,7 @@ diff --git a/util/path.c b/util/path.c
          errno = ENAMETOOLONG;
          return false;
      }
-@@ -34,600 +66,947 @@
+@@ -34,600 +66,947 @@ static bool bounded_copy(char *dst, size_t dst_size, const char *src)
      return true;
  }
  
@@ -2584,28 +2870,16 @@ diff --git a/util/path.c b/util/path.c
  {
 -    if (host_dirfd == AT_FDCWD || guest_path[0] == '/') {
 -        return do_relocate_path(guest_path, out) != NULL;
--    }
 +    uint64_t h = 1469598103934665603ULL;
 +    const unsigned char *p = (const unsigned char *)host;
- 
--    char self_fd[PATH_MAX];
--    snprintf(self_fd, sizeof(self_fd), "/proc/self/fd/%d", host_dirfd);
--    char host_path[PATH_MAX] = {0};
--    ssize_t len = readlink(self_fd, host_path, sizeof(host_path) - 1);
--    if (len <= 0) {
--        return false;
++
 +    while (p && *p) {
 +        h ^= *p++;
 +        h *= 1099511628211ULL;
      }
--    host_path[len] = '\0';
 +    return h ? h : 1;
 +}
- 
--    char host_full_path[PATH_MAX];
--    if (!bounded_copy(host_full_path, sizeof(host_full_path), host_path) ||
--        !bounded_append(host_full_path, sizeof(host_full_path), "/") ||
--        !bounded_append(host_full_path, sizeof(host_full_path), guest_path)) {
++
 +/* Relocate a guest-absolute path onto the sysroot, applying the merged-/usr
 + * fold when the staged image does not carry a top-level link of its own. */
 +static bool st_fold_applies(size_t idx)
@@ -2614,10 +2888,21 @@ diff --git a/util/path.c b/util/path.c
 +    char target[PATH_MAX];
 +    const char *from = st_merged[idx].from;
 +    size_t from_len = strlen(from) - 1; /* strip trailing '/' */
-+
+ 
+-    char self_fd[PATH_MAX];
+-    snprintf(self_fd, sizeof(self_fd), "/proc/self/fd/%d", host_dirfd);
+-    char host_path[PATH_MAX] = {0};
+-    ssize_t len = readlink(self_fd, host_path, sizeof(host_path) - 1);
+-    if (len <= 0) {
 +    if (st_root_len + from_len >= sizeof(host)) {
-+        return false;
-+    }
+         return false;
+     }
+-    host_path[len] = '\0';
+-
+-    char host_full_path[PATH_MAX];
+-    if (!bounded_copy(host_full_path, sizeof(host_full_path), host_path) ||
+-        !bounded_append(host_full_path, sizeof(host_full_path), "/") ||
+-        !bounded_append(host_full_path, sizeof(host_full_path), guest_path)) {
 +    if (!st_copy(host, sizeof(host), st_root)) {
          return false;
      }
@@ -2658,7 +2943,10 @@ diff --git a/util/path.c b/util/path.c
 +static int st_bind_count = -1;
 +
 +static void st_ensure_bind_mounts(void)
-+{
+ {
+-    const char* s0 = s;
+-    while (*s == '/') s++;
+-    return s - s0;
 +    if (__atomic_load_n(&st_bind_count, __ATOMIC_ACQUIRE) >= 0) {
 +        return;
 +    }
@@ -2708,10 +2996,16 @@ diff --git a/util/path.c b/util/path.c
 +        }
 +    }
 +    __atomic_store_n(&st_bind_count, count, __ATOMIC_RELEASE);
-+}
-+
+ }
+ 
+-static char* str_chrnul(const char* s, int c)
 +static int st_bind_translate_guest(const char *use, char *out, size_t cap)
-+{
+ {
+-    c = (unsigned char)c;
+-    if (!c) return (char*)s + strlen(s);
+-
+-    for (; *s && *(unsigned char*)s != c; s++);
+-    return (char*)s;
 +    st_ensure_bind_mounts();
 +    int bcount = __atomic_load_n(&st_bind_count, __ATOMIC_ACQUIRE);
 +    if (!use || bcount <= 0) return 0;
@@ -2730,18 +3024,27 @@ diff --git a/util/path.c b/util/path.c
 +    const char *rest = use + st_bind_mounts[best].guest_len;
 +    if (*rest && !st_append(out, cap, rest)) return -ENAMETOOLONG;
 +    return 1;
-+}
-+
+ }
+ 
+-ssize_t readlink_with_relocation(char* path, char* buf, size_t len)
 +static int st_guest_to_host_raw(const char *guest, char *out, size_t cap)
  {
--    const char* s0 = s;
--    while (*s == '/') s++;
--    return s - s0;
+-    char tmp[PATH_MAX];
+-    ssize_t ret = readlink(path, tmp, sizeof(tmp) - 1);
+-    if (ret < 0) {
+-        return ret;
+-    }
+-    tmp[ret] = '\0';
 +    char folded[PATH_MAX];
 +    char normalized[PATH_MAX];
 +    const char *use = guest;
 +    size_t i;
-+
+ 
+-    const char* result = tmp;
+-    char abs[PATH_MAX];
+-    if (tmp[0] == '/') {
+-        if (!do_relocate_path(tmp, abs)) {
+-            return -1;
 +    if (!base) {
 +        return st_copy(out, cap, guest) ? 0 : -ENAMETOOLONG;
 +    }
@@ -2768,68 +3071,8 @@ diff --git a/util/path.c b/util/path.c
 +            }
 +            use = folded;
 +            break;
-+        }
-+    }
-+    if (use[0] == '/' && use[1] == '\0') {
-+        return st_copy(out, cap, st_root) ? 0 : -ENAMETOOLONG;
-+    }
-+    if (!st_copy(out, cap, st_root) || !st_append(out, cap, use)) {
-+        return -ENAMETOOLONG;
-+    }
-+    return 0;
- }
- 
--static char* str_chrnul(const char* s, int c)
-+int starshell_guest_to_host(const char *guest, char *out, size_t cap)
- {
--    c = (unsigned char)c;
--    if (!c) return (char*)s + strlen(s);
--
--    for (; *s && *(unsigned char*)s != c; s++);
--    return (char*)s;
-+    return st_guest_to_host_raw(guest, out, cap);
- }
- 
--ssize_t readlink_with_relocation(char* path, char* buf, size_t len)
-+int starshell_host_to_guest(const char *host, char *out, size_t cap)
- {
--    char tmp[PATH_MAX];
--    ssize_t ret = readlink(path, tmp, sizeof(tmp) - 1);
--    if (ret < 0) {
--        return ret;
-+    if (!host) {
-+        return -EINVAL;
-     }
--    tmp[ret] = '\0';
--
--    const char* result = tmp;
--    char abs[PATH_MAX];
--    if (tmp[0] == '/') {
--        if (!do_relocate_path(tmp, abs)) {
--            return -1;
--        }
+         }
 -        result = abs;
-+    st_ensure_bind_mounts();
-+    int bcount = __atomic_load_n(&st_bind_count, __ATOMIC_ACQUIRE);
-+    int best = -1;
-+    size_t best_len = 0;
-+    for (int i = 0; i < bcount; i++) {
-+        size_t hl = st_bind_mounts[i].host_len;
-+        if (strncmp(host, st_bind_mounts[i].host, hl) == 0 &&
-+            (host[hl] == '\0' || host[hl] == '/') && hl > best_len) {
-+            best = i;
-+            best_len = hl;
-+        }
-+    }
-+    if (best >= 0) {
-+        if (!st_copy(out, cap, st_bind_mounts[best].guest)) return -ENAMETOOLONG;
-+        const char *rest = host + st_bind_mounts[best].host_len;
-+        if (*rest && !st_append(out, cap, rest)) return -ENAMETOOLONG;
-+        return 0;
-+    }
-+    if (!base || !st_root_len || !st_prefix(host, st_root) ||
-+        (host[st_root_len] != '/' && host[st_root_len] != '\0')) {
-+        return st_copy(out, cap, host) ? 0 : -ENAMETOOLONG;
      }
 -
 -    size_t rlen = strlen(result);
@@ -2841,39 +3084,60 @@ diff --git a/util/path.c b/util/path.c
 -         */
 -        memcpy(buf, result, len);
 -        return len;
-+    if (host[st_root_len] == '\0') {
-+        return st_copy(out, cap, "/") ? 0 : -ENAMETOOLONG;
++    if (use[0] == '/' && use[1] == '\0') {
++        return st_copy(out, cap, st_root) ? 0 : -ENAMETOOLONG;
++    }
++    if (!st_copy(out, cap, st_root) || !st_append(out, cap, use)) {
++        return -ENAMETOOLONG;
      }
 -    memcpy(buf, result, rlen);
 -    buf[rlen] = '\0';
 -    return rlen;
-+    return st_copy(out, cap, host + st_root_len) ? 0 : -ENAMETOOLONG;
++    return 0;
  }
  
 -/**
 - * copy and modify from realpath of musl
 - */
 -char* readpath_with_relocation(const char* restrict filename, char* restrict resolved)
-+/* Walk a host path under the sysroot, following sidecar links (including
-+ * intermediate components).  When follow_last is false the final component is
-+ * left unresolved so lstat()/unlink()/readlink() see the link itself. */
-+static int st_resolve_host(const char *host_abs, bool follow_last,
-+                           char *out, size_t cap)
++int starshell_guest_to_host(const char *guest, char *out, size_t cap)
  {
 -    char stack[PATH_MAX + 1];
 -    char output[PATH_MAX];
 -    size_t p, q, l, l0, cnt = 0, nup = 0;
 -    int check_dir = 0;
--
++    return st_guest_to_host_raw(guest, out, cap);
++}
+ 
 -    if (!filename) {
 -        errno = EINVAL;
 -        return 0;
--    }
++int starshell_host_to_guest(const char *host, char *out, size_t cap)
++{
++    if (!host) {
++        return -EINVAL;
++    }
++    st_ensure_bind_mounts();
++    int bcount = __atomic_load_n(&st_bind_count, __ATOMIC_ACQUIRE);
++    int best = -1;
++    size_t best_len = 0;
++    for (int i = 0; i < bcount; i++) {
++        size_t hl = st_bind_mounts[i].host_len;
++        if (strncmp(host, st_bind_mounts[i].host, hl) == 0 &&
++            (host[hl] == '\0' || host[hl] == '/') && hl > best_len) {
++            best = i;
++            best_len = hl;
++        }
+     }
 -    l = strnlen(filename, sizeof stack);
 -    if (!l) {
 -        errno = ENOENT;
--        return 0;
--    }
++    if (best >= 0) {
++        if (!st_copy(out, cap, st_bind_mounts[best].guest)) return -ENAMETOOLONG;
++        const char *rest = host + st_bind_mounts[best].host_len;
++        if (*rest && !st_append(out, cap, rest)) return -ENAMETOOLONG;
+         return 0;
+     }
 -    if (l >= PATH_MAX) goto toolong;
 -    p = sizeof stack - l - 1;
 -    q = 0;
@@ -2892,6 +3156,22 @@ diff --git a/util/path.c b/util/path.c
 -            nup = 0;
 -            q = 0;
 -            output[q++] = '/';
++    if (!base || !st_root_len || !st_prefix(host, st_root) ||
++        (host[st_root_len] != '/' && host[st_root_len] != '\0')) {
++        return st_copy(out, cap, host) ? 0 : -ENAMETOOLONG;
++    }
++    if (host[st_root_len] == '\0') {
++        return st_copy(out, cap, "/") ? 0 : -ENAMETOOLONG;
++    }
++    return st_copy(out, cap, host + st_root_len) ? 0 : -ENAMETOOLONG;
++}
++
++/* Walk a host path under the sysroot, following sidecar links (including
++ * intermediate components).  When follow_last is false the final component is
++ * left unresolved so lstat()/unlink()/readlink() see the link itself. */
++static int st_resolve_host(const char *host_abs, bool follow_last,
++                           char *out, size_t cap)
++{
 +    char remaining[PATH_MAX];
 +    char resolved[PATH_MAX];
 +    size_t rpos = 0;
@@ -2916,7 +3196,8 @@ diff --git a/util/path.c b/util/path.c
 -            /* Initial // is special. */
 -            if (stack[p] == '/' && stack[p + 1] != '/')
 -                output[q++] = '/';
-+        }
+-            continue;
+         }
 +        if (!*p) {
 +            break;
 +        }
@@ -2927,67 +3208,19 @@ diff --git a/util/path.c b/util/path.c
 +        len = (size_t)(p - comp);
 +        rest = strlen(p);
 +        is_last = (rest == 0);
-+
-+        if (len == 1 && comp[0] == '.') {
-+            continue;
-+        }
-+        if (len == 2 && comp[0] == '.' && comp[1] == '.') {
-+            if (st_root_len && rpos == st_root_len && rpos > 0 &&
-+                strncmp(resolved, st_root, st_root_len) == 0) {
-+                continue;
-+            }
-+            while (rpos > 0 && resolved[rpos - 1] != '/') {
-+                rpos--;
-+            }
-+            if (rpos > 0) {
-+                rpos--;
-+            }
-+            resolved[rpos] = '\0';
-             continue;
-         }
  
 -        char* z = str_chrnul(stack + p, '/');
 -        l0 = l = z - (stack + p);
-+        cpos = rpos;
-+        if (!st_copy(cand, sizeof(cand), resolved) ||
-+            (!(cpos == 1 && resolved[0] == '/') &&
-+             !st_append(cand, sizeof(cand), "/"))) {
-+            return -ENAMETOOLONG;
-+        }
-+        cpos = strlen(cand);
-+        if (cpos + len >= sizeof(cand)) {
-+            return -ENAMETOOLONG;
-+        }
-+        memcpy(cand + cpos, comp, len);
-+        cand[cpos + len] = '\0';
-+
-+        if (is_last && !follow_last) {
-+            if (!st_copy(scratch, sizeof(scratch), cand)) {
-+                return -ENAMETOOLONG;
-+            }
-+            resolved[0] = '\0';
-+            rpos = 0;
-+            /* keep the parent and jump straight to the final component */
-+            st_copy(resolved, sizeof(resolved), cand);
-+            p += 0;
-+            return st_copy(out, cap, resolved) ? 0 : -ENAMETOOLONG;
-+        }
- 
+-
 -        if (!l && !check_dir) break;
-+        if (starshell_host_is_sidecar(cand, target, sizeof(target))) {
-+            char joined[PATH_MAX];
- 
+-
 -        /* Skip any . component but preserve check_dir status. */
 -        if (l == 1 && stack[p] == '.') {
 -            p += l;
--            continue;
--        }
-+            if (++hops > ST_SYMLOOP_MAX) {
-+                return -ELOOP;
-+            }
-+            if (target[0] == '/') {
-+                char guest_mapped[PATH_MAX];
- 
++        if (len == 1 && comp[0] == '.') {
+             continue;
+         }
+-
 -        /* Copy next component onto output at least temporarily, to
 -         * call readlink, but wait to advance output position until
 -         * determining it's not a link. */
@@ -3011,7 +3244,89 @@ diff --git a/util/path.c b/util/path.c
 -            if (q <= 3 * nup) {
 -                nup++;
 -                q += l;
++        if (len == 2 && comp[0] == '.' && comp[1] == '.') {
++            if (st_root_len && rpos == st_root_len && rpos > 0 &&
++                strncmp(resolved, st_root, st_root_len) == 0) {
+                 continue;
+             }
+-            /* When previous components are already known to be
+-             * directories, processing .. can skip readlink. */
+-            if (!check_dir) goto skip_readlink;
+-        }
+-        ssize_t k = readlink_with_relocation(output, stack, p);
+-
+-        if (k == p) goto toolong;
+-        if (!k) {
+-            errno = ENOENT;
+-            return 0;
+-        }
+-        if (k < 0) {
+-            if (errno != EINVAL) return 0;
+-        skip_readlink:
+-            check_dir = 0;
+-            if (up) {
+-                while (q && output[q - 1] != '/') q--;
+-                if (q > 1 && (q > 2 || output[0] != '/')) q--;
 -                continue;
++            while (rpos > 0 && resolved[rpos - 1] != '/') {
++                rpos--;
++            }
++            if (rpos > 0) {
++                rpos--;
+             }
+-            if (l0) q += l;
+-            check_dir = stack[p];
++            resolved[rpos] = '\0';
+             continue;
+         }
+-        if (++cnt == SYMLOOP_MAX) {
+-            errno = ELOOP;
+-            return 0;
++
++        cpos = rpos;
++        if (!st_copy(cand, sizeof(cand), resolved) ||
++            (!(cpos == 1 && resolved[0] == '/') &&
++             !st_append(cand, sizeof(cand), "/"))) {
++            return -ENAMETOOLONG;
++        }
++        cpos = strlen(cand);
++        if (cpos + len >= sizeof(cand)) {
++            return -ENAMETOOLONG;
+         }
++        memcpy(cand + cpos, comp, len);
++        cand[cpos + len] = '\0';
+ 
+-        /* If link contents end in /, strip any slashes already on
+-         * stack to avoid /->// or //->/// or spurious toolong. */
+-        if (stack[k - 1] == '/') while (stack[p] == '/') p++;
+-        p -= k;
+-        memmove(stack + p, stack, k);
++        if (is_last && !follow_last) {
++            if (!st_copy(scratch, sizeof(scratch), cand)) {
++                return -ENAMETOOLONG;
++            }
++            resolved[0] = '\0';
++            rpos = 0;
++            /* keep the parent and jump straight to the final component */
++            st_copy(resolved, sizeof(resolved), cand);
++            p += 0;
++            return st_copy(out, cap, resolved) ? 0 : -ENAMETOOLONG;
++        }
+ 
+-        /* Skip the stack advancement in case we have a new
+-         * absolute base path. */
+-        goto restart;
+-    }
++        if (starshell_host_is_sidecar(cand, target, sizeof(target))) {
++            char joined[PATH_MAX];
+ 
+-    output[q] = 0;
++            if (++hops > ST_SYMLOOP_MAX) {
++                return -ELOOP;
++            }
++            if (target[0] == '/') {
++                char guest_mapped[PATH_MAX];
++
 +                if (st_guest_to_host_raw(target, guest_mapped,
 +                                         sizeof(guest_mapped)) != 0) {
 +                    return -ENAMETOOLONG;
@@ -3039,52 +3354,14 @@ diff --git a/util/path.c b/util/path.c
 +                        return -ENAMETOOLONG;
 +                    }
 +                }
-             }
--            /* When previous components are already known to be
--             * directories, processing .. can skip readlink. */
--            if (!check_dir) goto skip_readlink;
--        }
--        ssize_t k = readlink_with_relocation(output, stack, p);
--
--        if (k == p) goto toolong;
--        if (!k) {
--            errno = ENOENT;
--            return 0;
--        }
--        if (k < 0) {
--            if (errno != EINVAL) return 0;
--        skip_readlink:
--            check_dir = 0;
--            if (up) {
--                while (q && output[q - 1] != '/') q--;
--                if (q > 1 && (q > 2 || output[0] != '/')) q--;
--                continue;
++            }
 +            if (!st_copy(remaining, sizeof(remaining), joined)) {
 +                return -ENAMETOOLONG;
-             }
--            if (l0) q += l;
--            check_dir = stack[p];
++            }
 +            p = remaining;
-             continue;
-         }
--        if (++cnt == SYMLOOP_MAX) {
--            errno = ELOOP;
--            return 0;
--        }
--
--        /* If link contents end in /, strip any slashes already on
--         * stack to avoid /->// or //->/// or spurious toolong. */
--        if (stack[k - 1] == '/') while (stack[p] == '/') p++;
--        p -= k;
--        memmove(stack + p, stack, k);
--
--        /* Skip the stack advancement in case we have a new
--         * absolute base path. */
--        goto restart;
--    }
--
--    output[q] = 0;
--
++            continue;
++        }
+ 
 -    if (output[0] != '/') {
 -        if (!getcwd(stack, sizeof stack)) return 0;
 -        l = strlen(stack);
@@ -3095,24 +3372,22 @@ diff --git a/util/path.c b/util/path.c
 -            if (l > 1) l--;
 -            p += 2;
 -            if (p < q) p++;
--        }
++        if (rpos + 1 + len >= sizeof(resolved)) {
++            return -ENAMETOOLONG;
+         }
 -        if (q - p && stack[l - 1] != '/') stack[l++] = '/';
 -        if (l + (q - p) + 1 >= PATH_MAX) goto toolong;
 -        memmove(output + l, output + p, q - p + 1);
 -        memcpy(output, stack, l);
 -        q = l + q - p;
-+
-+        if (rpos + 1 + len >= sizeof(resolved)) {
-+            return -ENAMETOOLONG;
-+        }
 +        resolved[rpos] = '/';
 +        memcpy(resolved + rpos + 1, comp, len);
 +        resolved[rpos + 1 + len] = '\0';
 +        rpos += 1 + len;
-+    }
+     }
 +    if (rpos == 0) {
 +        st_copy(resolved, sizeof(resolved), "/");
-     }
++    }
 +    return st_copy(out, cap, resolved) ? 0 : -ENAMETOOLONG;
 +}
  
@@ -3157,7 +3432,8 @@ diff --git a/util/path.c b/util/path.c
 +    }
 +    if (st_dirfd_guest(host_dirfd, dir, sizeof(dir)) != 0) {
 +        return -EBADF;
-+    }
+     }
+-    return !S_ISLNK(s.st_mode);
 +    if (strcmp(dir, "/") == 0) {
 +        if (!st_copy(out, cap, "/") || !st_append(out, cap, guest_path)) {
 +            return -ENAMETOOLONG;
@@ -3167,8 +3443,7 @@ diff --git a/util/path.c b/util/path.c
 +    if (!st_copy(out, cap, dir) || !st_append(out, cap, "/") ||
 +        !st_append(out, cap, guest_path)) {
 +        return -ENAMETOOLONG;
-     }
--    return !S_ISLNK(s.st_mode);
++    }
 +    return 0;
  }
  
@@ -3415,11 +3690,11 @@ diff --git a/util/path.c b/util/path.c
 +    }
 +    if (!starshell_host_is_sidecar(host, side, sizeof(side))) {
 +        return -1;
-+    }
+     }
 +    if (!st_copy(side, sizeof(side), host) ||
 +        !st_append(side, sizeof(side), STARSHELL_SYM_SUFFIX)) {
 +        return -ENAMETOOLONG;
-     }
++    }
 +    return unlink(side) == 0 ? 0 : -errno;
 +}
  
@@ -3427,8 +3702,6 @@ diff --git a/util/path.c b/util/path.c
 -        //  root of rootfs
 -        if (!bounded_copy(out, PATH_MAX, "/")) {
 -            out[0] = '\0';
--        }
--        return out;
 +int starshell_rename_sidecar(const char *old_guest, const char *new_guest)
 +{
 +    char old_host[PATH_MAX], new_host[PATH_MAX];
@@ -3438,10 +3711,7 @@ diff --git a/util/path.c b/util/path.c
 +
 +    if (!base) {
 +        return -1;
-     }
--    if (strstr(host_path, buf_base) == host_path) {
--        if (!bounded_copy(out, PATH_MAX, host_path + strlen(buf_base) - 1)) {
--            out[0] = '\0';
++    }
 +    if (!relocate_path_at(AT_FDCWD, old_guest, old_host, false) ||
 +        !relocate_path_at(AT_FDCWD, new_guest, new_host, false)) {
 +        return -ENAMETOOLONG;
@@ -3475,28 +3745,46 @@ diff --git a/util/path.c b/util/path.c
 -        return out;
 +        return rename(old_side, new_side) == 0 ? 0 : -errno;
      }
--
--reuse:
--    //  not a relocated host path: already a guest-visible path
--    if (!bounded_copy(out, PATH_MAX, host_path)) {
--        out[0] = '\0';
+-    if (strstr(host_path, buf_base) == host_path) {
+-        if (!bounded_copy(out, PATH_MAX, host_path + strlen(buf_base) - 1)) {
+-            out[0] = '\0';
 +    if (new_is) {
 +        struct stat st;
 +        if (stat(old_host, &st) == 0 && S_ISDIR(st.st_mode)) {
 +            return -ENOTDIR;
-+        }
+         }
+-        return out;
 +        unlink(new_side);
      }
--    return out;
 +    return rename(old_host, new_host) == 0 ? 0 : -errno;
++}
+ 
+-reuse:
+-    //  not a relocated host path: already a guest-visible path
+-    if (!bounded_copy(out, PATH_MAX, host_path)) {
+-        out[0] = '\0';
++int starshell_sidecar_readlink(const char *guest_path, char *target,
++                               size_t cap)
++{
++    char host[PATH_MAX];
++
++    if (!base) {
++        return 0;
+     }
+-    return out;
++    if (!relocate_path_at(AT_FDCWD, guest_path, host, false)) {
++        return 0;
++    }
++    return starshell_host_is_sidecar(host, target, cap);
  }
  
 -char* resolve_with_path_env(const char* path_env, int dirfd, const char* name, char* out)
-+int starshell_sidecar_readlink(const char *guest_path, char *target,
-+                               size_t cap)
++int starshell_sidecar_lstat(int host_dirfd, const char *guest_path,
++                            struct stat *st)
  {
 -    if (!path_env || !name || !out) return NULL;
 +    char host[PATH_MAX];
++    char target[PATH_MAX];
  
 -    char* paths = strdup(path_env);
 -    if (!paths) return NULL;
@@ -3514,26 +3802,6 @@ diff --git a/util/path.c b/util/path.c
 +    if (!base) {
 +        return 0;
      }
-+    if (!relocate_path_at(AT_FDCWD, guest_path, host, false)) {
-+        return 0;
-+    }
-+    return starshell_host_is_sidecar(host, target, cap);
-+}
- 
--    char* ret = NULL;
--
--    qemu_mutex_lock(&lock);
-+int starshell_sidecar_lstat(int host_dirfd, const char *guest_path,
-+                            struct stat *st)
-+{
-+    char host[PATH_MAX];
-+    char target[PATH_MAX];
- 
--    char* dir = strtok(paths, ":");
--    char full_path[PATH_MAX];
-+    if (!base) {
-+        return 0;
-+    }
 +    if (!relocate_path_at(host_dirfd, guest_path, host, false)) {
 +        return 0;
 +    }
@@ -3552,7 +3820,8 @@ diff --git a/util/path.c b/util/path.c
 +    st->st_atim.tv_sec = st->st_mtim.tv_sec = st->st_ctim.tv_sec = 0;
 +    return 1;
 +}
-+
+ 
+-    char* ret = NULL;
 +/* Fold "<name>.starshell_sym" records into the guest view. */
 +long starshell_filter_getdents64(int dirfd, void *buf, long len)
 +{
@@ -3564,11 +3833,7 @@ diff --git a/util/path.c b/util/path.c
 +    ssize_t dn;
 +    int dir_state = 0;
  
--    while (dir) {
--        if (!bounded_copy(full_path, sizeof(full_path), dir) ||
--            !bounded_append(full_path, sizeof(full_path), "/") ||
--            !bounded_append(full_path, sizeof(full_path), name)) {
--            break;
+-    qemu_mutex_lock(&lock);
 +    if (!base) {
 +        return len;
 +    }
@@ -3578,18 +3843,31 @@ diff --git a/util/path.c b/util/path.c
 +        host_dir[dn] = '\0';
 +        dir_state = 1;
 +    }
-+
+ 
+-    char* dir = strtok(paths, ":");
+-    char full_path[PATH_MAX];
 +    while (rpos < start) {
 +        struct st_dirent64 *d = (struct st_dirent64 *)((char *)buf + rpos);
 +        size_t maxname, nlen = 0, slen = sizeof(STARSHELL_SYM_SUFFIX) - 1;
 +        size_t blen = 0;
 +        int drop = 0, rewrite = 0;
 +        char base_path[PATH_MAX];
-+
+ 
+-    while (dir) {
+-        if (!bounded_copy(full_path, sizeof(full_path), dir) ||
+-            !bounded_append(full_path, sizeof(full_path), "/") ||
+-            !bounded_append(full_path, sizeof(full_path), name)) {
+-            break;
 +        if (d->d_reclen < ST_DIRENT64_HDR || (d->d_reclen & 7) != 0 ||
 +            (long)d->d_reclen > start - rpos) {
 +            return len;
-+        }
+         }
+-
+-        const int r = access(relocate_path_at(AT_FDCWD, full_path, reloc, true), F_OK);
+-        if (r == 0) {
+-            if (!bounded_copy(out, PATH_MAX, full_path)) {
+-                out[0] = '\0';
+-                break;
 +        maxname = (size_t)d->d_reclen - ST_DIRENT64_HDR;
 +        while (nlen < maxname && d->d_name[nlen] != '\0') {
 +            nlen++;
@@ -3617,14 +3895,12 @@ diff --git a/util/path.c b/util/path.c
 +            }
 +            if (!drop) {
 +                rewrite = 1;
-+            }
+             }
+-            ret = out;
+-            break;
          }
 -
--        const int r = access(relocate_path_at(AT_FDCWD, full_path, reloc, true), F_OK);
--        if (r == 0) {
--            if (!bounded_copy(out, PATH_MAX, full_path)) {
--                out[0] = '\0';
--                break;
+-        dir = strtok(NULL, ":");
 +        if (drop) {
 +            rpos += d->d_reclen;
 +            continue;
@@ -3634,12 +3910,8 @@ diff --git a/util/path.c b/util/path.c
 +            d->d_type = DT_LNK;
 +            if (dir_state) {
 +                d->d_ino = starshell_sidecar_ino(base_path);
-             }
--            ret = out;
--            break;
-         }
--
--        dir = strtok(NULL, ":");
++            }
++        }
 +        if (wpos != rpos) {
 +            memmove((char *)buf + wpos, (char *)buf + rpos, d->d_reclen);
 +        }
@@ -3741,324 +4013,3 @@ diff --git a/util/path.c b/util/path.c
 +    st_root_len = strlen(st_root);
 +    base = st_root;
  }
---- a/crypto/random-platform.c	2025-08-27 02:32:37.000000000 +0800
-+++ b/crypto/random-platform.c	2026-12-01 20:52:32.075513842 +0800
-@@ -45,10 +45,13 @@
-     }
- #else
- # ifdef CONFIG_GETRANDOM
--    if (getrandom(NULL, 0, 0) == 0) {
--        /* Use getrandom() */
--        fd = -1;
--        return 0;
-+    {
-+        uint8_t probe;
-+        if (getrandom(&probe, sizeof(probe), 0) == sizeof(probe)) {
-+            /* Use getrandom() */
-+            fd = -1;
-+            return 0;
-+        }
-     }
-     /* Fall through to /dev/urandom case.  */
- # endif
-@@ -104,6 +107,16 @@
-         } else if (got == 0) {
-             error_setg(errp, "Unexpected EOF reading random bytes");
-             return -1;
-+        } else if (errno == EBADF) {
-+            fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-+            if (fd < 0 && errno == ENOENT) {
-+                fd = open("/dev/random", O_RDONLY | O_CLOEXEC);
-+            }
-+            if (fd >= 0) {
-+                continue;
-+            }
-+            error_setg_errno(errp, errno, "Unable to read random bytes");
-+            return -1;
-         } else if (errno != EINTR) {
-             error_setg_errno(errp, errno, "Unable to read random bytes");
-             return -1;
---- a/linux-user/syscall.c
-+++ b/linux-user/syscall.c
-@@ -9242,6 +9242,7 @@
-     starshell_close_cloexec_fds();
-     exec_path = g_strdup(host_path);
-     target_set_brk(info->brk);
-     starshell_signal_reset_after_exec();
-+    tb_flush(thread_cpu);
-     target_cpu_copy_regs(cpu_env(thread_cpu), &regs);
-     siglongjmp(starshell_exec_jmp, 1);
---- a/b/linux-user/syscall.c	2026-12-01 21:05:59.061756992 +0800
-+++ b/linux-user/syscall.c	2026-12-01 21:05:59.068021909 +0800
-@@ -176,6 +176,106 @@
-     return mode & ~((mode_t)starshell_umask_value);
- }
- 
-+#ifndef NETLINK_AUDIT
-+#define NETLINK_AUDIT 9
-+#endif
-+
-+/* 16-slot in-process emulated hardlink table (mirrors starshell_gate.c). */
-+#define STARSHELL_MAX_FAKE_LINKS 16
-+typedef struct {
-+    dev_t dev;
-+    ino_t ino;
-+    char dst[PATH_MAX];
-+} starshell_fake_link_t;
-+
-+static starshell_fake_link_t starshell_fake_links[STARSHELL_MAX_FAKE_LINKS];
-+static unsigned starshell_fake_link_next;
-+
-+static void starshell_fake_link_record(const char *src_host, const char *dst_host)
-+{
-+    struct stat st;
-+    starshell_fake_link_t *slot = NULL;
-+
-+    if (!src_host || !dst_host || lstat(src_host, &st) != 0) {
-+        return;
-+    }
-+    for (unsigned i = 0; i < STARSHELL_MAX_FAKE_LINKS; i++) {
-+        if (starshell_fake_links[i].dev == 0 && starshell_fake_links[i].ino == 0) {
-+            slot = &starshell_fake_links[i];
-+            break;
-+        }
-+    }
-+    if (!slot) {
-+        slot = &starshell_fake_links[starshell_fake_link_next];
-+        starshell_fake_link_next = (starshell_fake_link_next + 1) % STARSHELL_MAX_FAKE_LINKS;
-+    }
-+    slot->dev = st.st_dev;
-+    slot->ino = st.st_ino;
-+    snprintf(slot->dst, sizeof(slot->dst), "%s", dst_host);
-+}
-+
-+static bool starshell_host_exists(const char *host);
-+static void starshell_fake_link_fix(struct stat *st)
-+{
-+    if (!starshell_active() || !st || st->st_nlink >= 2) {
-+        return;
-+    }
-+    for (unsigned i = 0; i < STARSHELL_MAX_FAKE_LINKS; i++) {
-+        if (starshell_fake_links[i].dev == 0 && starshell_fake_links[i].ino == 0) {
-+            continue;
-+        }
-+        if (starshell_fake_links[i].dev != st->st_dev ||
-+            starshell_fake_links[i].ino != st->st_ino) {
-+            continue;
-+        }
-+        if (!starshell_host_exists(starshell_fake_links[i].dst)) {
-+            starshell_fake_links[i].dev = 0;
-+            starshell_fake_links[i].ino = 0;
-+            continue;
-+        }
-+        st->st_nlink = 2;
-+        return;
-+    }
-+}
-+
-+static void starshell_fake_link_fix_ino(uint32_t *nlink, uint64_t ino)
-+{
-+    if (!starshell_active() || !nlink || *nlink >= 2) {
-+        return;
-+    }
-+    for (unsigned i = 0; i < STARSHELL_MAX_FAKE_LINKS; i++) {
-+        if (starshell_fake_links[i].dev == 0 && starshell_fake_links[i].ino == 0) {
-+            continue;
-+        }
-+        if ((uint64_t)starshell_fake_links[i].ino != ino) {
-+            continue;
-+        }
-+        if (!starshell_host_exists(starshell_fake_links[i].dst)) {
-+            starshell_fake_links[i].dev = 0;
-+            starshell_fake_links[i].ino = 0;
-+            continue;
-+        }
-+        *nlink = 2;
-+        return;
-+    }
-+}
-+
-+static void starshell_fake_link_forget(const char *host_path)
-+{
-+    if (!host_path) {
-+        return;
-+    }
-+    for (unsigned i = 0; i < STARSHELL_MAX_FAKE_LINKS; i++) {
-+        if (starshell_fake_links[i].dev == 0 && starshell_fake_links[i].ino == 0) {
-+            continue;
-+        }
-+        if (strcmp(starshell_fake_links[i].dst, host_path) == 0) {
-+            starshell_fake_links[i].dev = 0;
-+            starshell_fake_links[i].ino = 0;
-+        }
-+    }
-+}
-+
- /*
-  * Guest-visible identity syscalls.
-  *
-@@ -3282,6 +3381,15 @@
-         return ret;
-     }
- 
-+    if (starshell_active() && domain == PF_NETLINK && protocol == NETLINK_AUDIT) {
-+        int sv[2];
-+        int sflags = SOCK_DGRAM | (type & (SOCK_NONBLOCK | SOCK_CLOEXEC));
-+        if (socketpair(AF_UNIX, sflags, 0, sv) == 0) {
-+            close(sv[1]);
-+            return sv[0];
-+        }
-+    }
-+
-     if (domain == PF_NETLINK && !(
- #ifdef CONFIG_RTNETLINK
-          protocol == NETLINK_ROUTE ||
-@@ -7846,6 +7954,7 @@
-                                              abi_ulong target_addr,
-                                              struct stat *host_st)
- {
-+    starshell_fake_link_fix(host_st);
- #if defined(TARGET_ARM) && defined(TARGET_ABI32)
-     if (cpu_env->eabi) {
-         struct target_eabi_stat64 *target_st;
-@@ -7925,6 +8034,7 @@
-                                             abi_ulong target_addr)
- {
-     struct target_statx *target_stx;
-+    starshell_fake_link_fix_ino(&host_stx->stx_nlink, host_stx->stx_ino);
- 
-     if (!lock_user_struct(VERIFY_WRITE, target_stx, target_addr,  0)) {
-         return -TARGET_EFAULT;
-@@ -8932,7 +9042,11 @@
-     }
-     if (!starshell_active() ||
-         !starshell_host_is_sidecar(reloc, target, sizeof(target))) {
--        return get_errno(unlinkat(dirfd, reloc, flags));
-+        abi_long uret = get_errno(unlinkat(dirfd, reloc, flags));
-+        if (uret == 0) {
-+            starshell_fake_link_forget(reloc);
-+        }
-+        return uret;
-     }
-     if (flags & AT_REMOVEDIR) {
-         /* A virtual symlink is not a directory. */
-@@ -10362,7 +10476,12 @@
-                 } else {
-                     ret = get_errno(linkat(arg1, reloc, arg3, reloc2, arg5));
-                 }
--                if (ret < 0 && errno == EACCES) {
-+                if (ret < 0 && (errno == EACCES || errno == EPERM)) {
-+                    struct stat dst_st;
-+                    if (lstat(reloc2, &dst_st) == 0) {
-+                        errno = EEXIST;
-+                        ret = get_errno(-1);
-+                    } else {
-                     /*
-                      * OHOS's HmDFS rejects hard links with EACCES.  Work
-                      * around it by copying the contents of regular files;
-@@ -10423,10 +10542,12 @@
-                         errno = saved_errno;
-                         ret = get_errno(-1);
-                     } else {
-+                        starshell_fake_link_record(reloc, reloc2);
-                         ret = 0;
-                         errno = 0;
-                     }
-+                    }
-                 }
-             }
-             unlock_user(p, arg2, 0);
- 
-diff --git a/linux-user/exit.c b/linux-user/exit.c
---- a/linux-user/exit.c
-+++ b/linux-user/exit.c
-@@ -28,9 +28,13 @@
- void preexit_cleanup(CPUArchState *env, int code)
- {
- #ifdef CONFIG_GCOV
-         __gcov_dump();
- #endif
-+        __attribute__((weak)) extern int __llvm_profile_write_file(void);
-+        if (__llvm_profile_write_file) {
-+                __llvm_profile_write_file();
-+        }
-         gdb_exit(code);
-         qemu_plugin_user_exit();
-         perf_exit();
- }
-diff --git a/linux-user/elfload.c b/linux-user/elfload.c
---- a/linux-user/elfload.c
-+++ b/linux-user/elfload.c
-@@ -3380,15 +3380,29 @@
-         if (ehdr->e_type == ET_EXEC) {
-             /*
-              * Make sure that the low address does not conflict with
-              * MMAP_MIN_ADDR or the QEMU application itself.
-+             * StarShell: if guest_base==0 was requested, allow dynamic
-+             * fallback for ET_EXEC instead of failing on in-use low VAs.
-              */
-+            if (have_guest_base && guest_base == 0) {
-+                have_guest_base = false;
-+            }
-             probe_guest_base(image_name, loaddr, hiaddr);
-         } else {
-             /*
-              * The binary is dynamic, but we still need to
-              * select guest_base.  In this case we pass a size.
-+             * StarShell: PIE (ET_DYN) defaults to guest_base==0 zero-copy
-+             * when no explicit guest_base/reserved_va is configured.
-              */
--            probe_guest_base(image_name, 0, hiaddr - loaddr);
-+            if (!have_guest_base && reserved_va == 0) {
-+                guest_base = 0;
-+                if (!init_guest_commpage()) {
-+                    probe_guest_base(image_name, 0, hiaddr - loaddr);
-+                }
-+            } else {
-+                probe_guest_base(image_name, 0, hiaddr - loaddr);
-+            }
- 
-             /*
-              * Avoid collision with the loader by providing a different
---- a/linux-user/syscall.c
-+++ b/linux-user/syscall.c
-@@ -7247,8 +7247,39 @@
-             return -QEMU_ERESTARTSYS;
-         }
- 
-+        int ss_saved_fd[2] = { -1, -1 };
-+        int ss_saved_fl[2] = { 0, 0 };
-+        if (starshell_active()) {
-+            /*
-+             * Host-app pthread_atfork() child handlers (e.g. libuv/ArkTS
-+             * self-pipes originally opened on fd 3/4 in the parent app) may
-+             * close(3)/pipe() during libc fork(), clobbering guest fds such
-+             * as tar->gzip pipes. Keep a backup reference >= 128 across
-+             * fork() and restore fd 3/4 in the child.
-+             */
-+            for (int i = 0; i < 2; i++) {
-+                int fl = fcntl(3 + i, F_GETFD);
-+                if (fl >= 0) {
-+                    ss_saved_fl[i] = fl;
-+                    ss_saved_fd[i] = fcntl(3 + i, F_DUPFD_CLOEXEC, 128);
-+                }
-+            }
-+        }
-         fork_start();
-         ret = fork();
-+        if (starshell_active()) {
-+            for (int i = 0; i < 2; i++) {
-+                if (ss_saved_fd[i] >= 0) {
-+                    if (ret == 0) {
-+                        dup3(ss_saved_fd[i], 3 + i,
-+                             (ss_saved_fl[i] & FD_CLOEXEC) ? O_CLOEXEC : 0);
-+                    }
-+                    close(ss_saved_fd[i]);
-+                } else if (ret == 0 && fcntl(3 + i, F_GETFD) >= 0) {
-+                    close(3 + i);
-+                }
-+            }
-+        }
-         if (ret == 0) {
-             /* Child Process.  */
-             cpu_clone_regs_child(env, newsp, flags);

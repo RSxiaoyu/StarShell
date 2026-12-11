@@ -108,6 +108,10 @@ int starshell_qemu_host_dispatch(const char *guest_path, int argc,
 int starshell_qemu_global_dispatch(const char *guest_path, int argc,
                                    char *const argv[], char *const envp[]);
 
+/* Preload libqemu_aarch64.so in a single-threaded launcher before fork() so
+   spawned sessions share relocated code/GOT pages via COW. */
+int starshell_qemu_library_preload(void);
+
 /* glibc side: dispatch a pure static ELF through the published musl runtime.
    Returns a negative errno only when the bridge is unavailable. */
 int starshell_qemu_guest_dispatch(const char *host_elf_path, int argc,

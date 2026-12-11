@@ -327,6 +327,11 @@ int starshell_qemu_global_dispatch(const char *guest_path, int argc,
     return g_qemu_entry(guest_path, argv, envp, &g_global_ops);
 }
 
+int starshell_qemu_library_preload(void)
+{
+    return starshell_qemu_library_load();
+}
+
 static int starshell_qemu_library_load(void)
 {
     if (g_qemu_entry) {
